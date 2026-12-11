@@ -84,6 +84,9 @@ describe("the early flag reads only its own words", () => {
       "config init",
       "door",
       "api",
+      // `agent prompt` hands its words to `api message send`, which reads `--instance` itself.
+      "agent",
+      "agent prompt",
       "mcp",
       "crew add",
       "pack add",
