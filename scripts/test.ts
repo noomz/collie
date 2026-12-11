@@ -16,6 +16,8 @@ import { FROZEN_BUN_IGNORE, IGNORE_ALWAYS, IGNORE_ENGINE_TESTS, ignoreFlags } fr
 const ROOT = join(import.meta.dir, "..");
 
 const BUN_SUITES = ["./bridge", "./cli", "./scripts", "./tree", "./herdr-app-mod", "./omp-extension", "./pi-extension", "./inside"];
+/** Suites made of frozen code only (`inside/**` in FROZEN_BUN_IGNORE): with the frozen paths ignored they match no file, and `bun test` fails on that, so `--skip-frozen` leaves them out. */
+const FROZEN_SUITES: ReadonlySet<string> = new Set(["./inside"]);
 const SHELL_SUITES = [
   "scripts/collie-ctl.test.sh",
   "scripts/collie-cli.test.sh",
@@ -63,6 +65,7 @@ function suites(skipFrozen: boolean): number {
   // the frozen paths, because the flag replaces the file's list.
   const ignore = skipFrozen ? ignoreFlags([...IGNORE_ALWAYS, ...FROZEN_BUN_IGNORE]) : [];
   for (const suite of BUN_SUITES) {
+    if (skipFrozen && FROZEN_SUITES.has(suite)) continue;
     const status = run(["bun", "test", suite, ...ignore], ROOT);
     if (status !== 0) return status;
   }
