@@ -136,4 +136,20 @@ describe("Submit and Discard with no frame", () => {
     expect(ticked.receipt).toMatchObject({ outcome: "refused", reason: "stale_surface", keys: [] });
     expect(pane.keysSeen).toEqual([]);
   });
+
+  test("a draft whose digits alone changed since the person looked is a moved screen, for Submit and Discard", async () => {
+    for (const mode of ["submit", "discard"] as const) {
+      const { pane, protocol, send } = rig({ mode: "generic" });
+      pane.box = "pay 100 now";
+      const where = { session: "main", paneId: "%1", harness: FRAMELESS };
+      const seen = await protocol.handle({ id: `digits-prepare-${mode}`, text: "", mode: "prepare" }, where);
+      pane.box = "pay 900 now";
+      const moved = await send("pay 100 now", { mode, rowsHash: seen.rowsHash! });
+      expect(moved.receipt, mode).toMatchObject({ outcome: "refused", reason: "stale_surface", keys: [] });
+      expect(pane.keysSeen, mode).toEqual([]);
+      pane.box = "pay 100 now";
+      const same = await send("pay 100 now", { mode, rowsHash: seen.rowsHash! });
+      expect(same.receipt?.reason, mode).not.toBe("stale_surface");
+    }
+  });
 });
