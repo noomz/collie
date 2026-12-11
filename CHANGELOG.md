@@ -27,6 +27,10 @@ Running a crew? Update the lead first; members follow on their own. Details:
 
 - **`collie agent prompt` sends a program's message to one agent session from a terminal.** It is a shorter spelling of `collie api message send`: it takes the session id and the words, or reads the text from stdin, and needs the same `send` token. The agent sees that a program wrote it, never you.
 
+### Fixed
+
+- **A trick update that only changes line endings shows its lines on a Mac too.** On a machine whose git turns line endings into LF by itself, the approval card showed such a file as changed with nothing to read. Collie now asks git for the exact bytes.
+
 ## [1.32.2] - 2026-12-10
 
 ### Fixed
