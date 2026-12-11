@@ -149,6 +149,7 @@ import {
   type WalkyDeps,
 } from "./walky.ts";
 import { apiHelp, cmdApi } from "./api.ts";
+import { cmdAgent, cmdAgentPrompt } from "./agent.ts";
 import { cmdMcp, MCP_USAGE } from "./mcp.ts";
 import { ASK_HELP, cmdAskCancel, cmdAskStatus, cmdWalkyAsk, cmdWalkyAsks, namesAnAsk } from "./ask.ts";
 import { runBeaconAsks } from "./beacon-asks.ts";
@@ -1576,6 +1577,32 @@ export const COMMANDS: readonly Command[] = [
         },
         args,
       ),
+  },
+  // `collie agent prompt <session> <text>`: `api message send` with the text from the words or stdin (ADR 0187).
+  {
+    name: "agent",
+    instanceFlag: "own",
+    summary: "experimental: a program's message to one agent session: `agent prompt <session id> <text>` (a send token, as `api message send`)",
+    subcommands: [
+      {
+        name: "prompt",
+        instanceFlag: "own",
+        summary: "send text to the session as a program, never as you; text from stdin when none is given",
+        run: (args, s) =>
+          cmdAgentPrompt(
+            {
+              io: s.io,
+              load: (instance) => loadContext(s.io.err, instance === undefined ? {} : { instance }),
+              known: (asked) => listInstancesOnDisk(process.env, asked),
+              ambient: process.env,
+              readStdin: () => Bun.stdin.text(),
+              stdinIsTty: process.stdin.isTTY === true,
+            },
+            args,
+          ),
+      },
+    ],
+    run: (args, s) => cmdAgent(s, args),
   },
   // ── The MCP server (M109 spec 03) ──────────────────────────────────────────
   // EXPERIMENTAL. The stdio face of `POST /api/mcp`: an MCP client starts it, it forwards each line to this

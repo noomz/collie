@@ -330,6 +330,18 @@ machine and no name, the verb refuses and lists them, because a token belongs to
 
 [The API over HTTP](api.md) lists every route, the events wait and the marker header each answer carries.
 
+### `collie agent prompt`
+
+```sh
+collie agent prompt <session id> <text...>
+echo "run the tests" | collie agent prompt <session id>
+```
+
+A shorter spelling of `collie api message send <session> --text <text>`. It takes the text from the
+words, or from stdin when none are given, and passes `--subject`, `--request-id`, `--token-file`,
+`--instance` and `--json` through. It needs a `send` token, and the agent sees that a program wrote
+the message, never you. The session id comes from the MCP tool `sessions` or `collie api events`.
+
 ## Put `collie` on your PATH
 
 Run `collie link` to publish `~/.local/bin/collie`:

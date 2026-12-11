@@ -23,6 +23,10 @@ Running a crew? Update the lead first; members follow on their own. Details:
 
 ## [Unreleased]
 
+### Added
+
+- **`collie agent prompt` sends a program's message to one agent session from a terminal.** It is a shorter spelling of `collie api message send`: it takes the session id and the words, or reads the text from stdin, and needs the same `send` token. The agent sees that a program wrote it, never you.
+
 ## [1.32.2] - 2026-12-10
 
 ### Fixed
