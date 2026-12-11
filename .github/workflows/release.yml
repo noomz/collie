@@ -127,7 +127,9 @@ jobs:
   #     with SIGILL on older hardware, which is exactly the hardware a self-hosted tool lives on.
   #     Collie is I/O-bound (a Unix socket and static files), so the baseline penalty is not
   #     observable here.
-  # The matrix ships all four targets; macos-x64 is cross-compiled on the macos-15 row (arm64, like macos-14 before it; #385). A
+  # The matrix ships three targets. FORK (noomz/collie, 2026-12-11): the macos-x64 row (cross-compiled on macos-15) is
+  # dropped: on this account GitHub left that job unacquired four times in a row, and no machine of the fleet is an
+  # Intel Mac. Upstream ships it; restore the row when the fork needs one. A
   # platform with no row gets `collie update`'s honest "no artifact for your platform, build from
   # source" rather than a wrong binary.
   payload:
@@ -145,9 +147,6 @@ jobs:
           - platform: linux-arm64
             runs-on: ubuntu-24.04-arm
             bun-target: bun-linux-arm64
-          - platform: macos-x64
-            runs-on: macos-15
-            bun-target: bun-darwin-x64-baseline
     runs-on: ${{ matrix.runs-on }}
     steps:
       - uses: actions/checkout@v4
