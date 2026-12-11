@@ -30,6 +30,7 @@ Running a crew? Update the lead first; members follow on their own. Details:
 ### Fixed
 
 - **A trick update that only changes line endings shows its lines on a Mac too.** On a machine whose git turns line endings into LF by itself, the approval card showed such a file as changed with nothing to read. Collie now asks git for the exact bytes.
+- **A side panel that stops above the input box no longer hides the box.** A panel drawn down the right of the pane, such as a session sidebar that ends a few rows above the prompt, made Collie miss the input box, so sends from the phone were refused. Collie now sets such a panel aside when it reads the screen, as it already did for a panel that runs the full height. The pane on your phone still shows the whole screen.
 
 ## [1.32.2] - 2026-12-10
 
