@@ -49,6 +49,39 @@
     },
     "frameAlternates": [
       {
+        "walk": "interior",
+        "precedes": true,
+        "top": {
+          "pattern": "^╭─ (?<label>.*?) ─+╮$",
+          "column": 0
+        },
+        "prompt": {
+          "pattern": "^│ > ?(?<draft>(?:(?!\\s{8,}\\S).)*?)\\s*│$",
+          "column": 0
+        },
+        "bottom": {
+          "pattern": "^╰─+╯$",
+          "column": 0
+        },
+        "trailer": {
+          "row": "^│ \\(⎋ to cancel\\)\\s*│$",
+          "hint": true
+        },
+        "continuationIndent": 0,
+        "maxDraftRows": 40,
+        "maxTailRows": 3,
+        "answers": true,
+        "newlineSubmits": true,
+        "submit": [
+          "Enter"
+        ],
+        "secret": {
+          "lead": "^│ .*(?:press ⏎|here):\\s*│$",
+          "tail": true
+        },
+        "note": "The sign-in field of /login (omp 18.6.1, lab 2026-11-15, omp--v18-6-1-login-*.txt): a rounded box titled `Login to ...`, the sign-in address, the steps, `Paste the authorization code (or full redirect URL), then press ⏎:`, the `> ` field and `(⎋ to cancel)`. It shows the text as typed."
+      },
+      {
         "top": {
           "pattern": "^─+(?:\\s+(?<label>\\S.*?))?(?:\\s+─+)?$",
           "minCells": 8,
@@ -195,7 +228,12 @@
     ],
     "placeholders": {
       "texts": [],
-      "sgr": 2
+      "sgr": 2,
+      "fg": [
+        "rgb(107,114,128)"
+      ],
+      "anyStyle": true,
+      "anyStyleNote": "Issue 854, 2026-11-24: after a turn omp's prompt suggestion (`composer.predictions`, on by default since 19.0.0, opt-in since 18.10) fills the empty box in the theme's `dim` colour, one foreground and no attribute. The 102 bundled themes use 92 `dim` colours and omp switches between its dark and light theme with the terminal, so `fg` above names only the default `titanium`. Read only (omp source, v18.22.0 and v19.0.1) and live (18.22.0 under titanium, dark and light): a typed character that does not start the suggestion makes it go, so the probe stands alone in the box; Backspace brings it back; Enter submits only what was typed; Tab or Right accepts it. The Send Protocol and Clear prove the box by that on every read. Fixtures omp--v18-22-0-suggestion-*."
     },
     "volatile": {
       "above": {
@@ -276,6 +314,7 @@
     ],
     "dialogsInBox": true,
     "overlayRows": [
+      "^╭─ Ask(?: · \\d+ of \\d+ answered)? ─+╮$",
       "^\\s*\\d+/\\d+\\s{2}↑/↓ step\\s{2}←/→ user turns\\s{2}f filter\\s{2}.*\\brewind\\b.*\\bcancel\\s*$"
     ],
     "inlineHint": {
@@ -374,5 +413,12 @@
   "paste": {
     "bracketed": true
   },
-  "hooks": {}
+  "hooks": {},
+  "mention": {
+    "lead": "@",
+    "opens": "@",
+    "quote": null,
+    "end": "submit",
+    "note": "Form: omp follows pi, whose usage docs name @path relative to the working folder for a file reference; the recordings omp--v18-6-1-at-popup--w120.txt and omp--v18-12-6-at-popup-two-files--w120.txt show omp's own @ list completing file names of the project folder for `please read @READ`, and reservedLeadsNote says @ only opens that list and never rewrites the text. A quoted path is not proven for omp, so a name with white space is not offered. End: the submit key Ctrl+Q ignores the open @ list (idle.volatile.below.popups.submitIgnores), and bridge/surface/protocol.queued.test.ts sends `please read @READ` with the list open and reads `sent`."
+  }
 }

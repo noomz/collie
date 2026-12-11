@@ -2,8 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 
-import { DOC_PAGE_ALIASES, DOC_PAGES, findDocPage, SKILL_TEMPLATE } from "./docs-embed.ts";
-import { docsTable, pageTitle } from "./docs.ts";
+import { DOC_PAGE_ALIASES, DOC_PAGES, findDocPage, RENAMED_DOC_PAGES, renamedDocPageLine, SKILL_TEMPLATE } from "./docs-embed.ts";
+import { EXIT } from "./io.ts";
+import { cmdDocs, docsTable, pageTitle } from "./docs.ts";
 
 // The drift guard. `cli/docs-embed.ts` is a hand-written list of ten imports, so a page added to
 // `docs/` without a line there would simply not be in the binary and nothing would say so.
@@ -35,7 +36,8 @@ describe("the embedded docs registry", () => {
     for (const page of DOC_PAGES) {
       expect(page.text.length).toBeGreaterThan(0);
       expect(page.text.split("\n").some((l) => l.startsWith("# "))).toBe(true);
-      expect(pageTitle(page)).not.toBe(page.name);
+      // The heading line above is the proof; a title may equal the file stem (`tmux`, `zellij`), so no `not.toBe` here.
+      expect(pageTitle(page).length).toBeGreaterThan(0);
     }
   });
 
@@ -44,6 +46,40 @@ describe("the embedded docs registry", () => {
       expect(page.purpose.trim().length).toBeGreaterThan(0);
       expect(page.purpose).not.toContain("|");
       expect(page.purpose).not.toContain("\n");
+    }
+  });
+
+  test("the multiplexers purpose names every terminal the page's COLLIE_MUX row lists", () => {
+    const page = DOC_PAGES.find((p) => p.name === "multiplexers");
+    const row = page?.text.split("\n").find((l) => l.startsWith("| `COLLIE_MUX` |"));
+    expect(row).toBeDefined();
+    const values = [...row!.matchAll(/`([a-z-]+)`/g)].map((m) => m[1]!).filter((v) => v !== "COLLIE_MUX");
+    expect(values).toContain("herdr-core");
+    // The core reads "the Herdr core" in prose, never `herdr-core`.
+    for (const value of values) expect(page!.purpose.toLowerCase()).toContain(value === "herdr-core" ? "herdr core" : value);
+  });
+
+  test("Terminals opens with a list that links every terminal page, and each page links back", () => {
+    const overview = DOC_PAGES.find((p) => p.name === "multiplexers")!.text;
+    const firstSection = overview.split("\n").find((l) => l.startsWith("## "));
+    expect(firstSection).toBe("## Pick your terminal");
+    const section = overview.split("\n## ")[1]!.split("\n## ")[0]!;
+    for (const name of ["herdr", "tmux", "zellij", "rex"]) {
+      expect(section).toContain(`](${name}.md)`);
+      expect(DOC_PAGES.find((p) => p.name === name)?.text).toContain("](multiplexers.md)");
+    }
+  });
+
+  test("each terminal page opens with a Set it up section that holds how to turn it on", () => {
+    for (const name of ["herdr", "tmux", "zellij", "rex"]) {
+      const text = DOC_PAGES.find((p) => p.name === name)!.text;
+      const sections = text.split("\n## ");
+      // Title and opening paragraph first, then Set it up before any notes.
+      expect(sections[1]!.startsWith("Set it up\n")).toBe(true);
+      // Rex's notes already hold its start line, so its section links to them instead of saying it twice.
+      const holds = name === "rex" ? "](#rex-notes)" : `COLLIE_MUX=${name} collie start`;
+      expect(sections[1]).toContain(holds);
+      expect(sections[1]).toContain("collie restart");
     }
   });
 
@@ -74,6 +110,27 @@ describe("the embedded docs registry", () => {
 
   test("an unknown name resolves to nothing", () => {
     expect(findDocPage("herd")).toBeUndefined();
+  });
+
+  test("the Hill page is Asks now: the old name is unknown, and the error line names the new page", () => {
+    expect(findDocPage("hill")).toBeUndefined();
+    expect(findDocPage("asks")?.name).toBe("asks");
+    expect(renamedDocPageLine("hill")).toBe("hill is now asks");
+    expect(renamedDocPageLine("herd")).toBeUndefined();
+    expect(renamedDocPageLine("constructor")).toBeUndefined();
+    const out: string[] = [];
+    const err: string[] = [];
+    expect(cmdDocs({ out: (line) => out.push(line), err: (line) => err.push(line) }, ["hill"])).toBe(EXIT.USAGE);
+    expect(out).toEqual([]);
+    expect(err[0]).toBe("error: no page named `hill` is embedded in this binary");
+    expect(err[1]).toBe("hill is now asks");
+  });
+
+  test("a renamed page points at a page that exists, and is not itself a page", () => {
+    for (const [old, now] of Object.entries(RENAMED_DOC_PAGES)) {
+      expect(DOC_PAGES.map((p) => p.name)).not.toContain(old);
+      expect(DOC_PAGES.map((p) => p.name)).toContain(now);
+    }
   });
 
   test("the skill text holds both placeholders the printer resolves", () => {

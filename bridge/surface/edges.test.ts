@@ -16,8 +16,9 @@ import { muxOk, type MuxGrid, type MuxGridRequest, type MuxOutcome } from "../mu
 import type { JsonValue } from "../json.ts";
 import type { AgentView } from "../types.ts";
 import { isFree, modalWord } from "../../web/src/lib/surface/surface.ts";
-import { deliverEdge, EDGE_MAX_AGE_MS, EDGE_TAG, EdgeRouter, HOOK_LIVENESS_MS, kindOfEdge, modelAfter, placeEdge, type EdgeHoldInfo, type EdgeSinks, type EdgeTarget, type PlacedEdge, type SavedSource, type SourceStore } from "./edges.ts";
+import { deliverEdge, EDGE_MAX_AGE_MS, EDGE_TAG, EdgeRouter, HOOK_LIVENESS_MS, kindOfEdge, modelAfter, placeEdge, promptsAfter, promptStateAfter, promptStateOf, type EdgeHoldInfo, type EdgeRouterDeps, type EdgeSinks, type EdgeTarget, type PlacedEdge, type SavedSource, type SourceStore } from "./edges.ts";
 import { SurfaceShadow } from "./shadow.ts";
+import type { ProcessRow, ProcessTable } from "./relay.ts";
 
 const PANES = join(import.meta.dir, "..", "..", "web", "src", "fixtures", "panes");
 const screen = (name: string): string => readFileSync(join(PANES, name), "utf8");
@@ -68,6 +69,20 @@ function foreground(pids: (number | undefined)[]): (paneId: string) => Promise<M
   return () => Promise.resolve(muxOk(pids.map((pid) => (pid === undefined ? { argv: ["x"] } : { argv: ["x"], pid }))));
 }
 
+/** A process table's rows by pid, as a test writes them. */
+type ProcessRows = Record<number, ProcessRow>;
+
+function viaTable(rows: ProcessRows): ProcessTable & { reads: number[] } {
+  const reads: number[] = [];
+  return {
+    reads,
+    row: (pid) => {
+      reads.push(pid);
+      return Promise.resolve(rows[pid] ?? null);
+    },
+  };
+}
+
 describe("placing an edge", () => {
   test("keys an edge to its pid and places it on the one pane its marker names", async () => {
     const placed = await placeEdge(record(), [target()], alive);
@@ -104,9 +119,35 @@ describe("placing an edge", () => {
 
   test("checks the pid against the pane's foreground where the multiplexer reports pids", async () => {
     expect((await placeEdge(record(), [target({ foreground: foreground([PID, 5]) })], alive)).kind).toBe("placed");
-    expect(await placeEdge(record(), [target({ foreground: foreground([5, 6]) })], alive)).toEqual({ kind: "dropped", reason: "not-foreground" });
+    // Dropped, with the pane its markers matched: another process of that pane wrote it.
+    expect(await placeEdge(record(), [target({ foreground: foreground([5, 6]) })], alive)).toEqual({ kind: "dropped", reason: "not-foreground", pane: { session: "main", paneId: "w1:p1" } });
     // No pid reported (argv only): the marker and the live pid are the evidence.
     expect((await placeEdge(record(), [target({ foreground: foreground([undefined]) })], alive)).kind).toBe("placed");
+  });
+
+  test("places an edge whose agent runs under a session host that names the foreground viewer, and says which viewer", async () => {
+    // The field shape (2026-12-02): viewer 5 in the pane's foreground, a session host that names it and a pty host under it, the agent under those.
+    const rows = {
+      5: { ppid: 2, start: 100, argv0: "claude" },
+      6: { ppid: 5, start: 200, argv0: "/opt/claude/bin/claude", argv: ["/opt/claude/bin/claude", "daemon", "run", "--spawned-by", "5"] },
+      7: { ppid: 6, start: 300, argv0: "/opt/claude/host/claude" },
+      [PID]: { ppid: 7, start: START, argv0: "/opt/claude/versions/9.9.9" },
+    } satisfies ProcessRows;
+    const relayed = await placeEdge(record(), [target({ foreground: foreground([5]) })], alive, viaTable(rows));
+    expect(relayed.kind === "placed" && relayed.relayedBy).toBe(5);
+    // A shell between the viewer and the agent: a nested run, still dropped.
+    const nested = await placeEdge(record(), [target({ foreground: foreground([5]) })], alive, viaTable({ ...rows, 6: { ppid: 5, start: 200, argv0: "/bin/bash" } }));
+    expect(nested).toEqual({ kind: "dropped", reason: "not-foreground", pane: { session: "main", paneId: "w1:p1" } });
+    // A name chain with no session host: dropped.
+    const named = await placeEdge(record(), [target({ foreground: foreground([5]) })], alive, viaTable({ ...rows, 6: { ppid: 5, start: 200, argv0: "claude" } }));
+    expect(named.kind).toBe("dropped");
+    // No table: dropped as before.
+    expect((await placeEdge(record(), [target({ foreground: foreground([5]) })], alive)).kind).toBe("dropped");
+    // The agent in the foreground itself needs no walk.
+    const direct = viaTable(rows);
+    const placed = await placeEdge(record(), [target({ foreground: foreground([PID]) })], alive, direct);
+    expect(placed.kind === "placed" && placed.relayedBy).toBeUndefined();
+    expect(direct.reads).toEqual([]);
   });
 
   test("maps the event to a kind through the edge's own harness profile", () => {
@@ -125,20 +166,23 @@ class FakeSpool implements EdgeSpool {
   }
 }
 
-function router(targets: EdgeTarget[], liveness: BeaconLiveness = alive) {
+function router(targets: EdgeTarget[], liveness: BeaconLiveness = alive, table?: ProcessTable) {
   const spool = new FakeSpool();
   const lines: string[] = [];
   const drops: string[] = [];
+  const foreign: string[] = [];
   let clock = 1_000_000;
-  const r = new EdgeRouter({
+  const deps: EdgeRouterDeps = {
     spool,
     liveness,
     targets: () => targets,
     onDrop: (_record, reason) => drops.push(reason),
+    onForeign: (pane, pid, ended) => foreign.push(`${pane.session}/${pane.paneId} ${String(pid)}${ended ? " end" : ""}`),
     log: (line) => lines.push(line),
     now: () => clock,
-  });
-  return { r, spool, lines, drops, advance: (ms: number) => (clock += ms) };
+  };
+  const r = new EdgeRouter(table === undefined ? deps : { ...deps, table });
+  return { r, spool, lines, drops, foreign, advance: (ms: number) => (clock += ms) };
 }
 
 describe("the edge router", () => {
@@ -162,6 +206,45 @@ describe("the edge router", () => {
     expect(got).toEqual([]);
     expect(drops).toEqual(["unparsed", "old", "dead-pid"]);
     expect(lines.filter((line) => line.includes(`${EDGE_TAG}.dropped`))).toEqual([`[surface] ${EDGE_TAG}.dropped reason=dead-pid event=Stop pid=99`]);
+  });
+
+  test("a not-foreground edge is dropped and told as another process of the pane, its end too; a subagent's and an unplaced one are not", async () => {
+    const got: { paneId: string; edge: PlacedEdge }[] = [];
+    const { r, spool, drops, foreign } = router([target({ got, foreground: foreground([5]) })]);
+    spool.files.push(
+      JSON.stringify(record({ event: "PostToolUse" })),
+      JSON.stringify(record({ event: "SessionEnd" })),
+      JSON.stringify(record({ event: "PostToolUse", agent: "sub-1" })),
+      JSON.stringify(record({ pid: 99 })),
+    );
+    await r.tick();
+    expect(got).toEqual([]);
+    expect(drops).toEqual(["not-foreground", "not-foreground", "not-foreground", "dead-pid"]);
+    expect(foreign).toEqual([`main/w1:p1 ${String(PID)}`, `main/w1:p1 ${String(PID)} end`]);
+  });
+
+  test("an edge of an agent the foreground viewer hosts is placed, the pane's hooks read live, and it is still told as another process", async () => {
+    const rows = {
+      5: { ppid: 2, start: 100, argv0: "claude" },
+      6: { ppid: 5, start: 200, argv0: "claude", argv: ["claude", "--spawned-by", "5"] },
+      [PID]: { ppid: 6, start: START, argv0: "/opt/claude/versions/9.9.9" },
+    } satisfies ProcessRows;
+    const got: { paneId: string; edge: PlacedEdge }[] = [];
+    const { r, spool, lines, drops, foreign } = router([target({ got, foreground: foreground([5]) })], alive, viaTable(rows));
+    spool.files.push(JSON.stringify(record({ event: "UserPromptSubmit" })), JSON.stringify(record({ event: "Stop" })));
+    await r.tick();
+    expect(got.map((g) => [g.paneId, g.edge.kind])).toEqual([
+      ["w1:p1", "prompt"],
+      ["w1:p1", "stop"],
+    ]);
+    expect(drops).toEqual([]);
+    expect(r.hooksOf("main", "w1:p1")).toBe("live");
+    expect(lines.filter((line) => line.includes(EDGE_TAG)).every((line) => line.includes("via=5"))).toBe(true);
+    expect(foreign).toEqual([`main/w1:p1 ${String(PID)}`, `main/w1:p1 ${String(PID)}`]);
+    spool.files.push(JSON.stringify(record({ event: "SessionEnd" })));
+    await r.tick();
+    expect(foreign.at(-1)).toBe(`main/w1:p1 ${String(PID)} end`);
+    expect(r.hooksOf("main", "w1:p1")).toBe("none");
   });
 
   test("counts a foreign-mux edge and never logs it, while a no-pane edge of the same namespace is logged", async () => {
@@ -415,6 +498,127 @@ describe("the live sources across a restart", () => {
   });
 });
 
+describe("the prompt latch (a new conversation is told from one with a past)", () => {
+  const start = (source: string | undefined, at = 1_000_100) => {
+    const edge = record({ event: "SessionStart", at });
+    return JSON.stringify(source === undefined ? edge : { ...edge, source });
+  };
+  const prompt = (at = 1_000_200) => JSON.stringify(record({ event: "UserPromptSubmit", at }));
+  const stop = (at = 1_000_300) => JSON.stringify(record({ event: "Stop", at }));
+  const end = (at = 1_000_400) => JSON.stringify(record({ event: "SessionEnd", at }));
+  const feed = async (r: EdgeRouter, spool: FakeSpool, ...files: string[]) => {
+    for (const file of files) {
+      spool.files.push(file);
+      await r.tick();
+    }
+  };
+  const state = (r: EdgeRouter) => r.noPromptYet("main", "w1:p1");
+
+  test("a start of a new conversation says no prompt yet, and a prompt ends that", async () => {
+    const { r, spool } = router([target()]);
+    expect(state(r)).toBe(false);
+    await feed(r, spool, start("startup"));
+    expect(state(r)).toBe(true);
+    await feed(r, spool, stop());
+    expect(state(r)).toBe(true);
+    await feed(r, spool, prompt());
+    expect(state(r)).toBe(false);
+    await feed(r, spool, stop());
+    expect(state(r)).toBe(false);
+  });
+
+  test("a pane reopened with no prompt sent keeps saying so, whatever the other panes do", async () => {
+    const { r, spool } = router([target()]);
+    await feed(r, spool, start("startup"), stop(), stop());
+    expect(state(r)).toBe(true);
+    expect(r.noPromptYet("main", "w1:p2")).toBe(false);
+  });
+
+  test("a resumed or forked start makes the state unknown, a compacted or other start keeps it, none makes one known", async () => {
+    for (const source of ["resume", "compact", "fork", "teleport", undefined]) {
+      const forgets = source === "resume" || source === "fork";
+      const fresh = router([target()]);
+      await feed(fresh.r, fresh.spool, start(source));
+      expect(state(fresh.r)).toBe(false);
+      const prompted = router([target()]);
+      await feed(prompted.r, prompted.spool, start("startup"), prompt(), start(source, 1_000_500));
+      expect(state(prompted.r)).toBe(false);
+      const quiet = router([target()]);
+      await feed(quiet.r, quiet.spool, start("startup"), start(source, 1_000_500));
+      expect(state(quiet.r)).toBe(!forgets);
+    }
+  });
+
+  test("a clear after prompts starts a new conversation, and a startup after an end does too", async () => {
+    const { r, spool } = router([target()]);
+    await feed(r, spool, start("startup"), prompt(), stop());
+    expect(state(r)).toBe(false);
+    await feed(r, spool, start("clear", 1_000_500));
+    expect(state(r)).toBe(true);
+    await feed(r, spool, prompt(1_000_600), end(1_000_700));
+    expect(state(r)).toBe(false);
+    await feed(r, spool, start("startup", 1_000_800));
+    expect(state(r)).toBe(true);
+  });
+
+  test("a source joined mid-session, or in another process of the pane, is unknown until a new conversation starts", async () => {
+    const { r, spool } = router([target()]);
+    await feed(r, spool, stop());
+    expect(state(r)).toBe(false);
+    await feed(r, spool, start("startup", 1_000_500));
+    expect(state(r)).toBe(true);
+    // The same pane under another pid that no start opened: it does not inherit the fact.
+    const known = { pid: PID, pidStartTime: START, prompt: "no-prompt-yet" as const };
+    expect(promptStateAfter(known, record({ event: "Stop" }), "stop")).toBe("no-prompt-yet");
+    expect(promptStateAfter(known, record({ event: "Stop", pid: PID + 1 }), "stop")).toBe("unknown");
+    expect(promptStateAfter(known, record({ event: "Stop", pidStartTime: START + 1 }), "stop")).toBe("unknown");
+    expect(promptStateAfter(known, record({ event: "SessionStart", pid: PID + 1, source: "startup" }), "start")).toBe("no-prompt-yet");
+    expect(promptStateAfter(known, record({ event: "SessionStart", pid: PID + 1, source: "resume" }), "start")).toBe("unknown");
+  });
+
+  test("a restarted bridge keeps the latch, and a record saved before the latch reads unknown", async () => {
+    const saved: SavedSource[][] = [];
+    const store: SourceStore = { load: () => saved.at(-1) ?? [], save: (sources) => void saved.push([...sources]) };
+    const spool = new FakeSpool();
+    const first = new EdgeRouter({ spool, store, liveness: alive, targets: () => [target()], log: () => undefined, now: () => 1_000_500 });
+    await feed(first, spool, start("startup"));
+    expect(saved.at(-1)?.map((s) => s.prompt)).toEqual(["no-prompt-yet"]);
+    const restarted = new EdgeRouter({ spool: new FakeSpool(), store, liveness: alive, targets: () => [target()], log: () => undefined, now: () => 2_000_000 });
+    await restarted.tick();
+    expect(restarted.noPromptYet("main", "w1:p1")).toBe(true);
+    // A prompt after the first run is saved too, and the restart reads it.
+    await feed(first, spool, prompt());
+    expect(saved.at(-1)?.map((s) => s.prompt)).toEqual(["prompted"]);
+    const later = new EdgeRouter({ spool: new FakeSpool(), store, liveness: alive, targets: () => [target()], log: () => undefined, now: () => 2_000_000 });
+    await later.tick();
+    expect(later.noPromptYet("main", "w1:p1")).toBe(false);
+    // An older saved record has no latch at all.
+    const [only] = saved.at(-1) ?? [];
+    const { prompt: _latch, ...old } = only!;
+    const aged = new EdgeRouter({ spool: new FakeSpool(), store: { load: () => [old], save: () => undefined }, liveness: alive, targets: () => [target()], log: () => undefined, now: () => 2_000_000 });
+    await aged.tick();
+    expect(aged.hooksOf("main", "w1:p1")).toBe("live");
+    expect(aged.noPromptYet("main", "w1:p1")).toBe(false);
+  });
+
+  test("a saved word that is not a latch reads as unknown", () => {
+    expect(promptStateOf("no-prompt-yet")).toBe("no-prompt-yet");
+    expect(promptStateOf("prompted")).toBe("prompted");
+    for (const bad of ["unknown", "yes", 1, null, undefined, {}]) expect(promptStateOf(bad)).toBe("unknown");
+  });
+
+  test("the parse keeps a start's source, and drops one that is not a short lower-case word, never the edge", () => {
+    const parse = (source: JsonValue) => parseEdge(JSON.stringify({ ...record({ event: "SessionStart" }), source }));
+    expect(parse("startup")?.source).toBe("startup");
+    for (const bad of ["Startup", "start up", "s".repeat(33), "", 7, null, ["startup"]]) {
+      const edge = parse(bad);
+      expect(edge?.event).toBe("SessionStart");
+      expect(edge?.source).toBeUndefined();
+    }
+    expect(parseEdge(JSON.stringify(record({ event: "SessionStart" })))?.source).toBeUndefined();
+  });
+});
+
 describe("edges in the shadow", () => {
   test("never free: a Stop edge while the screen still shows the spinner keeps the turn running", async () => {
     const s = shadowRig();
@@ -641,5 +845,55 @@ describe("a subagent's edge is not the pane's (2026-10-17 field case)", () => {
     deliverEdge(sinks, "w1:p9", { kind: "prompt", record: record({ event: "UserPromptSubmit", promptHash: "h1" }), at: 0 });
     expect(unfolded).toEqual(["prompt"]);
     expect(prompts).toEqual(["h1"]);
+  });
+});
+
+// ADR 0197: a send's `unknown` waits for the agent's prompt edge only where the pane's hooks send one. A Codex
+// pane with only the turn-end notifier (the bare `hooks install codex`) has a live source that never will.
+describe("whether a pane's hooks send prompt edges", () => {
+  const codex = (over: Partial<EdgeRecord>) => JSON.stringify(record({ harness: "codex", ...over }));
+  const feed = async (r: EdgeRouter, spool: FakeSpool, ...files: string[]) => {
+    for (const file of files) {
+      spool.files.push(file);
+      await r.tick();
+    }
+  };
+
+  test("no source, or a source of stops only, says no; a prompt or a start of the same process says yes", async () => {
+    const { r, spool } = router([target()]);
+    expect(r.promptEdgesOf("main", "w1:p1")).toBe(false);
+    await feed(r, spool, codex({ event: "agent-turn-complete" }), codex({ event: "agent-turn-complete", at: 1_000_100 }));
+    expect(r.hooksOf("main", "w1:p1")).toBe("live");
+    expect(r.promptEdgesOf("main", "w1:p1")).toBe(false);
+    await feed(r, spool, codex({ event: "UserPromptSubmit", at: 1_000_200 }), codex({ event: "Stop", at: 1_000_300 }));
+    expect(r.promptEdgesOf("main", "w1:p1")).toBe(true);
+    expect(r.promptEdgesOf("main", "w1:p2")).toBe(false);
+    const started = router([target()]);
+    await feed(started.r, started.spool, codex({ event: "SessionStart", source: "startup" }));
+    expect(started.r.promptEdgesOf("main", "w1:p1")).toBe(true);
+  });
+
+  test("another process of the pane does not inherit it", () => {
+    const known = { pid: PID, pidStartTime: START, prompts: true };
+    expect(promptsAfter(known, record({ event: "Stop" }), "stop")).toBe(true);
+    expect(promptsAfter(known, record({ event: "Stop", pid: PID + 1 }), "stop")).toBe(false);
+    expect(promptsAfter(known, record({ event: "Stop", pidStartTime: START + 1 }), "stop")).toBe(false);
+    expect(promptsAfter(undefined, record({ event: "UserPromptSubmit" }), "prompt")).toBe(true);
+  });
+
+  test("a restarted bridge reads it back from the saved latch or record, and not from a source of stops", async () => {
+    const saved: SavedSource[][] = [];
+    const store: SourceStore = { load: () => saved.at(-1) ?? [], save: (sources) => void saved.push([...sources]) };
+    const spool = new FakeSpool();
+    const first = new EdgeRouter({ spool, store, liveness: alive, targets: () => [target()], log: () => undefined, now: () => 1_000_500 });
+    await feed(first, spool, codex({ event: "agent-turn-complete" }));
+    const quiet = new EdgeRouter({ spool: new FakeSpool(), store, liveness: alive, targets: () => [target()], log: () => undefined, now: () => 2_000_000 });
+    await quiet.tick();
+    expect(quiet.hooksOf("main", "w1:p1")).toBe("live");
+    expect(quiet.promptEdgesOf("main", "w1:p1")).toBe(false);
+    await feed(first, spool, codex({ event: "UserPromptSubmit", at: 1_000_100 }), codex({ event: "Stop", at: 1_000_200 }));
+    const later = new EdgeRouter({ spool: new FakeSpool(), store, liveness: alive, targets: () => [target()], log: () => undefined, now: () => 2_000_000 });
+    await later.tick();
+    expect(later.promptEdgesOf("main", "w1:p1")).toBe(true);
   });
 });

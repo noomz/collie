@@ -96,6 +96,14 @@ const MODALS_WITH_A_WAY_OUT = [
   "omp--v18-10-ask-long.txt",
   "omp--v18-10-ask-long-expanded.txt",
   "omp--v18-10-ask-revisited.txt",
+  // omp 18.18.2's batch: the current tab on a background with no bold; the review lifts only once
+  // every question has an answer, so the unanswered review is a modal that takes the card.
+  "omp--v18-18-2-ask-batch--w120.txt",
+  "omp--v18-18-2-ask-batch-moved--w120.txt",
+  "omp--v18-18-2-ask-batch-second--w120.txt",
+  "omp--v18-18-2-ask-batch-third--w120.txt",
+  "omp--v18-18-2-ask-batch-review--w120.txt",
+  "omp--v18-18-2-ask-batch-review-unanswered--w120.txt",
   // The compact model picker (`/switch`, Alt+P) in omp 18.4.10. Its footer ends `⎋ close · Alt+P task
   // model`, one segment past the way out (modal.ts header). The session state is LIFTED (omp/switch.ts)
   // and draws no card; the task-model state, the `@` quick-roles state, a search with no match and the
@@ -103,6 +111,57 @@ const MODALS_WITH_A_WAY_OUT = [
   // pane clips (CLIPPED below), so the cohort is DERIVED: every `omp--v18-4-switch*` capture but that one.
   // A new capture of the picker joins by its name.
   ...SWITCH_WITH_A_WAY_OUT,
+  // omp 18.17.0 (2026-11-06): the picker in the `unicode` and `nerd` presets, and the `/usage` dashboard,
+  // a full-screen modal whose footer is `r refresh · ⏎ details · ⎋ close`.
+  "omp--v18-17-0-nerd-switch--w120.txt",
+  "omp--v18-17-0-nerd-switch-moved--w120.txt",
+  "omp--v18-17-0-nerd-switch-search--w120.txt",
+  "omp--v18-17-0-switch--w120.txt",
+  "omp--v18-17-0-usage-dashboard--w120.txt",
+  // omp 18.16.0's plan review, options focused: the footer ends `· ⎋ cancel`. Lifted (omp/plan-review.ts),
+  // so these draw no card; the gate still reads the modal. The regions-focused and clipped captures
+  // name no way out and stay below.
+  "omp--v18-16-0-plan-review--w80.txt",
+  "omp--v18-16-0-plan-review-contents--w140.txt",
+  "omp--v18-16-0-plan-review-moved--w80.txt",
+  "omp--v18-16-0-plan-review-slider--w140.txt",
+  "omp--v18-16-0-plan-review-slider-moved--w140.txt",
+  // omp 18.18.0 under the `nerd` preset (2026-11-08): the batched Ask, its review (complete and unanswered),
+  // the plan review and the picker. Every footer ends in the preset's own escape keycap and its verb. The
+  // divided approval is not here in any preset: its footer ends `type to deny and steer`.
+  "omp--v18-18-0-nerd-ask-batch--w250.txt",
+  "omp--v18-18-0-nerd-ask-batch-q2--w250.txt",
+  "omp--v18-18-0-nerd-ask-batch-saved--w250.txt",
+  "omp--v18-18-0-nerd-ask-review--w250.txt",
+  "omp--v18-18-0-nerd-ask-review-unanswered--w250.txt",
+  "omp--v18-18-0-nerd-plan-review--w250.txt",
+  "omp--v18-18-0-nerd-plan-review-moved--w250.txt",
+  "omp--v18-18-0-nerd-switch--w250.txt",
+  // omp 19's Ask form with the keys (issue 866): no footer; the whole form over omp's working row and its
+  // escape keycap is the evidence (omp/ask-form.ts). After Ctrl+C the composer has the keys, so the two
+  // `-composer` captures are not here.
+  // omp 19.0.0 (the live lab): the forms, and the review page with its pointer on Submit, answer or none.
+  "omp--v19-0-0-ask-multi--w120.txt",
+  "omp--v19-0-0-ask-recommended--w120.txt",
+  "omp--v19-0-0-ask-review--w120.txt",
+  "omp--v19-0-0-ask-review--w80.txt",
+  "omp--v19-0-0-ask-review-empty--w120.txt",
+  "omp--v19-0-0-ask-review-third--w120.txt",
+  "omp--v19-0-0-ask-single--w120.txt",
+  "omp--v19-0-0-ask-single--w80.txt",
+  "omp--v19-0-0-ask-single-moved--w120.txt",
+  "omp--v19-0-0-ask-single-third--w120.txt",
+  "omp--v19-1-1-ask-multi--w89.txt",
+  "omp--v19-1-1-ask-single--w89.txt",
+  // omp 19.1.1 (the live lab of 2026-11-30): the form with and without a default, and its review page.
+  // The pointer on `Other` (`-review-up`) is read as no form, so it is not here (omp.test.ts, the known gap).
+  "omp--v19-1-1-ask-default--w120.txt",
+  "omp--v19-1-1-ask-default-moved--w120.txt",
+  "omp--v19-1-1-ask-nodefault--w120.txt",
+  "omp--v19-1-1-ask-nodefault-moved--w120.txt",
+  "omp--v19-1-1-ask-review--w120.txt",
+  "omp--v19-2-0-ask-multi--w89.txt",
+  "omp--v19-2-0-ask-single--w89.txt",
 ];
 
 // The `/tree` picker is a modal that prints NO way out: omp clips its hint row and neither capture

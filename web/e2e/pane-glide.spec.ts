@@ -250,7 +250,12 @@ test("a dashboard row glides its dot, tile and name into the pane header, with n
     type: "timing",
     description: `pointerdown→click ${Math.round(taps.click - taps.down)}ms, click→start ${Math.round(forward!.startAt - taps.click)}ms, start→ready ${Math.round(frozen)}ms, longest frame gap ${Math.round(gap)}ms`,
   });
-  expect(frozen).toBeLessThan(400);
+  // The render budget is a CPU measurement, not a behaviour check. This screen renders in 190-200 ms
+  // idle under WebKit locally, 508-834 ms pinned to one busy core, and 441-525 ms on GitHub's WebKit
+  // runner (two workers), so 400 ms failed there on nearly every run since 2026-10-29. The arrive cap
+  // (ARRIVE_TIMEOUT_MS) never fired in any of them; the no-slide check above guards the behaviour.
+  // Chromium keeps 400 ms, WebKit gets 1000 ms.
+  expect(frozen).toBeLessThan(testInfo.project.name === "app-phone-webkit" ? 1000 : 400);
   await expectNoGlideLeft(page);
 });
 
@@ -403,11 +408,14 @@ async function rowOnScreen(page: Page): Promise<boolean> {
   }, W1);
 }
 
+/** How long the slow-read case holds each pane read back. */
+const SLOW_READ_MS = 500;
+
 test("a slow pane read opens the plain way, with the slide, and the screen never freezes", async ({ page }, testInfo) => {
   await instrument(page);
-  // Registered after the stub, so it answers first: every pane read takes 500 ms.
+  // Registered after the stub, so it answers first: every pane read takes SLOW_READ_MS.
   await page.route(/\/api\/pane\/[^/?]+(\?.*)?$/u, async (route) => {
-    await new Promise((r) => setTimeout(r, 500));
+    await new Promise((r) => setTimeout(r, SLOW_READ_MS));
     await route.fallback();
   });
   const reads: string[] = [];
@@ -432,14 +440,21 @@ test("a slow pane read opens the plain way, with the slide, and the screen never
     type: "timing",
     description: `slow read: pointerdown→click ${Math.round(taps.click - taps.down)}ms, click→first pane frame ${Math.round(arrivedAt - taps.click)}ms`,
   });
-  // The tap cost what the read cost, and no more than the wait on top: the pane's first frame comes
-  // within the 500 ms read plus READY_WAIT_MS and a render.
-  expect(arrivedAt - taps.down).toBeLessThan(500 + 120 + 200);
+  // No wall-clock bound on the tap: a shared CI runner 30 to 40% slower failed one at 853 ms with no
+  // fault in the app (2026-11-18). The structure is checked instead: the loader waited on the read
+  // the finger started and made none of its own (the reads above), and the wait for the first Chat
+  // page counts from the start of the switch, pinned with a fake clock in `src/lib/loaders.test.ts`.
+  // The timing stays in the annotation for a person to read.
   await expect(screen(page)).toHaveClass(/slide-in-from-right/u);
-  // Frames kept coming the whole time the read was out: the old screen stayed live.
+  // Frames kept coming the whole time the read was out: the old screen stayed live. A frozen screen
+  // is one gap as long as the read (SLOW_READ_MS), because nothing paints while the page waits. A
+  // bound of 150 ms was a dropped-frame meter, not that check: this case measured 92 to 116 ms
+  // pinned to one core, and 162 and 150 ms on GitHub's WebKit runner, with no fault in the app
+  // (v1.31.0-edge.1, 2026-11-24). So the bound is half the read, which the runner's slowness stays
+  // far under and a real freeze (a full read) stays far over.
   const gap = await longestFrameGap(page, tapAt, arrivedAt);
   testInfo.annotations.push({ type: "timing", description: `slow read: longest frame gap ${Math.round(gap)}ms` });
-  expect(gap).toBeLessThan(150);
+  expect(gap).toBeLessThan(SLOW_READ_MS / 2);
 });
 
 test("with reduced motion the tap and the back arrow navigate with no view transition", async ({ page }) => {

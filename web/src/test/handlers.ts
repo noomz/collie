@@ -24,6 +24,9 @@ import type {
   TranscriptEntry,
   TranscriptPart,
   WorkspaceView,
+  PinFull,
+  PinRow,
+  LaunchersResponse,
 } from "@/lib/types";
 import { asJsonObject, asJsonString, parseJsonObject, type JsonObject } from "@/lib/json";
 import type { Surface } from "@/lib/surface/surface";
@@ -134,7 +137,7 @@ export const fixtureSnapshot: SnapshotResponse = {
 
 /** Lead + one reachable peer + one that is up but speaking another protocol version. */
 export const fixtureServers: ServerSummary[] = [
-  { id: "bluefin", name: "bluefin", isLead: true, reachable: true, protocol: "ok", lastSeenAt: 1_000 },
+  { id: "lodge", name: "lodge", isLead: true, reachable: true, protocol: "ok", lastSeenAt: 1_000 },
   { id: "workshop", name: "workshop", isLead: false, reachable: true, protocol: "ok", lastSeenAt: 990 },
   {
     id: "attic",
@@ -153,8 +156,8 @@ export const fixtureServers: ServerSummary[] = [
  * single cross-host list.
  */
 export const fixtureCrewAgents: AgentView[] = [
-  { ...fixtureAgents[0]!, host: "bluefin" },
-  { ...fixtureAgents[1]!, host: "bluefin" },
+  { ...fixtureAgents[0]!, host: "lodge" },
+  { ...fixtureAgents[1]!, host: "lodge" },
   {
     paneId: "w1:p1",
     workspaceId: "w1",
@@ -175,14 +178,14 @@ export const fixtureCrewShellPanes: AgentView[] = fixtureShellPanes.map((p) => {
   // a fresh object literal plus a spread, and it says plainly that `host` is the ONLY difference
   // from the solo fixture.
   const packed = structuredClone(p);
-  packed.host = "bluefin";
+  packed.host = "lodge";
   return packed;
 });
 
 /** Both machines run a session called "default" — which is why the switchers stay separate. */
 export const fixtureCrewSessions: SessionSummary[] = [
-  { ...fixtureSessions[0]!, host: "bluefin" },
-  { ...fixtureSessions[1]!, host: "bluefin" },
+  { ...fixtureSessions[0]!, host: "lodge" },
+  { ...fixtureSessions[1]!, host: "lodge" },
   { name: "default", isPrimary: true, reachable: true, agents: 1, working: 0, blocked: 1, host: "workshop" },
 ];
 
@@ -193,7 +196,7 @@ export const fixtureCrewSessions: SessionSummary[] = [
  * machine's counts; `(host, workspaceId)` is what keeps them apart.
  */
 export const fixtureCrewWorkspaces: WorkspaceView[] = [
-  ...fixtureWorkspaces.map((w) => Object.assign({}, w, { host: "bluefin" })),
+  ...fixtureWorkspaces.map((w) => Object.assign({}, w, { host: "lodge" })),
   {
     workspaceId: "w1",
     number: 1,
@@ -207,7 +210,7 @@ export const fixtureCrewWorkspaces: WorkspaceView[] = [
 ];
 
 export const fixtureCrewTabs: TabView[] = [
-  ...fixtureTabs.map((t) => Object.assign({}, t, { host: "bluefin" })),
+  ...fixtureTabs.map((t) => Object.assign({}, t, { host: "lodge" })),
   { tabId: "w1:t1", workspaceId: "w1", number: 1, label: "1", focused: false, paneCount: 1, host: "workshop" },
 ];
 
@@ -238,12 +241,12 @@ export const fixtureCrewSnapshot: SnapshotResponse = {
  */
 export const fixtureCrewStatus: CrewStatusResponse = {
   crew: { id: "pk1", name: "home", secretGeneration: 3, rotatedAt: 100_000 },
-  self: { id: "bluefin", name: "bluefin", version: "0.30.0" },
+  self: { id: "lodge", name: "lodge", version: "0.30.0" },
   deputy: { id: "workshop", warrantGeneration: 2 },
   members: [
     {
-      id: "bluefin",
-      name: "bluefin",
+      id: "lodge",
+      name: "lodge",
       isLead: true,
       health: "reachable",
       lastSeenAt: 1_000,
@@ -293,6 +296,42 @@ export const fixtureNewTab: Extract<CreateResponse, { ok: true }> = {
     workspaceLabel: "collie",
     tabId: "w2:t9",
     cwd: "/home/you/collie",
+  },
+};
+
+/**
+ * A machine's launcher list with something to offer (M91, the New tab sheet): two agents Collie knows,
+ * one not installed, an operator's agent row that skips prompts, the shell, and one command row. The
+ * default `/api/launchers` world below sends none of this, so every "+" there still makes a bare shell;
+ * a case that wants the sheet serves this. Shared by the unit layer and the browser tier's stub.
+ */
+export const fixtureLaunchersWithAgents: LaunchersResponse = {
+  launchers: [],
+  home: "/home/you",
+  harnesses: [
+    { id: "claude", label: "Claude Code", found: true },
+    { id: "codex", label: "Codex", found: false },
+  ],
+  items: [
+    { key: "harness:claude", start: { harness: "claude" }, group: "agents", label: "Claude Code", harness: "claude", source: "builtin", noPrompts: false, branch: true, available: true },
+    { key: "harness:codex", start: { harness: "codex" }, group: "agents", label: "Codex", harness: "codex", source: "builtin", noPrompts: false, branch: true, available: false, reason: "not_found" },
+    { key: "shell", start: { shell: true }, group: "commands", label: "Shell", source: "builtin", noPrompts: false, branch: true, available: true },
+    { key: "row:htop", start: { command: "htop" }, group: "commands", label: "htop", command: "htop", source: "operator", noPrompts: false, branch: false, available: true },
+  ],
+};
+
+/**
+ * What `POST /api/launch` answers for a start beside a pane: the fresh pane of a new tab in `webapp`
+ * (w1), running what was asked. Shared by the unit layer and the browser tier's stub.
+ */
+export const fixtureLaunchedTab: Extract<CreateResponse, { ok: true }> = {
+  ok: true,
+  pane: {
+    paneId: "w1:p7",
+    workspaceId: "w1",
+    workspaceLabel: "webapp",
+    tabId: "w1:t7",
+    cwd: "/home/you/webapp",
   },
 };
 
@@ -545,6 +584,10 @@ export interface SentRequest {
   capAck?: boolean;
   /** A resend of an ended held row (M56 spec 15): the old request id; the text is empty. */
   resendOf?: string;
+  /** A send into a sign-in field: the bridge keeps no line of it. */
+  secret?: boolean;
+  /** The person's commit tap on a screen Collie could not read (M102 spec 01). */
+  override?: boolean;
   host?: string;
 }
 let sends: SentRequest[] = [];
@@ -567,6 +610,12 @@ export interface SendAnswerParts {
   readonly cap?: { readonly count: number; readonly limit: number; readonly harness: string; readonly version: string };
   /** The receipt's `queued`: the send went in while the turn ran and waits for its end. */
   readonly queued?: boolean;
+  /** The receipt's `awaitingEventUntil` (M102 spec 13): epoch milliseconds the agent's own word may still come. */
+  readonly awaitingEventUntil?: number;
+  /** The receipt's `draftSeen` (M102 spec 12): an override typed after words already in the box. */
+  readonly draftSeen?: boolean;
+  /** The receipt's `textAlreadyTyped` (M102 spec 12): the box already held this text; nothing typed again. */
+  readonly textAlreadyTyped?: boolean;
 }
 
 /** An answer body the way the bridge writes one: a receipt with the outcome and reason, then the offers. */
@@ -575,6 +624,9 @@ export function sendAnswer(id: string, outcome: string | null, reason?: string, 
   if (outcome !== null) {
     const receipt: JsonObject = reason === undefined ? { requestId: id, outcome, keys: [] } : { requestId: id, outcome, reason, keys: [] };
     if (parts.queued === true) receipt.queued = true;
+    if (parts.awaitingEventUntil !== undefined) receipt.awaitingEventUntil = parts.awaitingEventUntil;
+    if (parts.draftSeen === true) receipt.draftSeen = true;
+    if (parts.textAlreadyTyped === true) receipt.textAlreadyTyped = true;
     body.receipt = receipt;
   }
   if (parts.rowsHash !== undefined) body.rowsHash = parts.rowsHash;
@@ -594,6 +646,8 @@ function sentRequest(body: JsonObject | undefined, pane: string, host: string | 
   };
   if (rowsHash !== undefined) request.rowsHash = rowsHash;
   if (body?.capAck === true) request.capAck = true;
+  if (body?.secret === true) request.secret = true;
+  if (body?.override === true) request.override = true;
   const resendOf = asJsonString(body?.resendOf);
   if (resendOf !== undefined) request.resendOf = resendOf;
   if (host !== null) request.host = host;
@@ -640,14 +694,14 @@ export const fixtureWalkyAgent: WalkyRow = {
   v: 1,
   id: "wt_k3f9x2m8q1a0",
   kind: "agent",
-  from: { memberId: "bluefin", address: "bluefin/w6:p3", harness: "claude", label: "collie-workspace#fix-465" },
-  to: "bluefin/w1:p1",
+  from: { memberId: "lodge", address: "lodge/w6:p3", harness: "claude", label: "collie-workspace#fix-465" },
+  to: "lodge/w1:p1",
   replyTo: null,
   at: Date.parse("2026-10-17T09:30:00Z"),
   body: "Tests are green on fix-465. You can merge.",
-  signer: "bluefin",
+  signer: "lodge",
   signature: "c2ln",
-  receipt: { id: "wt_k3f9x2m8q1a0", state: "delivered", verified: "origin", at: Date.parse("2026-10-17T09:30:02Z"), by: "bluefin", target: "bluefin/w1:p1" },
+  receipt: { id: "wt_k3f9x2m8q1a0", state: "delivered", verified: "origin", at: Date.parse("2026-10-17T09:30:02Z"), by: "lodge", target: "lodge/w1:p1" },
 };
 
 /** An operator message from a paired phone, a reply to the agent's, written locally. */
@@ -655,32 +709,32 @@ export const fixtureWalkyOperator: WalkyRow = {
   v: 1,
   id: "wt_p0q9r8s7t6u5",
   kind: "operator",
-  from: { memberId: "bluefin", address: null, harness: null, label: "phone-altan" },
-  to: "bluefin/w1:p1",
+  from: { memberId: "lodge", address: null, harness: null, label: "phone-dev" },
+  to: "lodge/w1:p1",
   replyTo: "wt_k3f9x2m8q1a0",
   at: Date.parse("2026-10-17T09:31:00Z"),
   body: "Stop and report what you changed.",
   signer: null,
   signature: null,
-  receipt: { id: "wt_p0q9r8s7t6u5", state: "inbox-only", reason: "dialog open", verified: "local", at: Date.parse("2026-10-17T09:31:01Z"), by: "solo", target: "bluefin/w1:p1" },
+  receipt: { id: "wt_p0q9r8s7t6u5", state: "inbox-only", reason: "dialog open", verified: "local", at: Date.parse("2026-10-17T09:31:01Z"), by: "solo", target: "lodge/w1:p1" },
 };
 
 /** The address of the pane the walky fixtures belong to: the target of the two rows above, the sender of the one below. */
-export const fixtureWalkySelf = "bluefin/w1:p1";
+export const fixtureWalkySelf = "lodge/w1:p1";
 
 /** A message THIS pane sent to another agent pane (the list holds sent rows too), with its receipt. */
 export const fixtureWalkySent: WalkyRow = {
   v: 1,
   id: "wt_s3ntaaaa0001",
   kind: "agent",
-  from: { memberId: "bluefin", address: "bluefin/w1:p1", harness: "claude", label: "collie-workspace#this-pane" },
-  to: "bluefin/w6:p3#k3f9",
+  from: { memberId: "lodge", address: "lodge/w1:p1", harness: "claude", label: "collie-workspace#this-pane" },
+  to: "lodge/w6:p3#k3f9",
   replyTo: null,
   at: Date.parse("2026-10-17T09:32:00Z"),
   body: "Merged. Thanks.",
-  signer: "bluefin",
+  signer: "lodge",
   signature: "c2ln",
-  receipt: { id: "wt_s3ntaaaa0001", state: "delivered", verified: "local", at: Date.parse("2026-10-17T09:32:02Z"), by: "bluefin", target: "bluefin/w6:p3" },
+  receipt: { id: "wt_s3ntaaaa0001", state: "delivered", verified: "local", at: Date.parse("2026-10-17T09:32:02Z"), by: "lodge", target: "lodge/w6:p3" },
 };
 
 let walkyRows: WalkyRow[] = [];
@@ -698,6 +752,41 @@ export function recordedWalkyTakeBacks(): string[] {
 export function recordedWalkyPosts(): readonly WalkySendBody[] {
   return walkyPosts;
 }
+// ── The fake bridge's pinned messages (M90) ─────────────────────────────────────────────────────
+// `GET /api/pane/:id/pins` lists what a test set with `setMessagePins` (none by default), newest first, as the
+// bridge does: an excerpt and the length, no text. `GET ?pin=<id>` answers the whole pin, `POST { itemId }`
+// keeps a reply-shaped pin named after the item and answers 201 (200 for a block already pinned), and
+// `DELETE ?pin=<id>` drops one and answers 204.
+let messagePins: PinFull[] = [];
+let messagePinPosts: string[] = [];
+let messagePinMint = 0;
+/** The pins the fake bridge holds for every pane, oldest first on the way in. */
+export function setMessagePins(pins: readonly PinFull[]): void {
+  messagePins = [...pins];
+}
+/** The item ids `POST /api/pane/:id/pins` took in this test, oldest first. */
+export function messagePinItemIds(): readonly string[] {
+  return messagePinPosts;
+}
+/** The pins the fake bridge holds now, oldest first. */
+export function heldMessagePins(): readonly PinFull[] {
+  return messagePins;
+}
+/** A pin as a test writes one down: only what it cares about is named. */
+export function fixturePin(over: Partial<PinFull> & { itemId: string }): PinFull {
+  return { id: `pin-${over.itemId}`, kind: "reply", text: `text of ${over.itemId}`, anchor: `text of ${over.itemId}`, pinnedAt: 1_700_000_000_000, ...over };
+}
+/** Reset between tests (msw.ts afterEach). */
+export function resetMessagePins(): void {
+  messagePins = [];
+  messagePinPosts = [];
+  messagePinMint = 0;
+}
+function pinRowOf(pin: PinFull): PinRow {
+  const { text, ...rest } = pin;
+  return { ...rest, excerpt: text.slice(0, 400), textLength: text.length };
+}
+
 /** Reset between tests (msw.ts afterEach). */
 export function resetWalky(): void {
   walkyRows = [];
@@ -983,11 +1072,15 @@ const FIXTURE_BINARY = new Map<string, number>([
   ["public/logo.png", 20480],
 ]);
 
-/** The fixture folder `dir`, answered the way the bridge answers it, or null for a folder it has none of. */
-export function fixtureFilesDir(dir: string): FilesListResponse | null {
+/**
+ * The fixture folder `dir`, answered the way the bridge answers it, or null for a folder it has none of. A pane's
+ * listing passes `cwdDir`, where the pane's own folder sits under the root (ADR 0203); a workspace's passes none.
+ */
+export function fixtureFilesDir(dir: string, cwdDir?: string | null): FilesListResponse | null {
   const entries = FIXTURE_FOLDERS.get(dir);
   if (entries === undefined) return null;
-  return { ...FILES_HEAD, available: true, root: FILES_ROOT, dir, entries, truncated: false };
+  const listing: FilesListResponse = { ...FILES_HEAD, available: true, root: FILES_ROOT, dir, entries, truncated: false };
+  return cwdDir === undefined ? listing : { ...listing, cwdDir };
 }
 
 /** The modification time every fixture file answers with, epoch ms (the version's second half). */
@@ -1022,6 +1115,28 @@ export const handlers = [
   // The session page's recent sends (M56 spec 09): none, unless a test says otherwise.
   http.get("/api/send/receipts", () => HttpResponse.json({ receipts: [] })),
   http.get(/\/api\/pane\/[^/]+\/walky/, () => HttpResponse.json({ messages: walkyRows })),
+  http.get(/\/api\/pane\/[^/]+\/pins$/, ({ request }) => {
+    const wanted = new URL(request.url).searchParams.get("pin");
+    if (wanted === null) return HttpResponse.json({ pins: messagePins.toReversed().map(pinRowOf) });
+    const found = messagePins.find((pin) => pin.id === wanted);
+    if (found === undefined) return HttpResponse.json({ error: "pin.not_found", code: "pin.not_found", message: "that pin does not exist" }, { status: 404 });
+    return HttpResponse.json({ pin: found });
+  }),
+  http.post(/\/api\/pane\/[^/]+\/pins$/, async ({ request }) => {
+    const itemId = asJsonString(parseJsonObject(await request.text())?.itemId) ?? "";
+    messagePinPosts.push(itemId);
+    const held = messagePins.find((pin) => pin.itemId === itemId);
+    if (held !== undefined) return HttpResponse.json({ pin: held }, { status: 200 });
+    messagePinMint += 1;
+    const made = fixturePin({ itemId, id: `made-${messagePinMint}`, pinnedAt: 1_800_000_000_000 + messagePinMint });
+    messagePins.push(made);
+    return HttpResponse.json({ pin: made }, { status: 201 });
+  }),
+  http.delete(/\/api\/pane\/[^/]+\/pins$/, ({ request }) => {
+    const wanted = new URL(request.url).searchParams.get("pin");
+    messagePins = messagePins.filter((pin) => pin.id !== wanted);
+    return new HttpResponse(null, { status: 204 });
+  }),
   http.post("/api/walky", async ({ request }) => {
     const body = parseJsonObject(await request.text());
     const posted: WalkySendBody = {
@@ -1034,7 +1149,7 @@ export const handlers = [
     if (body?.wake === true) posted.wake = true;
     walkyPosts.push(posted);
     if (posted.to === "all") {
-      return HttpResponse.json({ receipts: ["bluefin/w1:p1", "minibuch/w2:p1"].map((to) => walkyReceipt(posted.id, to)) });
+      return HttpResponse.json({ receipts: ["lodge/w1:p1", "workshop/w2:p1"].map((to) => walkyReceipt(posted.id, to)) });
     }
     if (posted.to.endsWith("/all")) {
       return HttpResponse.json({ receipts: [walkyReceipt(posted.id, `${posted.to.slice(0, -4)}/w1:p1`)] });
@@ -1075,9 +1190,11 @@ export const handlers = [
   }),
   // The Files view: a folder (`?dir=`, none for the root) or one file (`?path=`).
   http.get(/\/api\/(?:pane|workspace)\/[^/]+\/files$/, ({ request }) => {
-    const q = new URL(request.url).searchParams;
+    const url = new URL(request.url);
+    const q = url.searchParams;
     const path = q.get("path");
-    const answer = path !== null ? fixtureFileRead(path) : fixtureFilesDir(q.get("dir") ?? "");
+    // A pane's listing says where the pane sits under the root (ADR 0203): the fixture pane sits at the root.
+    const answer = path !== null ? fixtureFileRead(path) : fixtureFilesDir(q.get("dir") ?? "", url.pathname.includes("/api/pane/") ? "" : undefined);
     return answer === null ? HttpResponse.json(FIXTURE_FILES_UNKNOWN, { status: 404 }) : HttpResponse.json(answer);
   }),
   // One picture under the Files root, as bytes (ADR 0090): a fixture binary named `.png`.
@@ -1134,6 +1251,7 @@ export const handlers = [
   http.post(/\/api\/pane\/[^/]+\/keys$/, () => HttpResponse.json({ ok: true })),
   http.post(/\/api\/pane\/[^/]+\/close$/, () => HttpResponse.json({ ok: true })),
   http.post(/\/api\/pane\/[^/]+\/rename$/, () => HttpResponse.json({ ok: true })),
+  http.post(/\/api\/pane\/[^/]+\/seen$/, () => HttpResponse.json({ ok: true })),
   http.post("/api/tab", () => HttpResponse.json(fixtureNewTab)),
   http.post("/api/workspace", () => HttpResponse.json(fixtureNewSpace)),
   // The DEFAULT world is solo, so the census refuses exactly as a non-lead bridge does: 404 with the
@@ -1166,6 +1284,9 @@ export const handlers = [
   // that wants a list overrides these two with its own.
   http.get("/api/folders", () => HttpResponse.json({ recent: [], favourites: [], home: "" })),
   http.post("/api/folders/star", () => HttpResponse.json({ recent: [], favourites: [], home: "" })),
+  // The Folder field's completion: no matching folder, so typing in the field shows no list. A test
+  // that wants rows overrides it.
+  http.get("/api/folders/complete", () => HttpResponse.json({ folders: [], truncated: false })),
   // The prompt-cache rule catalog. Two rows are enough for every sheet case: one plain and one the
   // operator moved. A test that wants a different catalog overrides this handler.
   http.get("/api/cache-rules", () => HttpResponse.json({ rules: fixtureCacheRules })),
@@ -1173,12 +1294,13 @@ export const handlers = [
     const { snoozedUntil } = await request.json();
     return HttpResponse.json({ snoozedUntil });
   }),
+  http.post("/api/notifications/clear", () => HttpResponse.json({ clearedSlots: [] })),
   http.get("/api/notifications/prefs", () =>
-    HttpResponse.json({ blocked: true, done: false, individual: true, updates: true, cache: false, machines: true }),
+    HttpResponse.json({ blocked: true, done: false, individual: true, updates: true, cache: false, machines: true, decisions: true, words: true }),
   ),
   http.post<never, Partial<{ blocked: boolean; done: boolean; individual: boolean; updates: boolean; cache: boolean }>>("/api/notifications/prefs", async ({ request }) => {
     const patch = await request.json();
-    return HttpResponse.json({ blocked: true, done: false, individual: true, updates: true, cache: false, machines: true, ...patch });
+    return HttpResponse.json({ blocked: true, done: false, individual: true, updates: true, cache: false, machines: true, decisions: true, words: true, ...patch });
   }),
   // The prompt-cache watch list (ADR 0042). The default world watches NOTHING and has the global switch
   // off, which is a fresh install: a test that wants a watched pane overrides these three.
@@ -1211,6 +1333,8 @@ export const handlers = [
   // The trouble tally (M86 spec 05): the bridge answers 204 whether or not it counted. A trouble card
   // in any test posts here once, so the default world takes it quietly.
   http.post("/api/telemetry/trouble", () => new HttpResponse(null, { status: 204 })),
+  // The composer diagnostic: the bridge keeps the heights of a reply box below the screen and answers 204.
+  http.post("/api/diag/composer", () => new HttpResponse(null, { status: 204 })),
   // The report sheet's setup block, read by the trouble signal too.
   http.get("/api/report/context", () =>
     HttpResponse.json({ collie: "1.27.0", line: "stable", os: "linux", arch: "x64", mux: "herdr", harness: "claude", screenable: false }),

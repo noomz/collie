@@ -230,6 +230,8 @@ describe("cue shapes", () => {
     expect(isKeyHintRow("Enter to select · ↑/↓ to navigate · Esc to cancel")).toBe(true);
     expect(isKeyHintRow("Use Up/Down or 1/2, then Enter. Esc quits.")).toBe(true);
     expect(isKeyHintRow("󰌑 select · n note · ↑/↓ move")).toBe(true);
+    // omp's `/usage` dashboard: `⏎ details` and `⎋ close` are two hints, the second makes the footer strong.
+    expect(isKeyHintRow("│ r refresh · ⏎ details · ⎋ close │")).toBe(true);
     expect(isKeyHintRow("Enter:send  │  Shift+Enter:newline  │  Shift+Tab:mode")).toBe(false);
     expect(isKeyHintRow("⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt")).toBe(false);
   });
@@ -542,6 +544,8 @@ describe("running signs and the prompt row", () => {
   const plain = (text: string): StyledLine => ({ segments: [{ text, style: {}, muted: false }] });
   const cases = [
     { fixture: "grok--draft-single.txt", harness: "grok", phrase: "Esc:cancel" },
+    { fixture: "grok--draft-single.txt", harness: "grok", phrase: "Ctrl+c:cancel" },
+    { fixture: "grok--draft-single.txt", harness: "grok", phrase: "⠋ Waiting for response… 0.6s" },
     { fixture: "oc--draft-single.txt", harness: "opencode", phrase: "esc interrupt" },
   ];
   for (const { fixture, harness, phrase } of cases) {
@@ -579,8 +583,14 @@ describe("running signs and the prompt row", () => {
 
   it.each([
     ["grok", "grok--working.txt"],
+    ["grok", "grok--v1.0.77-running--w120.txt"],
+    ["grok", "grok--v1.0.77-running-draft--w120.txt"],
+    ["grok", "grok--v1.0.77-queued--w120.txt"],
     ["opencode", "oc--working.txt"],
     ["opencode", "oc--draft-while-working.txt"],
+    // After one Escape opencode asks for a second one and the row reads `esc again to interrupt`; the
+    // turn still runs (opencode 1.19.5 and 2.3.2, lab 2026-11-20).
+    ["opencode", "oc--v232-herdr--esc-again.txt"],
   ])("running: the %s hint in %s, on its real row, is a running turn", (harness, fixture) => {
     const idle = requireProfile(harness).idle;
     const rows = fixtureRows(fixture);

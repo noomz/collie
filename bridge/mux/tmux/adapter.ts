@@ -45,7 +45,7 @@
 // visible, less prominent, and never a claim about who wrote it.
 //
 // tmux's own default for the slot is the host name, which is why {@link programTitle} drops a title
-// equal to it: an untouched pane says nothing, and reporting "bluefin" would be noise.
+// equal to it: an untouched pane says nothing, and reporting "lodge" would be noise.
 
 import { declareCapabilities } from "../capabilities.ts";
 import { TMUX_LOGO_SVG } from "./logo.ts";
@@ -56,6 +56,7 @@ import {
   muxGone,
   muxOk,
   muxRefused,
+  muxUnconfirmed,
   muxUnsupported,
   muxUnreachable,
   requestedCwd,
@@ -64,6 +65,7 @@ import {
   type MuxCreatedPane,
   type MuxGrid,
   type MuxGridRequest,
+  type MuxMoved,
   type MuxOutcome,
   type MuxPane,
   type MuxRefusalOutcome,
@@ -73,12 +75,14 @@ import {
   type MuxSpaceRequest,
   type MuxSubscription,
   type MuxTab,
+  type MuxSplitRequest,
   type MuxTabRequest,
   type MuxWatchOptions,
 } from "../types.ts";
 import {
   resolveTmuxBinary,
   SpawnTmuxExec,
+  TIMED_OUT_CODE,
   tmuxServerArgs,
   tmuxServerLabel,
   type TmuxExec,
@@ -180,6 +184,7 @@ const TMUX_CAPABILITIES = declareCapabilities({
     "closePane",
     "setFocus",
     "createTab",
+    "splitPane",
     "renameTab",
     "closeTab",
     "createSpace",
@@ -397,7 +402,7 @@ export class TmuxMux implements MuxAdapter {
       "-s",
       "\n",
     ];
-    const result = await this.attemptRun(args, text);
+    const result = await this.attemptWrite(args, text, (detail) => textUnconfirmed(paneId, detail));
     return result.ok ? muxAck() : result;
   }
 
@@ -409,7 +414,7 @@ export class TmuxMux implements MuxAdapter {
   async pasteText(paneId: string, text: string): Promise<MuxAck> {
     if (text.length === 0) return muxAck();
     const args = ["load-buffer", "-b", TYPE_BUFFER, "-", ";", "paste-buffer", "-d", "-p", "-b", TYPE_BUFFER, "-t", paneId];
-    const result = await this.attemptRun(args, text);
+    const result = await this.attemptWrite(args, text, (detail) => textUnconfirmed(paneId, detail));
     return result.ok ? muxAck() : result;
   }
 
@@ -438,12 +443,14 @@ export class TmuxMux implements MuxAdapter {
       translated.push(result.key);
     }
     if (translated.length === 0) return muxAck();
-    const result = await this.attemptRun(sendKeysArgs(paneId, translated, false));
+    const unconfirmed = (detail: string): MuxRefusalOutcome => keysUnconfirmed(paneId, detail);
+    const result = await this.attemptWrite(sendKeysArgs(paneId, translated, false), undefined, unconfirmed);
     if (result.ok) return muxAck();
     if (result.reason !== "refused" || !saysReadOnlyClient(result.detail)) return result;
     // tmux 3.7 picked a read-only client (Collie's own watcher) as the target client and sent
-    // nothing, so asking again with no client named cannot double-send.
-    const retry = await this.attemptRun(sendKeysArgs(paneId, translated, true));
+    // nothing, so asking again with no client named cannot double-send. A send that timed out never
+    // gets here: it may have landed, and asking again could press the keys twice.
+    const retry = await this.attemptWrite(sendKeysArgs(paneId, translated, true), undefined, unconfirmed);
     return retry.ok ? muxAck() : retry;
   }
 
@@ -521,6 +528,34 @@ export class TmuxMux implements MuxAdapter {
     return this.created(args);
   }
 
+  /**
+   * A new pane beside one pane: `split-window -d -h|-v -t <pane> -P -F <the create format>` (M110). `-h` puts
+   * it on the right, `-v` below, and tmux gives it half of the target's area. `-d` keeps the active pane
+   * where it is, so nothing the operator looks at moves, also for a pane in a background window. Probed on
+   * tmux 3.7c with a scratch server: a gone target answers `can't find pane: %99` (`gone`), and a pane too
+   * small answers `size or position no space for a new pane` (`refused`, tmux's own sentence). The same
+   * #4849 guard as the other two creates runs first ({@link created}).
+   *
+   * A ZOOMED WINDOW (M110 round 2). Probed on tmux 3.7c with a scratch server and no client: a plain
+   * `split-window -d` in a zoomed window UNZOOMS it, which moves what the person sees. `-Z` keeps it zoomed
+   * on the pane it showed (the active pane; `-d` leaves that one active, and `window_visible_layout` still
+   * held only it, also for a split of another pane of that window). But `-Z` on a window that is NOT zoomed
+   * zooms it, which moves the view too. So the window's `window_zoomed_flag` is read first, on the anchor,
+   * and `-Z` goes on the split only when it is set. The read and the split are two runs: a zoom the person
+   * toggles between them is not seen, a window of milliseconds.
+   */
+  async splitPane(request: MuxSplitRequest): Promise<MuxOutcome<MuxCreatedPane>> {
+    const zoom = await this.attemptRun(["display-message", "-p", "-t", request.paneId, "-F", "#{window_zoomed_flag}"]);
+    // A gone anchor answers `can't find pane` here already, as the split itself would (`gone`).
+    if (!zoom.ok) return zoom;
+    const side = request.direction === "right" ? "-h" : "-v";
+    const keepZoom = zoom.value.stdout.trim() === "1" ? ["-Z"] : [];
+    const args = ["split-window", "-d", ...keepZoom, side, "-t", request.paneId, "-P", "-F", CREATED_FORMAT];
+    const asked = requestedCwd(request.cwd);
+    if (asked !== undefined) args.push("-c", asked);
+    return this.created(args);
+  }
+
   /** `--` ends tmux's flags, so a label starting with `-` is a label (probed). */
   async renameTab(tabId: string, label: string): Promise<MuxAck> {
     const result = await this.attemptRun(["rename-window", "-t", tabId, "--", label]);
@@ -530,6 +565,35 @@ export class TmuxMux implements MuxAdapter {
   async closeTab(tabId: string): Promise<MuxAck> {
     const result = await this.attemptRun(["kill-window", "-t", tabId]);
     return result.ok ? muxAck() : result;
+  }
+
+  /**
+   * A tab (a tmux window) moved inside its session (ADR 0202), so tmux's status line shows the new order too:
+   * `move-window -d -b` in front of the other window, or `-a` after the session's last one for the end. `-d`
+   * keeps the person's current window. The window keeps its id; tmux shifts the indexes of the windows after
+   * it. The session's windows are read from tmux just before, never from the bridge's list. A tmux that does
+   * not know `-a` or `-b` answers `keep`, so the bridge keeps its own list. A session (a space) has no place
+   * of its own in tmux (`list-sessions` sorts by name), so a space's place is always the bridge's list.
+   */
+  async moveTab(tabId: string, beforeTabId: string | null): Promise<MuxOutcome<MuxMoved>> {
+    let listing: TmuxListing;
+    try {
+      listing = await this.listing();
+    } catch (err) {
+      return muxUnreachable(err instanceof Error ? err.message : String(err));
+    }
+    const session = listing.windows.find((window) => window.id === tabId)?.sessionId;
+    const ids = listing.windows.filter((window) => window.sessionId === session).map((window) => window.id);
+    if (session === undefined || (beforeTabId !== null && !ids.includes(beforeTabId))) {
+      return muxGone(`no window ${tabId}${beforeTabId === null ? "" : ` or ${beforeTabId}`} in one tmux session`);
+    }
+    const last = ids.at(-1);
+    if (beforeTabId === null && last === tabId) return muxOk("moved");
+    const args = beforeTabId === null ? ["move-window", "-d", "-a", "-s", tabId, "-t", last ?? tabId] : ["move-window", "-d", "-b", "-s", tabId, "-t", beforeTabId];
+    const result = await this.attemptRun(args);
+    if (result.ok) return muxOk("moved");
+    if (result.reason === "refused" && /unknown flag|invalid option/iu.test(result.detail)) return muxOk("keep");
+    return result;
   }
 
   /**
@@ -613,7 +677,8 @@ export class TmuxMux implements MuxAdapter {
    * Run a create verb and read the identity it printed — after the one thing that must be asked
    * first.
    *
-   * Both create verbs funnel through here, so the #4849 guard sits here once rather than twice. It
+   * All three create verbs funnel through here (a window, a session, a split), so the #4849 guard sits here
+   * once rather than three times. It
    * REFUSES; it never repairs. Collie could make the spawn safe by setting `window-size` itself, and
    * that option is the operator's own configuration — a phone tap must not rewrite the setting that
    * governs every window on their desktop, and a Collie that silently "fixed" it would leave a server
@@ -623,10 +688,12 @@ export class TmuxMux implements MuxAdapter {
   private async created(args: readonly string[]): Promise<MuxOutcome<MuxCreatedPane>> {
     const guard = await this.refuseFatalSpawn();
     if (guard !== null) return guard;
-    const result = await this.attemptRun(args);
+    const result = await this.attemptCreate(args);
     if (!result.ok) return result;
     const created = parseCreated(result.value.stdout);
-    if (created === null) return muxRefused(`tmux created something and reported no pane id: ${result.value.stdout.trim()}`);
+    // Something was made and its identity is unknown: not a failure. For a tab or a space the route looks
+    // (bridge/create-confirm.ts); for a split it never does and answers unknown (ADR 0193).
+    if (created === null) return muxUnconfirmed(`tmux created something and reported no pane id: ${result.value.stdout.trim()}`);
     return muxOk({
       paneId: created.paneId,
       spaceId: created.sessionId,
@@ -663,7 +730,27 @@ export class TmuxMux implements MuxAdapter {
     return muxRefused(fatalWindowSizeDetail(version));
   }
 
-  /** One tmux command, as the contract's outcome-or-refusal. A throw is `unreachable`, never a crash. */
+  /**
+   * A create's own run. One that ran out of its budget and was killed (`TIMED_OUT_CODE`) may still have
+   * made the window or the session, so it is `unconfirmed` and not a refusal, with the same sentence a
+   * refusal gave: the route looks in the snapshot before it says anything (bridge/create-confirm.ts).
+   */
+  private async attemptCreate(args: readonly string[]): Promise<MuxOutcome<TmuxRunResult>> {
+    let result: TmuxRunResult;
+    try {
+      result = await this.exec.run(args);
+    } catch (err) {
+      return muxUnreachable(err instanceof Error ? err.message : String(err));
+    }
+    const late = ranOutOfTime(result);
+    if (late !== null) return muxUnconfirmed(late);
+    return result.code === 0 ? muxOk(result) : refusalFor(result);
+  }
+
+  /**
+   * One tmux command, as the contract's outcome-or-refusal. A throw is `unreachable`, never a crash,
+   * and so is a run killed on its budget: a read or a rename that timed out changed nothing to look for.
+   */
   private async attemptRun(args: readonly string[], stdin?: string): Promise<MuxOutcome<TmuxRunResult>> {
     let result: TmuxRunResult;
     try {
@@ -671,6 +758,26 @@ export class TmuxMux implements MuxAdapter {
     } catch (err) {
       return muxUnreachable(err instanceof Error ? err.message : String(err));
     }
+    const late = ranOutOfTime(result);
+    if (late !== null) return muxUnreachable(late);
+    return result.code === 0 ? muxOk(result) : refusalFor(result);
+  }
+
+  /**
+   * One run that writes into a pane (M100 spec 03). A run killed on its time budget is no refusal:
+   * tmux may have taken the text or the keys before it hung, so it answers `unconfirmed` with the
+   * caller's sentence, and the Send Protocol's next read decides. Every other answer is
+   * {@link attemptRun}'s.
+   */
+  private async attemptWrite(args: readonly string[], stdin: string | undefined, unconfirmed: (detail: string) => MuxRefusalOutcome): Promise<MuxOutcome<TmuxRunResult>> {
+    let result: TmuxRunResult;
+    try {
+      result = await this.exec.run(args, stdin);
+    } catch (err) {
+      return muxUnreachable(err instanceof Error ? err.message : String(err));
+    }
+    const late = ranOutOfTime(result);
+    if (late !== null) return unconfirmed(late);
     return result.code === 0 ? muxOk(result) : refusalFor(result);
   }
 
@@ -703,6 +810,26 @@ export class TmuxMux implements MuxAdapter {
  * that has gone away, `no server running on …` for a tmux that is not there, and anything else —
  * `duplicate session: other` — is tmux understanding and saying no.
  */
+/**
+ * The one way a tmux run is read as killed on its time budget: the exec names the kill with
+ * {@link TIMED_OUT_CODE}. The detail is what tmux printed, or its exit. Null for a run that ended on its
+ * own. Every caller reads this: a create and a write answer `unconfirmed` with it, a read `unreachable`.
+ */
+function ranOutOfTime(result: TmuxRunResult): string | null {
+  if (result.code !== TIMED_OUT_CODE) return null;
+  return (result.stderr.trim() || result.stdout.trim()) || `tmux exited ${String(result.code)}`;
+}
+
+/** A text write tmux did not answer in time (M100 spec 03): it may still land. */
+function textUnconfirmed(paneId: string, detail: string): MuxRefusalOutcome {
+  return muxUnconfirmed(`tmux did not confirm the text written to ${paneId} in time (${detail}). It may still arrive, so it was not written again.`);
+}
+
+/** Keys tmux did not answer in time (M100 spec 03): they may still land. */
+function keysUnconfirmed(paneId: string, detail: string): MuxRefusalOutcome {
+  return muxUnconfirmed(`tmux did not confirm the keys on ${paneId} in time (${detail}). They may still arrive, so they were not sent again.`);
+}
+
 function refusalFor(result: TmuxRunResult): MuxRefusalOutcome {
   const detail = (result.stderr.trim() || result.stdout.trim()) || `tmux exited ${String(result.code)}`;
   if (saysMissing(detail)) return muxGone(detail);
@@ -879,6 +1006,18 @@ function clientsToSwitch(listing: TmuxListing, sessionId: string): TmuxClient[] 
 
 type MutableMuxPane = { -readonly [K in keyof MuxPane]: MuxPane[K] };
 
+/**
+ * Whether a tmux session carries a name somebody chose. tmux names a session nobody named by a bare
+ * number (`0`, `1`, ...), the same on every machine, so a purely numeric name is not a name: two
+ * machines' `0` must never read as one space. A session the listing does not hold, or one with an empty
+ * name, fell back to its id.
+ */
+function tmuxSessionNamed(session: TmuxSession | undefined): boolean {
+  if (session === undefined) return false;
+  const name = session.name.trim();
+  return name.length > 0 && !/^\d+$/u.test(name);
+}
+
 /** One tmux pane record as a {@link MuxPane}. */
 
 /** A {@link MuxSpace} while it is being built, so an optional field is set only when present. */
@@ -898,6 +1037,7 @@ function toMuxPane(
     paneId: raw.id,
     spaceId: raw.sessionId,
     spaceLabel: session !== undefined && session.name.length > 0 ? session.name : raw.sessionId,
+    spaceNamed: tmuxSessionNamed(session),
     spaceNumber: numberById.get(raw.sessionId) ?? 0,
     tabId: raw.windowId,
     cwd: raw.cwd,
@@ -945,7 +1085,7 @@ function toMuxPane(
 /**
  * What the pane's program printed into the title slot, or null when the slot says nothing.
  *
- * tmux seeds `pane_title` with the host name (probed: `bluefin` on an untouched pane), so a title
+ * tmux seeds `pane_title` with the host name (probed: `lodge` on an untouched pane), so a title
  * equal to the host is tmux's own default and not anybody's statement. Everything else is reported,
  * verbatim: the glyphs an agent puts in its own title (`✳ …`) are that agent's text, and trimming
  * them here would be Collie editing what a program said about itself.
@@ -988,8 +1128,8 @@ function windowLabel(window: TmuxWindow, panes: readonly TmuxPaneRecord[]): stri
 }
 
 /**
- * The last path segment of a pane's current directory — `/var/home/altan/playground/herdr-pouch` →
- * `herdr-pouch`, `/var/home/altan` → `altan`, `/` → `/`. `null` when tmux reported no path at all
+ * The last path segment of a pane's current directory — `/home/dev/playground/herdr-pouch` →
+ * `herdr-pouch`, `/home/dev` → `dev`, `/` → `/`. `null` when tmux reported no path at all
  * (an empty `#{pane_current_path}`, tmux's honest "I don't know").
  */
 function lastFolder(cwd: string): string | null {

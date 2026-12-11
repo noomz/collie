@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Archive, Check, Cpu, Ellipsis, Flag, Gauge, History, ListTree, Loader2, Pause, Play, RefreshCw, Search, Send, Shrink, Slash, Square, Star, StickyNote, Wind, X } from "lucide-react";
-import type { LucideIcon } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Icon } from "@/components/icons/icon";
+import type { IconKey } from "@/components/icons/keys";
 
 import { AgentIcon } from "@/components/agent-icon";
 import { AGENT_BRANDS } from "@/components/agent-icon-data";
@@ -10,13 +10,19 @@ import type { Hand } from "@/hooks/use-display-prefs";
 import { useActionEcho } from "@/hooks/use-action-echo";
 import { useLocale } from "@/hooks/use-locale";
 import { usePendingConfirm } from "@/hooks/use-pending-confirm";
-import { ARM_DWELL_MS, ARM_MS } from "@/lib/arm";
+import { useArm, useOnChange } from "@/hooks/use-arm";
+import { useLongPress } from "@/hooks/use-long-press";
+import { STOP_HINT_MS, STOP_HOLD_MS } from "@/lib/arm";
 import { t as translate, type MessageKey } from "@/lib/i18n";
 import { barFor, PROGRAM_MARK, durableBarFor, type DurableBarItem, type HarnessBarItem } from "@/lib/harness-bar";
+import { useBoundedHold } from "@/hooks/use-bounded-hold";
 import { useHarnessBarEnabled } from "@/lib/harness-bar-pref";
+import { useRememberedAnswer } from "@/lib/remembered-shape";
+import { useOperatorConfigRead } from "@/lib/stt";
 import { useMuxDeclared } from "@/lib/mux-capability";
 import { canonicalAgent } from "@/lib/operator-scope";
 import type { Scope } from "@/lib/scope";
+import { setStatus } from "@/lib/status";
 import { PANE_ACTION_ICONS, type OperatorCommand, type PaneAction, type PaneActionIcon } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -90,17 +96,19 @@ function labelText(label: string): string {
  * A Map, not an object literal, for the reason the table itself gives: an operator row's id is
  * `op:/whatever`, which an object lookup would answer for inherited names.
  */
-const ICONS = new Map<string, LucideIcon>([
-  ["model", Cpu], // which brain is answering
-  ["effort", Gauge], // how hard it is told to think
-  ["compact", Shrink], // fold the context up
-  ["resume", History], // go back to an earlier session
-  ["tree", ListTree], // the session tree
+const ICONS = new Map<string, IconKey>([
+  ["model", "harness-model"], // which brain is answering
+  ["effort", "harness-effort"], // how hard it is told to think
+  ["compact", "harness-compact"], // fold the context up
+  ["resume", "harness-resume"], // go back to an earlier session
+  ["tree", "harness-tree"], // the session tree
+  ["plan", "harness-plan"], // plan mode on, off or read
+  ["history", "harness-history"], // branch from an earlier prompt
 ]);
 
 /** An operator's own row gets the slash — it is their command, and we know nothing else about it. */
-function iconFor(id: string): LucideIcon {
-  return ICONS.get(id) ?? Slash;
+function iconFor(id: string): IconKey {
+  return ICONS.get(id) ?? "slash-command";
 }
 
 export interface HarnessBarProps {
@@ -133,7 +141,16 @@ export function useHarnessBarItems(
   mine?: readonly OperatorCommand[],
 ): readonly HarnessBarItem[] {
   const shown = useHarnessBarEnabled();
-  return shown ? barFor(agent, mine) : [];
+  // CALM LOAD. The operator's `bar = true` rows come with the config read, after the first paint, and
+  // they REPLACE the shipped bar: an operator who has them saw the shipped bar for a frame, then their own,
+  // with a different width and different pills. The rows are text and are never kept, but whether there
+  // were any is a flag the device may remember (lib/remembered-shape.ts). An operator who had them waits
+  // for the read, at most `CALM_HOLD_MS`, and the section is drawn once, right; past the bound it draws the
+  // shipped bar. Everyone else, and a first visit, draws the shipped bar at once, as before.
+  const read = useOperatorConfigRead();
+  const hadRows = useRememberedAnswer("belt-operator-bar", read ? (mine ?? []).some((row) => row.bar === true) : undefined);
+  const waiting = useBoundedHold(hadRows === true && !read);
+  return shown && !waiting ? barFor(agent, mine) : [];
 }
 
 export function HarnessBar({ agent, mine, onRun, disabled, hand = "right" }: HarnessBarProps) {
@@ -159,7 +176,7 @@ export function HarnessBar({ agent, mine, onRun, disabled, hand = "right" }: Har
       {items.map((item) => {
         const phase = echo.phaseOf(item.id);
         const armed = pending === item.id;
-        const Icon = iconFor(item.id);
+        const iconKey = iconFor(item.id);
         return (
           <Button
             key={item.id}
@@ -196,12 +213,12 @@ export function HarnessBar({ agent, mine, onRun, disabled, hand = "right" }: Har
                 is a 700ms echo, not a resting label — that is why the icon's 3:1/4.5:1 contrast
                 note below does not gate it (the operator chose this on 2026-09-21). */}
             {phase === "done" ? (
-              <Check className={BELT_ICON} />
+              <Icon name="confirm" className={BELT_ICON} />
             ) : (
               /* The icon takes the brand colour and the word does not. An icon is held to 3:1
                  (non-text contrast) and clears it on both themes; a 12px word in #D97757 would
                  not, so the label keeps the app's own text colour and stays readable. */
-              <Icon className={BELT_ICON} style={accent ? { color: accent } : undefined} />
+              <Icon name={iconKey} className={BELT_ICON} style={accent ? { color: accent } : undefined} />
             )}
             {labelText(item.label)}
           </Button>
@@ -300,22 +317,22 @@ export interface DurableBarState {
 
 /** The glyph a program's icon name draws. A name outside the fixed set draws none (the label stands alone). */
 const ACTION_GLYPHS = {
-  play: Play,
-  pause: Pause,
-  check: Check,
-  x: X,
-  refresh: RefreshCw,
-  archive: Archive,
-  flag: Flag,
-  star: Star,
-  send: Send,
-  note: StickyNote,
-  search: Search,
-  more: Ellipsis,
-} satisfies Record<PaneActionIcon, LucideIcon>;
+  play: "action-play",
+  pause: "action-pause",
+  check: "action-check",
+  x: "action-x",
+  refresh: "action-refresh",
+  archive: "action-archive",
+  flag: "action-flag",
+  star: "action-star",
+  send: "action-send",
+  note: "action-note",
+  search: "action-search",
+  more: "action-more",
+} satisfies Record<PaneActionIcon, IconKey>;
 
 /** The glyph for a name the program sent, or undefined. A Map-free lookup that cannot answer for `constructor`. */
-function glyphFor(icon: string | undefined): LucideIcon | undefined {
+function glyphFor(icon: string | undefined): IconKey | undefined {
   if (icon === undefined) return undefined;
   for (const name of PANE_ACTION_ICONS) if (name === icon) return ACTION_GLYPHS[name];
   return undefined;
@@ -331,8 +348,9 @@ const BELT_PRESSED = "bg-control-on text-control-on-foreground hover:bg-control-
  * the caps. A capability nobody answered reads ABSENT (`useMuxDeclared`), so a program that declared
  * neither Steer nor Stop, and a bridge too old to say, draw no section at all.
  */
-export function useDurableBarItems(scope?: Scope, actions: readonly PaneAction[] = []): readonly DurableBarItem[] {
-  const steer = useMuxDeclared("steerTurn", scope);
+export function useDurableBarItems(scope?: Scope, actions: readonly PaneAction[] = [], canSend = true): readonly DurableBarItem[] {
+  // Steer is text for the running turn: a program that takes no text from here has nothing to steer with.
+  const steer = useMuxDeclared("steerTurn", scope) && canSend;
   const abort = useMuxDeclared("abortTurn", scope);
   const program = useMuxDeclared("programActions", scope);
   return durableBarFor((cap) => (cap === "steerTurn" ? steer : cap === "abortTurn" ? abort : cap === "programActions" ? program : false), actions);
@@ -377,7 +395,7 @@ export function DurableBar({ items, state, disabled, hand = "right" }: DurableBa
               onClick={() => state.steer.onPressedChange(!pressed)}
               className={cn(base, pressed ? BELT_PRESSED : "text-foreground", left && "[direction:ltr]")}
             >
-              <Wind className={BELT_ICON} />
+              <Icon name="steer" className={BELT_ICON} />
               {translate("durable.composer.steer")}
             </Button>
           );
@@ -387,7 +405,7 @@ export function DurableBar({ items, state, disabled, hand = "right" }: DurableBa
           // bridge), the glyph one of twelve names or none. Dimmed in place when the program says it is
           // unavailable or busy, or while this tap is in flight; a busy one swaps its glyph for a spinner.
           const { action } = item;
-          const Glyph = glyphFor(action.icon);
+          const glyph = glyphFor(action.icon);
           const waiting = action.busy === true || state.action?.running === action.id;
           return (
             <Button
@@ -400,7 +418,7 @@ export function DurableBar({ items, state, disabled, hand = "right" }: DurableBa
               onClick={() => state.action?.onRun(action)}
               className={cn(base, "text-foreground", left && "[direction:ltr]")}
             >
-              {waiting ? <Loader2 className={cn(BELT_ICON, "animate-spin")} /> : Glyph === undefined ? null : <Glyph className={BELT_ICON} />}
+              {waiting ? <Icon name="busy" className={cn(BELT_ICON, "animate-spin")} /> : glyph === undefined ? null : <Icon name={glyph} className={BELT_ICON} />}
               {action.label}
             </Button>
           );
@@ -416,7 +434,7 @@ export function DurableBar({ items, state, disabled, hand = "right" }: DurableBa
             onClick={state.stop.onStop}
             className={cn(base, "text-foreground", left && "[direction:ltr]")}
           >
-            {state.stop.busy ? <Loader2 className={cn(BELT_ICON, "animate-spin")} /> : <Square className={BELT_ICON} />}
+            {state.stop.busy ? <Icon name="busy" className={cn(BELT_ICON, "animate-spin")} /> : <Icon name="stop" className={BELT_ICON} />}
             {translate("durable.composer.stop")}
           </Button>
         );
@@ -451,49 +469,79 @@ export interface ScreenStopProps {
  * `aria-disabled="true"`. It is not the `disabled` attribute, so it stays in the focus order and a reader still
  * finds it; the tap is refused in `tap` before any arm or request.
  *
- * ARM, THEN STOP. The first tap only arms: the word changes to "Stop?" (never the size) and the arm lapses
- * by itself after ARM_MS. The second tap runs `onStop`, and counts only ARM_DWELL_MS or more after the
- * arm: a tap inside the dwell (a double tap, a thumb that lands twice) is ignored, neither a Stop nor a
- * disarm. An arm ends when the pane changes or the turn leaves running, and the button goes dim. While
- * the Stop is in flight the button shows a spinner, is dimmed and takes no tap, so a third tap cannot press a second Stop. A durable program keeps its own
- * Stop in `DurableBar`; the two never draw together, because a program pane never carries `canStop`.
+ * HOLD TO STOP (2026-11-16). A touch or a mouse holds the button for STOP_HOLD_MS: from a quarter second
+ * after the finger lands the button fills, start to end, and at the end of the fill it runs `onStop`,
+ * with the finger still down. Lifting earlier, a move past a thumb's jitter (a sideways scroll of the belt)
+ * or a cancel stops nothing. A tap that was lifted too early changes the word to "Hold" for STOP_HINT_MS
+ * (never the size), so the button says what it wants. The two-tap arm before it read as a dead button:
+ * "Stop?" did not say "tap me again".
+ *
+ * A KEY OR A SCREEN READER CANNOT HOLD, so a click that no pointer made (Enter, Space, an assistive
+ * double tap) keeps the arm: the first one changes the word to "Stop?" and the arm lapses after ARM_MS,
+ * the second runs `onStop`, and counts only ARM_DWELL_MS or more after the first.
+ *
+ * An arm, a hint and a hold end when the pane changes or the turn leaves running, and the button goes
+ * dim. While the Stop is in flight the button shows a spinner, is dimmed and takes no press, so a second
+ * hold cannot press a second Stop. A durable program keeps its own Stop in `DurableBar`; the two never
+ * draw together, because a program pane never carries `canStop`.
  */
 export function ScreenStop({ onStop, paneId, running, disabled, hand = "right" }: ScreenStopProps) {
   useLocale();
-  const [armed, setArmed] = useState(false);
+  const { armed: armedKey, tap: arm, disarm } = useArm<"stop">();
+  const armed = armedKey === "stop";
   const [busy, setBusy] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  const armedAt = useRef(0);
   const flying = useRef(false);
+  // "Hold": the word a too-short tap leaves on the button for a moment.
+  const [hinted, setHinted] = useState(false);
+  const hintTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  // Whether the click that is about to arrive was made by a pointer (a touch, a mouse). The hold
+  // already judged that press, so its click must not arm.
+  const pointerMade = useRef(false);
 
-  useEffect(() => () => clearTimeout(timer.current), []);
-  // A button that stops being pressable also stops being armed, and so does one on another pane or
-  // over a turn that no longer runs: the arm was for that turn.
+  const unhint = useCallback(() => {
+    clearTimeout(hintTimer.current);
+    setHinted(false);
+  }, []);
+  useEffect(() => () => clearTimeout(hintTimer.current), []);
+
+  // A button that stops being pressable also stops being armed or hinted, and so does one on another
+  // pane or over a turn that no longer runs: the arm was for that turn.
   useEffect(() => {
     if (disabled !== true && running) return;
-    clearTimeout(timer.current);
-    setArmed(false);
-  }, [disabled, running]);
-  useEffect(() => {
-    clearTimeout(timer.current);
-    setArmed(false);
-  }, [paneId]);
+    disarm();
+    unhint();
+  }, [disabled, running, disarm, unhint]);
+  // Not on mount: see useOnChange.
+  useOnChange(paneId, () => {
+    disarm();
+    unhint();
+  });
 
-  async function tap() {
-    // An idle turn has nothing to stop: no arm, no request. The bridge would only answer `turn_idle`.
-    if (disabled === true || !running || flying.current) return;
-    if (!armed) {
-      setArmed(true);
-      armedAt.current = Date.now();
-      clearTimeout(timer.current);
-      timer.current = setTimeout(() => setArmed(false), ARM_MS);
-      return;
-    }
-    // Inside the dwell the tap is the same touch landing twice, not a second decision.
-    if (Date.now() - armedAt.current < ARM_DWELL_MS) return;
-    clearTimeout(timer.current);
-    setArmed(false);
+  const pressable = disabled !== true && running && !busy;
+  // A hold belongs to the turn, the pane and the button state it began in. The hook's timer keeps the
+  // callback it was armed with, so the stop would still go out after the turn ended by itself mid-hold
+  // (or for a NEW turn). Every change of these bumps the epoch; a hold whose stamp is older goes nowhere.
+  const epoch = useRef(0);
+  const pressStamp = useRef(0);
+  // A hold the epoch dropped ends in sight: the fill clears AT the change, not at the end of the two seconds,
+  // and the word goes back to rest. It starts true (no press yet) and a fresh press sets it false.
+  const [dropped, setDropped] = useState(true);
+  useEffect(() => {
+    epoch.current += 1;
+    setDropped(true);
+  }, [pressable, paneId]);
+
+  // The hold's end. A stamp older than the epoch means the turn, the pane or the button changed under the finger.
+  function stopHeld() {
+    if (pressStamp.current !== epoch.current) return;
+    void run();
+  }
+
+  async function run() {
+    if (flying.current) return;
     flying.current = true;
+    disarm();
+    unhint();
     setBusy(true);
     try {
       await onStop();
@@ -503,6 +551,39 @@ export function ScreenStop({ onStop, paneId, running, disabled, hand = "right" }
     }
   }
 
+  // The hold: the timer fires with the finger still down. An idle, greyed or flying button takes none.
+  const hold = useLongPress(pressable ? stopHeld : undefined, {
+    delayMs: STOP_HOLD_MS,
+    // Lifted too early: say what the button wants.
+    onTap: () => {
+      disarm();
+      setHinted(true);
+      clearTimeout(hintTimer.current);
+      hintTimer.current = setTimeout(() => setHinted(false), STOP_HINT_MS);
+    },
+  });
+  // The fill stops with the turn: a finger still down on a button that no longer presses shows no clock.
+  const holding = pressable && !dropped && hold["data-holding"] !== undefined;
+
+  function click(detail: number) {
+    const byPointer = pointerMade.current && detail !== 0;
+    pointerMade.current = false;
+    // No running turn: no hold, no arm, no request (the bridge would only answer `turn_idle`). The tap, by a
+    // pointer or a key, says so and names Esc on the Keys pad for a turn Collie does not see (M102 spec 11).
+    if (!running && disabled !== true) {
+      setStatus(translate("belt.stop.notRunning"), "info");
+      return;
+    }
+    // A pointer's press was a hold or a too-short tap, and the hold judged it already.
+    if (byPointer) return;
+    // An idle turn has nothing to stop: no arm, no request. The bridge would only answer `turn_idle`.
+    if (!pressable || flying.current) return;
+    // A key or a reader: the first one arms; one inside the dwell is the same press landing twice (lib/arm.ts).
+    if (arm("stop") !== "fire") return;
+    void run();
+  }
+
+  const word: MessageKey = armed ? "belt.stopArmed" : hinted || holding ? "belt.stopHold" : "belt.stop";
   return (
     <Button
       type="button"
@@ -513,17 +594,37 @@ export function ScreenStop({ onStop, paneId, running, disabled, hand = "right" }
       aria-disabled={running ? undefined : true}
       disabled={disabled === true || busy}
       aria-label={translate(armed ? "belt.stopArmedAria" : "belt.stopAria")}
-      onClick={() => void tap()}
+      {...hold}
+      data-holding={holding ? "" : undefined}
+      onPointerDown={(e) => {
+        pointerMade.current = true;
+        pressStamp.current = epoch.current;
+        setDropped(false);
+        hold.onPointerDown(e);
+      }}
+      // A phone's long-press raises `contextmenu` half a second in. Here it is no shortcut to the Stop
+      // (the hold's own two seconds count), only a menu to keep away.
+      onContextMenu={(e) => e.preventDefault()}
+      onClick={(e) => click(e.detail)}
       className={cn(
-        `${STRIP_ROW_PILL} gap-1.5`,
+        `${STRIP_ROW_PILL} gap-1.5 [-webkit-touch-callout:none]`,
         // The dim look of `disabled:opacity-50`, without the attribute. No press feedback on a button that does nothing.
         !running && "opacity-50 active:scale-100",
-        armed ? "border border-destructive/40 bg-destructive/10 text-destructive" : "text-foreground",
+        armed || hinted || holding ? "border border-destructive/40 bg-destructive/10 text-destructive" : "text-foreground",
         hand === "left" && "[direction:ltr]",
       )}
     >
-      {busy ? <Loader2 className={cn(BELT_ICON, "animate-spin")} /> : <Square className={BELT_ICON} />}
-      {translate(armed ? "belt.stopArmed" : "belt.stop")}
+      {/* The fill of a hold: a clock the thumb reads, start to end over the time left to the Stop. */}
+      {holding && <span aria-hidden data-slot="belt-stop-fill" style={hold.style} className="hold-fill-layer pointer-events-none absolute inset-0 rounded-[inherit] bg-destructive/25" />}
+      {busy ? <Icon name="busy" className={cn(BELT_ICON, "animate-spin")} /> : <Icon name="stop" className={BELT_ICON} />}
+      {/* The label is as wide as the wider of "Stop" and "Hold": a zero-height copy of the other word (a pseudo
+          element, so it is no text) holds the width, and the belt does not move when the word changes. */}
+      <span
+        data-sizer={translate(word === "belt.stopHold" ? "belt.stop" : "belt.stopHold")}
+        className="inline-block text-center after:invisible after:block after:h-0 after:overflow-hidden after:content-[attr(data-sizer)]"
+      >
+        {translate(word)}
+      </span>
     </Button>
   );
 }

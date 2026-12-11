@@ -6,8 +6,8 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { parseAnsi } from "../lib/ansi";
-import { lineText, splitLines, type StyledLine } from "../lib/blocks";
+import { lineText, type StyledLine } from "../lib/blocks";
+import { readRows } from "../lib/surface/split";
 import { displayWidth } from "../lib/text-width";
 import type { IdleProfile } from "../lib/surface/frame";
 import { surfaceOfScreen, type SurfaceRead } from "../lib/surface/fold";
@@ -34,12 +34,24 @@ export const CUES_BLIND = new Map<string, string>([
     "Grok's folder trust prompt ends its choices in a key letter at the right edge (`Yes, proceed   y`, `No, quit   n`), which the single-key cue does not read",
   ],
   [
+    "grok--v1.0.77-trust--w80.txt",
+    "Grok's folder trust prompt (1.0.77, the same two rows) ends its choices in a key letter at the right edge, which the single-key cue does not read",
+  ],
+  [
     "kiro--v3-approval-edit-w120.txt",
     "Kiro's Modify request editor is a `›` feedback row between two rules with only `esc to close` below it, so the cues see an input box, not a dialog",
   ],
   [
     "kiro--v3-replace-edit-w120.txt",
     "Kiro's Modify request editor is a `›` feedback row between two rules with only `esc to close` below it, so the cues see an input box, not a dialog",
+  ],
+  [
+    "omp--v19-1-1-ask-multi--w89.txt",
+    "omp 19's Ask form under the Nerd Font preset prints no footer and draws its pointer and radios as private-use glyphs, so no cue reaches it; the Surface reads it unknown, never free",
+  ],
+  [
+    "omp--v19-1-1-ask-single--w89.txt",
+    "omp 19's Ask form under the Nerd Font preset prints no footer and draws its pointer and radios as private-use glyphs, so no cue reaches it; the Surface reads it unknown, never free",
   ],
 ]);
 
@@ -101,7 +113,7 @@ const rowsCache = new Map<string, StyledLine[]>();
 
 /** A screen's rows from its raw text. */
 export function rowsOf(raw: string): StyledLine[] {
-  return splitLines(parseAnsi(raw));
+  return readRows(raw);
 }
 
 /** A pane fixture's rows, parsed once. */

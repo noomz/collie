@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  bucketOf,
   countAlerting,
   countBlocked,
   flipDir,
   hasReady,
+  isBlockedOnYou,
+  isErrorBlocked,
+  isQuestion,
   isUnseen,
   shownStatus,
   triage,
@@ -63,7 +67,49 @@ describe("shownStatus", () => {
   });
 });
 
+describe("a pane that stopped on an error (blockedBy, PR 787)", () => {
+  const errored = (ts: { active?: number; seen?: number }): AgentView => ({ ...agent("e", "blocked", ts), blockedBy: "error" });
+
+  it("needs you until you have seen it: the mark, the needs bucket and the count", () => {
+    const fresh = errored({ active: 200, seen: 100 });
+    expect(shownStatus(fresh)).toBe("blocked");
+    expect(sectionOf(triage([fresh]), "e")).toBe("needs");
+    expect(countBlocked([fresh])).toBe(1);
+    expect(countAlerting([fresh], { blocked: true, done: false })).toBe(1);
+    expect(worstTriage([fresh])).toBe("needs");
+  });
+
+  it("rests as idle once seen, as a finished pane does, and leaves every needs-you count", () => {
+    const seen = errored({ active: 100, seen: 200 });
+    expect(shownStatus(seen)).toBe("idle");
+    expect(sectionOf(triage([seen]), "e")).toBe("recent");
+    expect(countBlocked([seen])).toBe(0);
+    expect(countAlerting([seen], { blocked: true, done: true })).toBe(0);
+    expect(worstTriage([seen])).toBe("recent");
+  });
+
+  it("is no question; a plain blocked pane, also from an older machine, is one and never steps down", () => {
+    const fresh = errored({ active: 200, seen: 100 });
+    expect(isErrorBlocked(fresh)).toBe(true);
+    expect(isQuestion(fresh)).toBe(false);
+    const asking = agent("q", "blocked", { active: 100, seen: 200 });
+    expect(isQuestion(asking)).toBe(true);
+    expect(isErrorBlocked(asking)).toBe(false);
+    expect(shownStatus(asking)).toBe("blocked");
+    expect(countBlocked([asking])).toBe(1);
+  });
+});
+
 describe("isUnseen", () => {
+  it("is true for any pane, a shell too, whose program rang the bell after it was last opened (ADR 0206)", () => {
+    const shell: AgentView = { ...agent("s", "unknown", { active: 100, seen: 100 }), agent: "shell", kind: "shell", lastBellAt: 150 };
+    expect(isUnseen(shell)).toBe(true);
+    expect(isUnseen({ ...agent("w", "working", { active: 100, seen: 100 }), lastBellAt: 150 })).toBe(true);
+    expect(isUnseen({ ...shell, lastSeenAt: 200 })).toBe(false);
+    // An older bridge sends no seen time: the bell alone never marks.
+    expect(isUnseen({ ...shell, lastSeenAt: undefined })).toBe(false);
+  });
+
   it("is true for a done agent that finished after you last looked", () => {
     expect(isUnseen(agent("p", "done", { active: 200, seen: 100 }))).toBe(true);
   });
@@ -95,6 +141,20 @@ describe("isUnseen", () => {
 
   it("is false when the bridge reports no timestamps", () => {
     expect(isUnseen(agent("p", "done"))).toBe(false);
+  });
+
+  it("suppresses unseen and rests done as idle for a quiet child (the bridge set quietWhenDone), while keeping blocked (ADR 0204)", () => {
+    const childDone = { ...agent("c1", "done", { active: 300, seen: 100 }), quietWhenDone: true as const };
+    const childIdle = { ...agent("c2", "idle", { active: 300, seen: 100 }), quietWhenDone: true as const };
+    const childBlocked = { ...agent("c3", "blocked", { active: 300, seen: 100 }), quietWhenDone: true as const };
+    expect(isUnseen(childDone)).toBe(false);
+    expect(isUnseen(childIdle)).toBe(false);
+    expect(shownStatus(childDone)).toBe("idle");
+    expect(hasReady([childDone, childIdle])).toBe(false);
+    expect(countAlerting([childDone, childBlocked], { blocked: true, done: true })).toBe(1);
+    const sections = triage([childDone, childBlocked]);
+    expect(sectionOf(sections, "c1")).toBe("recent");
+    expect(sectionOf(sections, "c3")).toBe("needs");
   });
 });
 
@@ -297,6 +357,12 @@ describe("countBlocked and hasReady — the Focus tab's two marks (ADR 0066)", (
     expect(countBlocked([])).toBe(0);
   });
 
+  it("isBlockedOnYou is the blocked bucket alone, the one countBlocked counts", () => {
+    expect(herd.filter(isBlockedOnYou).map((a) => a.paneId)).toEqual(["b1", "b2"]);
+    expect(herd.filter(isBlockedOnYou)).toHaveLength(countBlocked(herd));
+    expect(isBlockedOnYou(agent("u1", "done", { active: 2, seen: 1 }))).toBe(false);
+  });
+
   it("reports a finished and unseen pane, and nothing else, as ready", () => {
     expect(hasReady(herd)).toBe(true);
     expect(hasReady([agent("b1", "blocked"), agent("w1", "working")])).toBe(false);
@@ -320,5 +386,15 @@ describe("countAlerting — the installed app's icon count", () => {
     expect(countAlerting(herd, { blocked: true, done: false })).toBe(1);
     expect(countAlerting(herd, { blocked: false, done: true })).toBe(2);
     expect(countAlerting([], { blocked: true, done: true })).toBe(0);
+  });
+
+  it("never counts a manually marked-unseen pane in the app icon badge even when it sits in Ready · unseen", () => {
+    const manualDone = { ...agent("m1", "done", { active: 2, seen: 1 }), manualUnseen: true };
+    const manualIdle = { ...agent("m2", "idle", { active: 2, seen: 1 }), manualUnseen: true };
+    expect(isUnseen(manualDone)).toBe(true);
+    expect(bucketOf(manualDone)).toBe("ready");
+    expect(bucketOf(manualIdle)).toBe("ready");
+    expect(countAlerting([...herd, manualDone, manualIdle], { blocked: true, done: true })).toBe(3);
+    expect(countAlerting([manualDone, manualIdle], { blocked: true, done: true })).toBe(0);
   });
 });

@@ -200,6 +200,7 @@ async function run(
     snapshot?: string | null;
     /** A read that is not a body: the bridge answered, and refused (issue #238). */
     refused?: number;
+    member?: boolean;
     /** What `herdr --version` prints. */
     herdr?: string;
     platform?: string;
@@ -217,6 +218,7 @@ async function run(
     exec: fakeExec({ answers, absent: over.absent }),
     files: fakeFiles(over.files ?? { [`${CLAUDE_ROOT}/-home-pat-repo/9f3c.jsonl`]: "{}" }),
     snapshot: async (): Promise<SnapshotRead> => {
+      if (over.member === true) return { kind: "member" };
       if (over.refused !== undefined) return { kind: "refused", status: over.refused };
       if (over.snapshot === null) return { kind: "silent" };
       return { kind: "body", text: over.snapshot ?? snapshotOf([]) };
@@ -327,6 +329,20 @@ describe("the history section", () => {
     expect(present.get("agent-sessions")?.status).toBe("ok");
   });
 
+  test("where a hook adds the session, a Codex pane with none is pointed at the native hooks and --no-daemon, never at Herdr", async () => {
+    const found = await run({ snapshot: snapshotOf([{ paneId: "t1kh", agent: "codex" }]), sessionsFromHooks: true });
+    const row = found.get("agent-sessions");
+    // Still not a fault: Codex names its session only at its first prompt.
+    expect(row?.status).toBe("ok");
+    expect(row?.detail).toContain("t1kh (codex)");
+    expect(row?.detail).toContain("collie hooks install codex --native");
+    expect(row?.detail).toContain("codex --no-daemon");
+    expect(row?.detail).not.toContain("herdr integration install");
+    // Under the Herdr TUI the note still names Herdr's own integration.
+    const herdr = await run({ snapshot: snapshotOf([{ paneId: "w2:p5", agent: "codex" }]) });
+    expect(herdr.get("agent-sessions")?.detail).toContain("herdr integration install codex");
+  });
+
   // An omp pane reads through pi's adapter, so the bridge hides its History and Chat when it names no
   // session, and `collie doctor` has to say so and name omp's own hook.
   test("an omp pane with no session is named, and its own hook is the remedy", async () => {
@@ -389,6 +405,13 @@ describe("the history section", () => {
     expect(finding?.remedy).not.toContain("collie start");
   });
 
+  test("a crew member's read is not made, and the line says the lead shows its sessions", async () => {
+    const finding = (await run({ member: true })).get("agent-sessions");
+    expect(finding?.status).toBe("skipped");
+    expect(finding?.detail).toBe("not read here; this machine is a crew member, and its lead shows its sessions, so no pane can be checked here");
+    expect(finding?.remedy).not.toContain("collie start");
+  });
+
   test("`herdr integration status` that says nothing leaves every agent skipped, never ok", async () => {
     const byCheck = await run({ status: "" });
     for (const agent of JOURNAL_AGENT_NAMES) {
@@ -441,7 +464,7 @@ describe("the history section", () => {
     const none = await run({ files: {} });
     expect(none.get("journal-roots")?.status).toBe("warn");
     // pi has three default roots; every other harness has one.
-    expect(none.get("journal-roots")?.detail).toContain("none of the 13 journal roots is there");
+    expect(none.get("journal-roots")?.detail).toContain("none of the 14 journal roots is there");
 
     // `list` answers `[]` for a directory this user cannot read AND for an empty one; the finding
     // says both, because the seam cannot tell them apart and a doctor may not guess.

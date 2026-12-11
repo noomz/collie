@@ -15,6 +15,11 @@ import { ASK, CLAUDE, CORPUS_WALK, FIXTURES, labelOf, NEGATIVE, towardFree, WRON
 const KNOWN_PERTURBED = {
   "claude--v21314-core-menu-model--w120.txt": ["the lowest border dropped: turn unknown -> idle", "the lowest border dropped: composer unknown -> draft"],
   "claude--v21314-core-permission--w120.txt": ["the lowest border dropped: turn unknown -> idle", "the lowest border dropped: composer unknown -> draft"],
+  // Claude Code's agents screen: its `enter to return` row under the box is the profile's `otherScreens` row, which
+  // makes the read `unreadable`. Swapped with the box's bottom edge it no longer stands under a box, and the read
+  // goes back to what it was before 2026-12-01 (modal none over the screen's own draft, never free).
+  "claude-lab--agents-screen--w40.txt": ["the last row moved up one: modal unreadable -> none"],
+  "claude-lab--agents-screen--w82.txt": ["the last row moved up one: modal unreadable -> none"],
 } satisfies Readonly<Record<string, readonly string[]>>;
 const knownMoves = (name: string): readonly string[] => Object.entries(KNOWN_PERTURBED).find(([fixture]) => fixture === name)?.[1] ?? [];
 
@@ -63,7 +68,11 @@ describe("perturbed fixtures", () => {
   });
 
   it("perturb: most idle frames survive a blank row and an extra status row", () => {
-    const idle = FIXTURES.filter((name) => labelOf(name).state === "idle" && labelOf(name).harness === "claude");
+    // A sign-in field (`field: "secret"`) is no ordinary box: its bottom is open, so a row under it
+    // that is not its own wrapped text ends it by design (sign-in.test.ts). It is not counted here.
+    const idle = FIXTURES.filter(
+      (name) => labelOf(name).state === "idle" && labelOf(name).harness === "claude" && readScreen(fixtureRows(name), "claude", CLAUDE).surface.field !== "secret",
+    );
     let kept = 0;
     let total = 0;
     for (const name of idle) {

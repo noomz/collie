@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { render } from "ink-testing-library";
+import { render } from "./ink-test-render.ts";
 
 import type { DoctorView, StatusView, TonedLine, UpdateEvent } from "../render.ts";
 import { Doctor, Members, Status } from "./index.tsx";
@@ -156,7 +156,7 @@ describe("the crew update surface", () => {
       { kind: "leg-start", memberId: "nas", leg: "restart" },
       { kind: "leg-done", memberId: "nas", leg: "restart", ok: true, detail: "its bridge came back" },
       { kind: "leg-start", memberId: "nas", leg: "verify" },
-      { kind: "leg-done", memberId: "nas", leg: "verify", ok: true, detail: "answers at 100.64.0.9:8787 · 1.2.3" },
+      { kind: "leg-done", memberId: "nas", leg: "verify", ok: true, detail: "answers at 192.0.2.9:8787 · 1.2.3" },
       { kind: "member-done", memberId: "nas", outcome: "updated" },
     ] satisfies UpdateEvent[]) {
       store.emit(event);

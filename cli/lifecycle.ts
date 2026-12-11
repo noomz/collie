@@ -1,9 +1,18 @@
 import { join } from "node:path";
 
+import { installRootOf } from "../bridge/install-lock-file.ts";
+import { bridgeRunsBehind, installedFilesVersion } from "./bridge-behind.ts";
 import type { Host } from "../bridge/host.ts";
+import { storedInstanceValue } from "../bridge/instance-name.ts";
+import {
+  systemdUserSession as probeSystemdUser,
+  type SystemdUserSession,
+} from "../bridge/systemd-user.ts";
 import type { CrewMode } from "../bridge/types.ts";
 import { ensureBuild } from "./build.ts";
-import { collieVersion, type CliContext, type Environment, type EnvVars } from "./context.ts";
+import { collieVersion, commandSeamsOf, DEFAULT_INSTANCE, listInstances, restartCommandOf, type CliContext, type Environment, type EnvVars } from "./context.ts";
+import { versionCore } from "../bridge/version.ts";
+import type { RestartVerdict } from "./snapshot-read.ts";
 import { binaryLayout, publishedRoot } from "./install-kind.ts";
 import { EXIT, type Io } from "./io.ts";
 import type { LinkReader } from "./link.ts";
@@ -22,12 +31,14 @@ import {
   isTaskLauncher,
   parseTaskRecord,
   queryTask,
+  TASK_QUERY_PATIENT_MS,
   taskOwner,
   type TaskRecord,
   taskRecordPath,
   taskRestartPath,
 } from "./task-scheduler.ts";
 import { healthTimeoutMs } from "./update-run.ts";
+import { classifyInstall, probeInstall } from "./install-kind.ts";
 import {
   bridgeUrl,
   configuredPublicUrl,
@@ -39,6 +50,7 @@ import {
 } from "./tailnet.ts";
 import {
   AGENT_FILE_MODE,
+  agentFileInUse,
   agentFilePath,
   agentLabel,
   bridgeCommand,
@@ -47,7 +59,10 @@ import {
   collieBinary,
   launchAgentPlist,
   logFileName,
+  otherAgentFilePath,
+  otherAgentLabel,
   pidFileName,
+  scheduledTaskName,
   type ServiceSpec,
   serviceSpec,
   systemdUnit,
@@ -118,49 +133,42 @@ export interface LifecycleDeps extends ServeDeps {
    * prints no such line, which is what every test that is not about it sees.
    */
   crew?: Pick<CrewDeltaDeps, "store" | "ops">;
+  /**
+   * The running bridge's own restart verdict, read off its snapshot (`restartVerdictOf`), or null when
+   * it gave none. The same answer the app's restart banner and `collie doctor` read: `status` asks it
+   * only of a bridge that is up, to name a bridge that no longer runs the files on disk (an update of
+   * another instance of the same install swapped them). Absent reads as "not asked", so the banner is
+   * the one it always was, which is every test that is not about it.
+   */
+  bridgeVerdict?: () => Promise<RestartVerdict | null>;
 }
 
 export type Tier = "systemd" | "launchd" | "taskscheduler" | "unsupervised";
 
 const TIERS: readonly Tier[] = ["systemd", "launchd", "taskscheduler", "unsupervised"];
 
-/** `/run/user/<uid>`, and its bus socket when `withBus`. See {@link systemdUserReachable}. */
-function derivedSessionEnv(uid: number, withBus: boolean): EnvVars {
-  const runtimeDir: EnvVars = { XDG_RUNTIME_DIR: `/run/user/${uid}` };
-  if (!withBus) return runtimeDir;
-  return { ...runtimeDir, DBUS_SESSION_BUS_ADDRESS: `unix:path=/run/user/${uid}/bus` };
+/**
+ * The CLI's {@link Exec}-shaped adapter over the shared probe (`bridge/systemd-user.ts`). The rule
+ * itself lives there because the bridge's update spawn needs the same answer; this wrapper only
+ * turns the `Exec` seam into a probe. See the module for why "the binary exists" is not the
+ * question and why a Herdr action's bare environment gets one retry with the derived session dir
+ * (#194).
+ */
+export function systemdUserSession(exec: Exec, env: Environment = {}): SystemdUserSession {
+  return probeSystemdUser(
+    (envAdd) => exec.capture("systemctl", ["--user", "show-environment"], undefined, envAdd ?? undefined),
+    env,
+    process.getuid?.() ?? 0,
+  );
 }
 
 /**
  * Whether the systemd user manager is actually reachable — `systemctl --user show-environment`
- * succeeding, not merely `systemctl`/`systemd-run` existing on disk. A container commonly ships
- * the systemd package (so the binaries are on `PATH`) without ever running a user instance or
- * session bus, and `capture` fails distinctly from "not found": found, nonzero, `$DBUS_SESSION_BUS_
- * ADDRESS` unset. Exported so every caller that needs "can I actually ask systemd to do something"
- * — not just "is a binary present" — asks the same question the same way; `cli/update.ts`'s
- * `handOff` learned the difference the hard way, retrying a doomed `systemd-run` forever.
- *
- * `systemctl --user` locates the manager through `XDG_RUNTIME_DIR` (or `DBUS_SESSION_BUS_ADDRESS`)
- * in `env`. A Herdr plugin action injects neither (`HERDR_SOCKET_PATH` / `HERDR_PLUGIN_CONFIG_DIR`
- * and nothing else — no login shell), so a healthy host would fail this probe and read as
- * "unsupervised" on that spawn path alone (#194). When `env` lacks `XDG_RUNTIME_DIR`, a failed
- * first probe is retried once with a derived default (`/run/user/<uid>`, plus a derived
- * `DBUS_SESSION_BUS_ADDRESS` when that is ALSO unset) layered under the probe's own env via
- * {@link Exec.capture}'s `envAdd` — never into `process.env`, and never overriding a name `env`
- * already carries, so an operator's own value (or the `.env` workaround) still wins. The container
- * case is preserved: with no user manager at all, the retry fails too, and this still reports false.
+ * succeeding, not merely `systemctl`/`systemd-run` existing on disk. `cli/update.ts`'s `handOff`
+ * learned the difference the hard way, retrying a doomed `systemd-run` forever.
  */
 export function systemdUserReachable(exec: Exec, env: Environment = {}): boolean {
-  const probe = exec.capture("systemctl", ["--user", "show-environment"]);
-  if (probe.found && probe.code === 0) return true;
-  if (env.XDG_RUNTIME_DIR !== undefined) return false;
-  const uid = process.getuid?.() ?? 0;
-  const envAdd =
-    env.DBUS_SESSION_BUS_ADDRESS === undefined
-      ? derivedSessionEnv(uid, true)
-      : derivedSessionEnv(uid, false);
-  const retried = exec.capture("systemctl", ["--user", "show-environment"], undefined, envAdd);
-  return retried.found && retried.code === 0;
+  return systemdUserSession(exec, env).reachable;
 }
 
 /**
@@ -192,15 +200,85 @@ export function supervisionTier(
 }
 
 const launchdDomain = (uid: number): string => `gui/${uid}`;
-const launchdTarget = (uid: number, instance: string | null): string =>
+const launchdTarget = (uid: number, instance: string): string =>
   `gui/${uid}/${agentLabel(instance)}`;
+const otherLaunchdTarget = (uid: number, instance: string): string =>
+  `gui/${uid}/${otherAgentLabel(instance)}`;
+
+/**
+ * Whether this instance has an agent under the other label of ADR 0196 (`dev.colliepwa.collie`),
+ * which a later Collie writes. Only a regular file counts: Collie writes its plist in place, so a
+ * symlink there is another manager's (Home Manager links its agents in from the store), and not
+ * Collie's to stop or remove.
+ */
+const hasOtherAgent = (deps: LifecycleDeps): boolean =>
+  deps.files.entryType(otherAgentFilePath(deps.ctx.home, deps.ctx.instance)) === "file";
+
+/**
+ * The label of an agent under the other label of ADR 0196 that another manager owns, or null. Collie
+ * writes its plist in place, so a symlink there is not Collie's (Home Manager and Nix link their agents
+ * in from the store). While one is there, `start`, `restart` and the update (which runs `restart`) load
+ * no agent of Collie's own beside it, because two agents would hold one port; the bridge keeps running
+ * under the person's own manager. The platform and the link are read first, so a host with no such link
+ * makes no extra call.
+ */
+export function foreignOtherAgent(deps: Pick<LifecycleDeps, "ctx" | "files" | "exec" | "host">): string | null {
+  if (deps.host.platform !== "darwin") return null;
+  if (deps.files.entryType(otherAgentFilePath(deps.ctx.home, deps.ctx.instance)) !== "symlink") return null;
+  if (supervisionTier(deps.exec, deps.host, deps.ctx.env) !== "launchd") return null;
+  return otherAgentLabel(deps.ctx.instance);
+}
+
+/** One line and "nothing to do" when another manager's agent runs this instance ({@link foreignOtherAgent}); false otherwise. */
+function leaveForeignAgent(deps: LifecycleDeps): boolean {
+  const label = foreignOtherAgent(deps);
+  if (label === null) return false;
+  deps.io.out(`this instance runs under the launchd agent ${label}, which Collie does not manage; nothing to do`);
+  return true;
+}
+
+/**
+ * Retire the agent a later Collie installed under the other label, before this build loads its own
+ * (ADR 0196, step 1). Both would run a bridge on the same port, and the loser would crash-loop under
+ * KeepAlive. That is the roll back from a build that writes the other label to this one: the update
+ * runs this build's `restart`, which comes here. The same three steps as `stop` then `uninstall`:
+ * bootout, remove the plist so the next login does not load it again, and `enable` to clear a
+ * `disable` record a `stop` left. Death between the removal and this build's bootstrap leaves no
+ * agent, as a crash inside any restart does; the next `start` of either build loads one.
+ */
+function retireOtherAgent(deps: LifecycleDeps): boolean {
+  if (!hasOtherAgent(deps)) return false;
+  const target = otherLaunchdTarget(deps.uid(), deps.ctx.instance);
+  deps.exec.capture("launchctl", ["bootout", target]);
+  deps.files.remove(otherAgentFilePath(deps.ctx.home, deps.ctx.instance));
+  deps.exec.capture("launchctl", ["enable", target]);
+  deps.io.out(`retired the launchd agent ${otherAgentLabel(deps.ctx.instance)}; Collie now runs as ${agentLabel(deps.ctx.instance)}`);
+  return true;
+}
+
+/**
+ * Retire an agent under the other label that launchd still holds while its plist is gone (deleted by
+ * hand after a later Collie loaded it), before `start` loads this build's own (ADR 0196). One `launchctl
+ * print` of the other label in the `gui` domain; when it shows the job, the same bootout and `enable` as
+ * {@link retireOtherAgent}, with no file to remove. Only when no entry of any kind sits at the other
+ * label's path: a regular file is {@link retireOtherAgent}'s, and a symlink is another manager's.
+ */
+function retireLoadedOtherAgent(deps: LifecycleDeps): void {
+  if (deps.files.entryType(otherAgentFilePath(deps.ctx.home, deps.ctx.instance)) !== null) return;
+  const target = otherLaunchdTarget(deps.uid(), deps.ctx.instance);
+  const shown = deps.exec.capture("launchctl", ["print", target]);
+  if (!shown.found || shown.code !== 0 || shown.stdout.trim() === "") return;
+  deps.exec.capture("launchctl", ["bootout", target]);
+  deps.exec.capture("launchctl", ["enable", target]);
+  deps.io.out(`retired the launchd agent ${otherAgentLabel(deps.ctx.instance)}; Collie now runs as ${agentLabel(deps.ctx.instance)}`);
+}
 
 // Both are per-instance, and both default to today's names. Two instances may legitimately share one
 // config dir (the knob invents no dirs), so an unsuffixed `collie.pid` shared between them would have
 // each `start` reading the other's pid.
-export const pidFilePath = (configDir: string, instance: string | null = null): string =>
+export const pidFilePath = (configDir: string, instance: string = DEFAULT_INSTANCE): string =>
   join(configDir, pidFileName(instance));
-export const logFilePath = (configDir: string, instance: string | null = null): string =>
+export const logFilePath = (configDir: string, instance: string = DEFAULT_INSTANCE): string =>
   join(configDir, logFileName(instance));
 
 // ── The pidfile guard ────────────────────────────────────────────────────────
@@ -234,14 +312,16 @@ function collapseVersionDir(path: string): string {
  * bystander under a different install root is refused exactly as before.
  *
  * And, since two instances can run out of ONE checkout, plus the instance marker `bridgeCommand`
- * puts there. It is checked in both directions: a suffixed instance demands its own `--instance
- * <name>`, and the unsuffixed one demands the absence of any marker — otherwise the stable Collie's
- * `start` would look at v1's pidfile entry, recognise the shared binary path, and kill it.
+ * puts there. It is checked in both directions: a named instance demands its own `--instance
+ * <name>`, and `collie` demands the absence of any marker — otherwise the stable Collie's `start`
+ * would look at v1's pidfile entry, recognise the shared binary path, and kill it. The marker is the
+ * short word (`--instance next` for `collie-next`), exactly the 1.31.0 rule, because the service
+ * definition still writes that form (ADR 0194).
  */
 export function isOurBridge(
   commandLine: string,
   binary: string,
-  instance: string | null = null,
+  instance: string = DEFAULT_INSTANCE,
 ): boolean {
   if (
     !collapseVersionDir(commandLine).includes(collapseVersionDir(binary)) ||
@@ -249,9 +329,10 @@ export function isOurBridge(
   ) {
     return false;
   }
-  return instance === null
+  const marker = storedInstanceValue(instance);
+  return marker === null
     ? !/--instance(\s|=)/.test(commandLine)
-    : new RegExp(`--instance(\\s+|=)${instance}(\\s|$)`).test(commandLine);
+    : new RegExp(`--instance(\\s+|=)${marker}(\\s|$)`).test(commandLine);
 }
 
 /**
@@ -315,7 +396,7 @@ export function resolveTailscaleHosts(deps: LifecycleDeps): string {
   if (found.length > 0) return found.join(",");
   const kept = bakedTailscaleHosts(
     deps.files.read(unitFilePath(deps.ctx.home, deps.ctx.instance)) ??
-      deps.files.read(agentFilePath(deps.ctx.home, deps.ctx.instance)),
+      readAgentInUse(deps),
   );
   deps.io.err(
     "error: 'tailscale status' named no host for this node — the allowlist was not discovered.",
@@ -329,6 +410,12 @@ export function resolveTailscaleHosts(deps: LifecycleDeps): string {
     "       COLLIE_TAILSCALE_HOSTS (or COLLIE_PUBLIC_HOSTS) in .env, or fix Tailscale and retry.",
   );
   return "";
+}
+
+/** The text of the agent this instance runs from, under either label (ADR 0196), or null. */
+function readAgentInUse(deps: Pick<LifecycleDeps, "ctx" | "files">): string | null {
+  const plist = agentFileInUse(deps.ctx.home, deps.ctx.instance, (path) => deps.files.exists(path));
+  return plist === null ? null : deps.files.read(plist);
 }
 
 export function writeUnit(deps: LifecycleDeps): boolean {
@@ -444,6 +531,8 @@ async function startLaunchd(deps: LifecycleDeps): Promise<number> {
   // new one can still lose a race for the port — it exits nonzero and KeepAlive brings it back
   // after ThrottleInterval, so the migration self-heals; `start` may just warn once on the way.
   stopPidfileProcess(deps);
+  // The file's retire, else one probe for an agent whose file is gone: never both for one start.
+  if (!retireOtherAgent(deps)) retireLoadedOtherAgent(deps);
   // Bootout first so `start` is idempotent: bootstrap on a loaded label errors, and quietly running
   // a second bridge is the failure this branch removes. `enable` undoes a previous `stop`.
   deps.exec.capture("launchctl", ["bootout", target]);
@@ -483,7 +572,7 @@ async function startLaunchd(deps: LifecycleDeps): Promise<number> {
 // find the launcher and the bridge through the record, and kill each only when the process table
 // says it is still this checkout's.
 
-const taskName = (deps: LifecycleDeps): string => agentLabel(deps.ctx.instance);
+const taskName = (deps: LifecycleDeps): string => scheduledTaskName(deps.ctx.instance);
 
 /** The record's path, its text, and what that text says (null when it says nothing usable). */
 interface TaskRecordRead {
@@ -573,9 +662,16 @@ function registerTask(deps: LifecycleDeps): boolean {
   if (runLevel === null) return false;
   // One Collie per Windows machine. A task of this name that runs another install is that install's,
   // and registering over it would silently take its bridge away: refuse, and name it.
-  const existing = queryTask(deps.exec, taskName(deps), deps.host);
-  if (existing !== null && existing !== undefined && taskOwner(existing, deps.ctx.root, deps.host) === "foreign") {
-    deps.io.err(`error: the task ${taskName(deps)} runs ${existing.program}, not this Collie (${deps.ctx.root})`);
+  // A query that could not be answered is not "no task": registering over a task we could not read
+  // may take another install's bridge away, so it stops here and says so (#762).
+  const existing = queryTask(deps.exec, taskName(deps), deps.host, TASK_QUERY_PATIENT_MS);
+  if (existing.kind === "unknown") {
+    deps.io.err(`error: Collie could not read the task ${taskName(deps)} (${existing.why}), so it did not register over it`);
+    deps.io.err("       wait a minute and run: collie start");
+    return false;
+  }
+  if (existing.kind === "found" && taskOwner(existing.task, deps.ctx.root, deps.host) === "foreign") {
+    deps.io.err(`error: the task ${taskName(deps)} runs ${existing.task.program}, not this Collie (${deps.ctx.root})`);
     deps.io.err("       one Collie per Windows machine: run `collie uninstall` from that install first");
     return false;
   }
@@ -617,14 +713,18 @@ function registerTask(deps: LifecycleDeps): boolean {
  * before 1.20.0 carry no priority, so Task Scheduler runs them at 7, below normal apps, and Windows
  * pages the bridge out first under memory pressure. `restart` is where `collie update` ends, through
  * the new binary, so every update repairs the task. A task already at 4 costs one query and nothing
- * else; a PowerShell that cannot answer changes nothing. Registering replaces the definition and
+ * else; a query that cannot answer changes nothing but one line saying so (#762). Registering replaces the definition and
  * leaves the running launcher alone, but a process keeps the priority it started with and the bridge
  * inherits it from the launcher, so the running one carries the old priority until `stop` and `start`
  * (or the next logon) starts a new launcher: the one line printed here says so.
  */
 function renewTaskPriority(deps: LifecycleDeps): void {
-  const query = queryTask(deps.exec, taskName(deps), deps.host);
-  if (query === undefined || (query !== null && query.priority === TASK_PRIORITY)) return;
+  const query = queryTask(deps.exec, taskName(deps), deps.host, TASK_QUERY_PATIENT_MS);
+  if (query.kind === "unknown") {
+    deps.io.err(`could not read the task ${taskName(deps)} (${query.why}), so its priority was not checked`);
+    return;
+  }
+  if (query.kind === "found" && query.task.priority === TASK_PRIORITY) return;
   if (!registerTask(deps)) return;
   deps.io.out("the task now runs Collie at normal priority; the running launcher keeps its old one until you run `collie stop` and `collie start`");
 }
@@ -734,7 +834,7 @@ function stopFailed(deps: LifecycleDeps, verb: StopVerb, stopped: Exclude<TaskSt
 
 async function startTaskScheduler(deps: LifecycleDeps): Promise<number> {
   const name = taskName(deps);
-  if (deps.ctx.instance !== null) {
+  if (deps.ctx.instance !== DEFAULT_INSTANCE) {
     deps.io.err(`warn: one Collie per Windows machine is supported; instance ${deps.ctx.instance} gets its own task ${name}, untested`);
   }
   if (!registerTask(deps)) return EXIT.FAIL;
@@ -944,12 +1044,14 @@ function taskBridgeSilent(deps: LifecycleDeps, waitS: number): number {
 function describeTaskScheduler(deps: LifecycleDeps): string {
   const name = taskName(deps);
   const head = `Task Scheduler (${name})`;
-  const query = queryTask(deps.exec, name, deps.host);
-  if (query === undefined) return `${head} · unknown`;
-  if (query === null) {
+  const lookup = queryTask(deps.exec, name, deps.host, TASK_QUERY_PATIENT_MS);
+  // Not "not registered": the query did not answer, so Collie does not know (#762).
+  if (lookup.kind === "unknown") return `${head} · could not read the task (${lookup.why})`;
+  if (lookup.kind === "absent") {
     const pid = deps.files.read(pidFilePath(deps.ctx.configDir, deps.ctx.instance))?.trim();
     return pid !== undefined ? `pid ${pid} (unsupervised)` : `${head} · not registered`;
   }
+  const query = lookup.task;
   const status = `${head} · ${query.state}`;
   switch (taskOwner(query, deps.ctx.root, deps.host)) {
     case "legacy":
@@ -1032,6 +1134,12 @@ const BACKENDS = {
       const target = launchdTarget(deps.uid(), deps.ctx.instance);
       deps.exec.capture("launchctl", ["disable", target]);
       deps.exec.capture("launchctl", ["bootout", target]);
+      // An agent a later Collie wrote under the other label is this instance's bridge too (ADR 0196).
+      if (hasOtherAgent(deps)) {
+        const other = otherLaunchdTarget(deps.uid(), deps.ctx.instance);
+        deps.exec.capture("launchctl", ["disable", other]);
+        deps.exec.capture("launchctl", ["bootout", other]);
+      }
       stopPidfileProcess(deps);
     },
     remove(deps) {
@@ -1040,6 +1148,7 @@ const BACKENDS = {
       // `stop`'s `disable` is a record in launchd's per-user database and outlives the plist, so clear
       // it or a reinstall inherits a disabled label. `enable` resets that state; it can't delete the row.
       deps.exec.capture("launchctl", ["enable", launchdTarget(deps.uid(), deps.ctx.instance)]);
+      retireOtherAgent(deps);
     },
     describe(deps) {
       const pid = pidfileDescription(deps);
@@ -1085,6 +1194,7 @@ export function serviceBackend(deps: LifecycleDeps): ServiceBackend {
  * setup lines would repeat on a machine whose operator did not ask to be told about setup.
  */
 export async function cmdStart(deps: LifecycleDeps): Promise<number> {
+  if (leaveForeignAgent(deps)) return EXIT.OK;
   const chosen = await ensureMuxChosen(deps);
   if (chosen !== EXIT.OK) return chosen;
   const open = reportSetup(deps);
@@ -1182,11 +1292,46 @@ export async function cmdUninstall(deps: LifecycleDeps): Promise<number> {
   deps.io.out(
     "✓ uninstalled: service stopped & disabled, service definition removed, Collie's tailscale serve mapping removed",
   );
+  // The data path's parts (M99 spec 09) are one per machine user, shared by every instance: they go
+  // only with the last installed instance, so an uninstall of one lane never breaks another.
+  // Behind a dynamic import: the parts are embedded as text, and this module sits on the bare-checkout
+  // bootstrap path (`cli/main.test.ts`), which must stay plain TypeScript.
+  const others = otherInstalledInstances(deps);
+  const { installWordsPlural, linkedHarnessNames, unlinkAll } = await import("./harness-link.ts");
+  if (others.length === 0) unlinkAll({ ctx: deps.ctx, io: deps.io, files: deps.files, exec: deps.exec });
+  else if (linkedHarnessNames(deps.ctx, deps.files).length > 0) {
+    const kept = installWordsPlural(linkedHarnessNames(deps.ctx, deps.files));
+    deps.io.out(`  kept the linked harness ${kept}: another Collie instance uses them (${others.join(", ")}). \`collie harness unlink <harness>\` removes them.`);
+  }
   deps.io.out(
     `  kept: ${join(deps.ctx.configDir, ".env")} and the checkout — delete those to remove every trace`,
   );
   for (const line of windowsBinaryRemoval(deps)) deps.io.out(line);
   return EXIT.OK;
+}
+
+/**
+ * The other Collie instances of this machine user that are still installed: listed from the config
+ * root (`listInstances`), and each still has its service definition where the supervisor keeps one
+ * (a systemd unit, a launchd agent). Where it keeps none on disk (Task Scheduler, unsupervised), an
+ * instance with a config counts as installed: keeping a shared part too long is a stale file, removing
+ * it too early breaks a running lane.
+ */
+export function otherInstalledInstances(deps: Pick<LifecycleDeps, "ctx" | "files" | "exec" | "host">): string[] {
+  const own = deps.ctx.instance;
+  const tier = supervisionTier(deps.exec, deps.host, deps.ctx.env);
+  const definition = (name: string): string | null => {
+    if (tier === "systemd") return unitFilePath(deps.ctx.home, name);
+    if (tier === "launchd") return agentFileInUse(deps.ctx.home, name, (path) => deps.files.exists(path)) ?? agentFilePath(deps.ctx.home, name);
+    return null;
+  };
+  const folders = { fileExists: (path: string) => deps.files.exists(path), listDir: (path: string) => deps.files.list(path), readFile: (path: string) => deps.files.read(path) };
+  return listInstances(deps.ctx.home, folders)
+    .filter((name) => name !== own)
+    .filter((name) => {
+      const path = definition(name);
+      return path === null || deps.files.exists(path);
+    });
 }
 
 /**
@@ -1213,6 +1358,8 @@ export function windowsBinaryRemoval(deps: Pick<LifecycleDeps, "ctx" | "host" | 
 }
 
 export async function cmdRestart(deps: LifecycleDeps): Promise<number> {
+  // Another manager's agent runs this instance (ADR 0196): nothing is stopped and nothing is loaded.
+  if (leaveForeignAgent(deps)) return EXIT.OK;
   // The multiplexer question is asked BEFORE anything is stopped, and it is the whole reason this
   // verb is not `cmdStop` + `cmdStart`. `start` asks it too, and on every run after the first both
   // calls return at once on an explicit `COLLIE_MUX`. It is the FIRST run that matters: a refusal
@@ -1296,12 +1443,32 @@ export function cmdLogs(deps: LifecycleDeps, args: readonly string[]): number {
  * The plist carries paths only, so the merged `.env` is applied here — this is where a
  * `COLLIE_VAPID_PRIVATE` in the mode-600 file reaches the bridge.
  */
+/** The environment `_exec-bridge` hands the bridge: the merged context, then the unit's own values. */
+export function execBridgeEnvironment(ctx: CliContext, tailscaleHosts: string, host: Host): EnvVars {
+  return { ...stringEnv(ctx.env), ...bridgeEnvironment(serviceSpec(ctx, tailscaleHosts, host)) };
+}
+
+/**
+ * The process environment the bridge and every child it starts inherit (the update runner's
+ * `--setenv`, a spawned verb): `current` with `handed` ({@link execBridgeEnvironment}) over it, and
+ * `COLLIE_INSTANCE` the context's or none. After the one guard's case (ADR 0194) the context holds
+ * the corrected short word, or none for `collie`, so a slipped or stray value in `current` must not
+ * stay behind. Pure.
+ */
+export function bridgeProcessEnvironment(current: Environment, handed: EnvVars): Environment {
+  const out: Environment = { ...current, ...handed };
+  if (handed.COLLIE_INSTANCE === undefined) delete out.COLLIE_INSTANCE;
+  return out;
+}
+
 export async function cmdExecBridge(deps: LifecycleDeps): Promise<number> {
   // Discovered here as well as at write time: an unsupervised or hand-written unit carries no baked
   // allowlist, and a MagicDNS name can change under a unit that was written months ago.
-  const spec = serviceSpec(deps.ctx, resolveTailscaleHosts(deps), deps.host);
-  const env = { ...stringEnv(deps.ctx.env), ...bridgeEnvironment(spec) };
-  for (const [k, v] of Object.entries(env)) process.env[k] = v;
+  const env = execBridgeEnvironment(deps.ctx, resolveTailscaleHosts(deps), deps.host);
+  // The bridge runs in this process, so the process environment becomes {@link bridgeProcessEnvironment}.
+  const next = bridgeProcessEnvironment(process.env, env);
+  for (const key of Object.keys(process.env)) if (!(key in next)) delete process.env[key];
+  for (const [k, v] of Object.entries(next)) if (v !== undefined) process.env[k] = v;
   try {
     await import("../bridge/index.ts");
   } catch (err) {
@@ -1322,9 +1489,12 @@ export async function cmdExecBridge(deps: LifecycleDeps): Promise<number> {
 /** Discover both domains without adopting an agent another service manager owns. */
 function launchdServiceDescriptions(deps: LifecycleDeps): string[] {
   const uid = deps.uid();
-  const label = agentLabel(deps.ctx.instance);
+  // The other label of ADR 0196 too, but only while its plist is on disk: launchd loads an agent at
+  // login from that file, and the probe stays off every Mac that never ran a build which writes it.
+  const labels = [agentLabel(deps.ctx.instance)];
+  if (deps.files.exists(otherAgentFilePath(deps.ctx.home, deps.ctx.instance))) labels.push(otherAgentLabel(deps.ctx.instance));
   const descriptions: string[] = [];
-  for (const domain of ["gui", "user"]) {
+  for (const [label, domain] of labels.flatMap((name) => ["gui", "user"].map((d) => [name, d] as const))) {
     const target = `${domain}/${uid}/${label}`;
     const result = deps.exec.capture("launchctl", ["print", target]);
     if (!result.found || result.code !== 0 || result.stdout.trim() === "") continue;
@@ -1372,9 +1542,13 @@ export async function statusView(
 ): Promise<StatusView> {
   const facts = known ?? (await statusFacts(deps));
   const rows: { label: string; value: string }[] = [];
-  // Only a suffixed instance says so — a solo host's banner is unchanged, and on a host running two
-  // this is the line that says WHICH Collie answered (the unit name on the next line agrees).
-  if (facts.instance !== null) rows.push({ label: "instance", value: facts.instance });
+  // Every instance says which it is, `collie` too (ADR 0194): on a host running two this is the line
+  // that says WHICH Collie answered (the unit name on the next line agrees).
+  rows.push({ label: "instance", value: facts.instance });
+  // Only when the two differ: the headline names the files' version, and a bridge that still runs
+  // another one (an update of a sibling instance swapped the shared files) was invisible here.
+  const stale = staleBridge(facts);
+  if (stale !== null) rows.push({ label: "bridge", value: stale });
   rows.push({ label: "service", value: facts.service });
   rows.push({ label: "mux", value: muxRowValue(facts) });
   // F13: the address the bridge BOUND, not a hardcoded loopback string — see `localBridgeUrl`.
@@ -1424,8 +1598,18 @@ export async function statusView(
  */
 export interface StatusFacts {
   readonly running: boolean;
+  /** The version the files on disk name (`collie version`). */
   readonly version: string;
-  readonly instance: string | null;
+  /** The version the running bridge says it runs, only when its verdict says it is behind; else null. */
+  readonly bridgeVersion: string | null;
+  /** What the install's files name now, through `current` (`installedFilesVersion`); the row's "files". Not in `--json`. */
+  readonly filesNow: string | null;
+  /** The bridge runs behind the files (`bridgeRunsBehind`, the one verdict). */
+  readonly restartNeeded: boolean;
+  /** The shell command that restarts this instance (`restartCommandOf`). */
+  readonly restartCommand: string;
+  /** The full name (`collie`, `collie-next`), ADR 0194. */
+  readonly instance: string;
   readonly port: number;
   /** `:8787` on loopback, `<host>:8787` on any other bind: what the cold headline names. */
   readonly probedAddress: string;
@@ -1448,8 +1632,10 @@ export interface StatusFacts {
   readonly muxNamed: boolean;
 }
 
-async function statusFacts(deps: LifecycleDeps): Promise<StatusFacts> {
-  const version = collieVersion(deps.ctx.root);
+export async function statusFacts(deps: LifecycleDeps): Promise<StatusFacts> {
+  // Through the files seam (the real one reads exactly as `collieVersion`'s default does), so a test
+  // can set the version the files name beside the one the bridge answers.
+  const version = collieVersion(deps.ctx.root, (path) => deps.files.read(path));
   // The bridge does not always bind loopback (a peer sets COLLIE_HOST to its tailnet address — the
   // documented Variant-E shape). Probing 127.0.0.1 there would find nothing home and print "isn't
   // answering" against a bridge that is in fact up; probe — and, in the warning, name — whatever
@@ -1465,6 +1651,13 @@ async function statusFacts(deps: LifecycleDeps): Promise<StatusFacts> {
   const host = dialableBridgeHost(deps.ctx.env);
   const probedAddress = host === "127.0.0.1" ? `:${deps.ctx.port}` : `${host}:${deps.ctx.port}`;
   const running = await deps.ready(deps.ctx.port, host);
+  // What the bridge RUNS, beside what the files say: another instance's update can swap the files of
+  // a shared install under this one, and `version` above is the files'.
+  const verdict = running && deps.bridgeVerdict !== undefined ? await deps.bridgeVerdict() : null;
+  // What the install's files name NOW, through `current` (R3): a bridge on an old version folder
+  // compares with `current`, not with the folder it runs from. The one verdict decides the row.
+  const filesNow = deps.link === undefined ? null : installedFilesVersion({ files: deps.files, link: deps.link, host: deps.host }, installRootOf(deps.ctx.root, deps.host));
+  const behind = verdict !== null && bridgeRunsBehind({ running: verdict.running, restartNeeded: verdict.restartNeeded, files: filesNow ?? version });
   const service = serviceDescription(deps);
   const crew = crewModeOnDisk(deps);
   const skipServe = deps.ctx.env.COLLIE_SKIP_SERVE === "1";
@@ -1472,6 +1665,18 @@ async function statusFacts(deps: LifecycleDeps): Promise<StatusFacts> {
   return {
     running,
     version,
+    // Only when the bridge is behind the files (its own restart verdict, the one the row reads): a
+    // bridge that runs the installed files is `version`, and a second spelling of it would differ on
+    // every healthy bridge (`update.current` carries no build stamp, `version` does).
+    bridgeVersion: behind && verdict !== null ? verdict.running : null,
+    restartNeeded: behind,
+    filesNow,
+    // Printed to this terminal: PATH's `collie` may stand for this install's binary. A packaged install
+    // says `collie` always (its package owns PATH); asked only when the row will show.
+    restartCommand: restartCommandOf(deps.ctx, deps.host, commandSeamsOf(deps), {
+      terminal: true,
+      packaged: behind && isPackaged(deps),
+    }),
     instance: deps.ctx.instance,
     port: deps.ctx.port,
     probedAddress,
@@ -1484,6 +1689,34 @@ async function statusFacts(deps: LifecycleDeps): Promise<StatusFacts> {
     pairedDevices: crew === "peer" ? 0 : pairedRegistryOf(deps.files, deps.ctx.stateDir).devices.length,
     ...statusMux(deps),
   };
+}
+
+/** Is this a packaged install ({@link classifyInstall})? False when there is no link seam to probe with. */
+function isPackaged(deps: LifecycleDeps): boolean {
+  if (deps.link === undefined) return false;
+  return classifyInstall(probeInstall({ ctx: deps.ctx, exec: deps.exec, files: deps.files, link: deps.link, host: deps.host }, deps.ctx.root)).kind === "packaged";
+}
+
+/**
+ * The banner's `bridge` row, or null while the running bridge says it runs the files on disk (or was
+ * not asked). Its own verdict decides, as for the app's restart banner; the row names both versions
+ * and the command that restarts THIS instance from a shell.
+ */
+export function staleBridge(
+  facts: Pick<StatusFacts, "version" | "bridgeVersion" | "restartNeeded" | "restartCommand"> & { readonly filesNow?: string | null },
+): string | null {
+  if (!facts.restartNeeded) return null;
+  const files = versionCore(facts.filesNow ?? facts.version);
+  const running = facts.bridgeVersion === null ? "" : versionCore(facts.bridgeVersion);
+  const known = files !== "" && files !== "unknown";
+  // A rebuild of the same version replaces the files too: the bridge says so, and the versions match.
+  const what =
+    running === "" || !known
+      ? "runs a build older than the files here"
+      : running === files
+        ? `runs v${running}, built before the files here`
+        : `runs v${running}, the files are v${files}`;
+  return `${what}. Restart it: ${facts.restartCommand}`;
 }
 
 /** The mux rows' facts: `COLLIE_MUX`, or the bridge's own pick (`bridge/mux/herdr-core/pick.ts`). */
@@ -1515,7 +1748,15 @@ function muxRowValue(facts: StatusFacts): string {
 export interface StatusJson {
   readonly running: boolean;
   readonly version: string;
-  readonly instance: string | null;
+  /**
+   * The version the running bridge runs (its snapshot's `update.current`, a bare semver) when its own
+   * restart verdict says it is behind the files, as after an update of another instance of the same
+   * install swapped the shared files under this one. `null` when the bridge runs the installed files,
+   * is not running, or gave no verdict.
+   */
+  readonly bridgeVersion: string | null;
+  /** The instance's full name (`collie`, `collie-next`), never null (ADR 0194). */
+  readonly instance: string;
   readonly port: number;
   readonly localUrl: string;
   readonly phoneUrl: string | null;
@@ -1534,6 +1775,7 @@ export function statusJson(facts: StatusFacts): StatusJson {
   return {
     running: facts.running,
     version: facts.version,
+    bridgeVersion: facts.bridgeVersion,
     instance: facts.instance,
     port: facts.port,
     localUrl: facts.localUrl,

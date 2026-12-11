@@ -1,8 +1,8 @@
 import { useEffect, useId, useRef, useState } from "react";
-import { ChevronDown, CornerLeftUp, Folder } from "lucide-react";
+import { Icon } from "@/components/icons/icon";
 
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, FOCUS_RING_INSET, HOVER_FILL } from "@/components/ui/button";
 import { Collapse } from "@/components/ui/collapse";
 import { LIST_ROW_CORNERS, ListGroup } from "@/components/ui/list-group";
 import { fetchFolderBrowse, type FilesAnswer } from "@/lib/api";
@@ -46,6 +46,8 @@ interface FolderBrowseProps {
   onUse: (text: string) => void;
   /** The read. The bridge's route in the app; a playground card stands in a fixed tree. */
   read?: typeof fetchFolderBrowse;
+  /** Told when the browser opens or closes, so the Folder field's own completion steps aside. */
+  onOpenChange?: (open: boolean) => void;
 }
 
 /** `name` under `path`, with the separator `path` already uses (a Windows member answers `\`). */
@@ -72,9 +74,9 @@ export function browseCrumbs(path: string, home: string): Crumb[] {
 }
 
 const ROW =
-  "flex min-h-11 w-full items-center gap-2.5 px-3.5 py-1.5 text-left transition-colors active:bg-muted focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring";
+  `flex min-h-11 w-full items-center gap-2.5 px-3.5 py-1.5 text-left transition-colors active:bg-muted ${FOCUS_RING_INSET} ${HOVER_FILL}`;
 
-export function FolderBrowse({ value, home, scope, onNavigate, onUse, read = fetchFolderBrowse }: FolderBrowseProps) {
+export function FolderBrowse({ value, home, scope, onNavigate, onUse, read = fetchFolderBrowse, onOpenChange }: FolderBrowseProps) {
   useLocale();
   const panelId = useId();
   const listId = useId();
@@ -109,11 +111,13 @@ export function FolderBrowse({ value, home, scope, onNavigate, onUse, read = fet
   function toggle() {
     if (open) {
       setOpen(false);
+      onOpenChange?.(false);
       return;
     }
     immediate.current = value;
     setAnswer(null);
     setOpen(true);
+    onOpenChange?.(true);
   }
 
   function go(text: string) {
@@ -123,6 +127,7 @@ export function FolderBrowse({ value, home, scope, onNavigate, onUse, read = fet
 
   function use(path: string) {
     setOpen(false);
+    onOpenChange?.(false);
     onUse(shortenHome(path, home));
   }
 
@@ -136,9 +141,10 @@ export function FolderBrowse({ value, home, scope, onNavigate, onUse, read = fet
           onClick={toggle}
           className={cn(ROW, LIST_ROW_CORNERS)}
         >
-          <Folder aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+          <Icon name="folder" aria-hidden className="size-4 shrink-0 text-muted-foreground" />
           <span className="min-w-0 flex-1 text-sm">{t("newPage.browse")}</span>
-          <ChevronDown
+          <Icon
+            name="expand"
             aria-hidden
             className={cn("size-4 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")}
           />
@@ -237,7 +243,7 @@ function Listing({ body, home, listId, onGo, onUse }: ListingProps) {
                 aria-label={t("newPage.browse.upTo", { path: shortenHome(body.parent, home) })}
                 className={cn(ROW, LIST_ROW_CORNERS)}
               >
-                <CornerLeftUp aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+                <Icon name="folder-up" aria-hidden className="size-4 shrink-0 text-muted-foreground" />
                 <span className="text-sm">{t("newPage.browse.up")}</span>
               </button>
             </li>
@@ -252,7 +258,7 @@ function Listing({ body, home, listId, onGo, onUse }: ListingProps) {
                   aria-label={f.git ? t("newPage.browse.openRepo", { name: f.name }) : t("newPage.browse.open", { name: f.name })}
                   className={cn(ROW, LIST_ROW_CORNERS)}
                 >
-                  <Folder aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+                  <Icon name="folder" aria-hidden className="size-4 shrink-0 text-muted-foreground" />
                   <span className="min-w-0 flex-1 truncate font-mono text-sm">{f.name}</span>
                   {/* A text badge, never a disc: a disc is a status (DESIGN.md §3). "git" is a name. */}
                   {f.git ? (

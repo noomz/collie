@@ -5,7 +5,7 @@
 
 import { ChangesControl } from "@/components/changes-control";
 import { useState } from "react";
-import { RefreshCw } from "lucide-react";
+import { Icon } from "@/components/icons/icon";
 
 import { FileContent, type FileImages, type FileLinks, type FileText, type FileView } from "@/components/file-preview";
 import { ChangesListHead, FilesBreadcrumb, FilesFilterBar, FilesFolderBody, FilesModeControl } from "@/components/files-view";
@@ -66,7 +66,7 @@ const DELETED_INDEX = indexChanges(fixtureChanges.available ? fixtureChanges.roo
 function RefreshSquare() {
   return (
     <Button variant="ghost" size="icon" className="size-11 shrink-0" aria-label={t("changes.refreshAria")}>
-      <RefreshCw className="size-5" />
+      <Icon name="refresh" className="size-5" />
     </Button>
   );
 }
@@ -753,7 +753,7 @@ export function ChangesSection() {
         <Card
           state="files-back-list-left"
           label="back bar, the list, left hand"
-          reach="the same with Settings, Appearance, Hand on Left: Back moves to the left end."
+          reach="the same with Settings, Keys and touch, Hand on Left: Back moves to the left end."
         >
           <ListBackCard hand="left" />
         </Card>

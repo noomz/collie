@@ -1,6 +1,23 @@
 @import "tailwindcss";
 @import "tw-animate-css";
 
+/* Math (Settings → Look and feel; lib/math/). Each engine's own stylesheet ships in its lazy chunk,
+   never here, so a device on Off downloads none of it. These two rules are the engine-neutral box.
+   Each formula pans within the reading column, including a long inline formula. */
+.math-inline {
+  display: inline-block;
+  max-width: 100%;
+  overflow-x: auto;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.math-display {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
 /* Codex paints submitted user messages onto a near-white terminal-width row. The mirror's light
    theme inversion turns that fill nearly black; on a narrow phone it reads as a heavy black bar
    rather than message emphasis. The codex adapter marks only that exact ANSI fill. Desktop keeps
@@ -242,7 +259,9 @@
   --edge-shadow: 0 0 #0000;
   /* THE SEVEN MORE A THEME MAY PICK (M57 spec 17, lib/theme/surface.ts). Each is the value the app
      draws by default, so the Collie theme sets none of them and looks the same:
-       ground  `--ground-image`, painted on `html` over the page colour (the html rule below);
+       ground  `--ground-image` and `--ground-size`, painted on `html` over the page colour (the
+               html rule below), and the six a pattern reads: `--ground-ink`, `--ground-scale` and
+               the four paints `--ground-line`, `--ground-dot`, `--ground-area`, `--ground-tint`;
        chrome  `--band-ground` and `--band-rule`, the fill and edge of the header, the tab bar and the
                bottom bar (`bg-band-ground`, `border-band-rule`), today the page colour and --rule;
        rows    the rows of a list group (the `[data-slot="list-group"]` rule below): `--row-gap`
@@ -257,7 +276,14 @@
      The mirror's own ink and ground are NOT declared here: lib/ansi.ts and components/mirror-space.ts
      read `var(--mirror-ink, #fafafa)` and `var(--mirror-ground, #0a0a0a)`, so only a theme's `ansi`
      block sets them. src/themes/themes.test.ts holds every default word equal to these. */
-  --ground-image: repeating-linear-gradient(45deg, color-mix(in oklab, var(--background) 96%, var(--foreground)) 0 1px, transparent 1px 4px), repeating-linear-gradient(-45deg, color-mix(in oklab, var(--background) 96%, var(--foreground)) 0 1px, transparent 1px 4px);
+  --ground-image: repeating-linear-gradient(45deg, var(--ground-line) 0 1px, transparent 1px calc(4px * var(--ground-scale))), repeating-linear-gradient(-45deg, var(--ground-line) 0 1px, transparent 1px calc(4px * var(--ground-scale)));
+  --ground-size: auto;
+  --ground-ink: var(--foreground);
+  --ground-scale: 1;
+  --ground-line: color-mix(in oklab, var(--background) 96%, var(--ground-ink));
+  --ground-dot: color-mix(in oklab, var(--background) 93%, var(--ground-ink));
+  --ground-area: color-mix(in oklab, var(--background) 97%, var(--ground-ink));
+  --ground-tint: color-mix(in oklab, var(--background) 88%, var(--ground-ink));
   --band-ground: var(--secondary);
   --band-rule: var(--border);
   --row-gap: 0px;
@@ -271,7 +297,7 @@
   --label-transform: none;
   --label-tracking: normal;
   --font-display: var(--face-aldrich);
-  /* The six shipped faces as stacks a theme's display face can name (`--font-display:
+  /* The seven shipped faces as stacks a theme's display face can name (`--font-display:
      var(--face-<id>)`). The same stacks as the `:root.font-*` blocks and the @theme default below,
      held equal by src/fonts.test.ts. A stack names a family; the browser fetches its file only when a
      drawn element asks for it, so a stack nobody uses costs no byte. */
@@ -293,6 +319,9 @@
   --face-atkinson:
     "Atkinson Hyperlegible Next", "Atkinson Hyperlegible Next Fallback", ui-sans-serif,
     system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --face-nunito:
+    "Nunito", "Nunito Fallback", ui-sans-serif, system-ui,
+    -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   /* Light deviates from stock shadcn in two places, both measured rather than taste:
      --background is a step off white (stock has background == card == popover == pure white, so the
      entire dashboard hierarchy rests on one 1.26:1 hairline), and --muted-foreground is darkened
@@ -335,15 +364,27 @@
      7.3:1 light, 9.2:1 dark. */
   --control-on: light-dark(oklch(0.88 0.06 235), oklch(0.34 0.06 240));
   --control-on-foreground: light-dark(oklch(0.32 0.12 245), oklch(0.92 0.06 235));
-  /* The frame of the pane you are working in on a large screen (ADR 0120): a sky-200 in the dark
-     half; a stronger blue in the light half, where a pale frame would vanish on white. */
-  --pane-active: light-dark(oklch(0.14 0 0), oklch(0.985 0 0));
+  /* The frame of the pane you are working in on a large screen (ADR 0120, ADR 0174): a 1px hairline in the
+     "on" ink mixed into the page in OKLab, 70% in light and 60% in dark, so a quiet blue line and not a grey
+     ring beside the focus ring. A DERIVED token (schema.ts DERIVED_THEME_TOKENS): the file for `collie` holds no
+     value, and `deriveTokens` (lib/theme/derive.ts) holds every other theme's at 3:1 on the recess, the page and
+     the paper; a theme that sets its own `pane-active` has it mixed the same way, in place of the "on" ink. */
+  --pane-active: light-dark(color-mix(in oklab, var(--control-on-foreground) 70%, var(--background)), color-mix(in oklab, var(--control-on-foreground) 60%, var(--background)));
   /* The open folder tab's top edge and the open pane's ring (theme surface word `tabs: folder`,
      lib/tab-look.ts). Drawn only under that word. The default is the foreground ink of each half
      (the same two values as --foreground above), so a theme that sets the word and not the colour
-     draws its folder edge in ink. A pair and not var(--foreground), like --pane-active: the theme
-     file for `collie` holds every optional token, and a theme that sets one half is filled from it. */
+     draws its folder edge in ink. A pair and not var(--foreground): the theme file for `collie` holds
+     every optional token but the derived ones, and a theme that sets one half is filled from it. */
   --tab-active: light-dark(oklch(0.14 0 0), oklch(0.985 0 0));
+  /* The ground of a found or matched piece of text: Find in Chat, and the letters a list filter matches
+     (ui/match-text.tsx). A ground with alpha, laid over whatever the text sits on, so the ink on top
+     keeps its own colour (`text-inherit`) and a mark stays readable on a current or a blocked row.
+     The default is the amber the app drew as a literal before it had this token: Tailwind 4.3.1's
+     amber-300 at 70% in the light half (oklch(87.9% 0.169 91.605 / 0.7)) and amber-500 at 40% in the
+     dark half (oklch(76.9% 0.188 70.08 / 0.4)), written here as the same oklch with alpha, so the pixel
+     is the one it replaced. A pair, like --tab-active: the theme file for `collie` holds every optional
+     token, and a theme that sets one half is filled from it. */
+  --find: light-dark(oklch(0.879 0.169 91.605 / 0.7), oklch(0.769 0.188 70.08 / 0.4));
   --secondary: light-dark(oklch(0.915 0.004 80), oklch(0.28 0.003 80));
   --secondary-foreground: light-dark(oklch(0.16 0 0), oklch(0.985 0 0));
   /* The INERT fill — a well, a disabled track, a quiet chip on a card. Value unchanged (rgb 235
@@ -384,12 +425,56 @@
      rgb(214) on rgb(245) light; white 24% over rgb(10) = rgb(69) dark. At 3x DPR on a phone that
      is a crisp 1px cut, which is the mark's own vocabulary — a cut, not a wash. */
   --rule: light-dark(oklch(0.72 0.004 80), oklch(0.52 0.003 80));
+  /* THE FIRM EDGE (DESIGN.md §4, "Three line tokens"): the cut a person must SEE between the large screen's
+     tab bar and the work, and under a pane's header. --rule is a region's cut at 1.3:1 to 2:1, which is right
+     for a list and too faint for the line the selected tab stands on: on a theme whose page is black or
+     near-white the recess clamps to the page and --rule was the only thing left, at 1.0 to 1.3:1. This one is
+     the theme's own ink mixed into its own page, so it holds 3:1 or more against the recess, the page and the
+     paper in both halves of every bundled theme (e2e/strip-head.spec.ts measures the painted pixels).
+     DERIVED ONLY, never a theme token: a theme reaches it through `foreground` and `background`. For a theme
+     that is applied, lib/theme/derive.ts makes it from the same mix with a 3:1 floor (EDGE_SHARE there is this
+     58%); derive.test.ts holds this line and that share together. No component may restate the mix. */
+  --edge-firm: color-mix(in oklch, var(--foreground) 58%, var(--background));
+  /* THE WIDE LAYOUT'S THREE PLANES (DESIGN.md §4, "The large screen's three planes"). On a large screen
+     the navigation (the sidebar, the tab strip of the space, the strip's own ground) stands on the RECESS,
+     a column without focus on the page (--background), and the focused column, whole, on the PAPER: the
+     lightest surface on the screen in both halves, so the eye lands on the work. Both are DERIVED from the
+     theme's own tokens, so every theme gets the three planes without naming them; a theme may set either
+     one (optional, schema version 3) and need not.
+       recess: the page's own lightness minus 0.05. A page that is already black clamps at the page; then
+               the paper and the focus frame carry the order alone.
+       paper:  in light, the card 0.05 lighter, at most white (the card is white already). In dark,
+               halfway between the page and the card 0.05 lighter (L 0.23 on a 0.17 page on Collie): the
+               full step (0.29) read as too bright a sheet on a desktop (2026-11-21), and the focus frame,
+               not the lift, is what marks the focus.
+     Relative colour, not color-mix: no token is darker than the page in dark, so no mix can reach the
+     recess. */
+  --surface-recess: oklch(from var(--background) calc(l - 0.05) c h);
+  --surface-paper: light-dark(oklch(from var(--card) min(1, calc(l + 0.05)) c h), color-mix(in oklch, var(--background), oklch(from var(--card) calc(l + 0.05) c h)));
   /* Light is darkened off stock shadcn (0.708 → 0.62): at 0.708 the focus ring measures 2.58:1 on
      white, under the 3:1 WCAG 1.4.11 floor for a non-text indicator — and components draw it at
      `ring-ring/50`, which halves that again. On an app whose buttons type into a live shell, a focus
      ring you can't locate is a real problem. Still worth an on-device look: even at 0.62 the /50
      variant is marginal. */
   --ring: light-dark(oklch(0.5 0 0), oklch(0.76 0 0));
+  /* THE STATE FILLS, per plane (DESIGN.md §14, ADR 0172). A hover, a selected item and an open trigger read
+     `--state-hover`, `--state-on` and `--state-open`; each plane class points the three at its own triple
+     (`RECESS_ACCENT`, `PAPER_PLANE`, `PAGE_PLANE`), and here they hold the page's. These are Collie's relations,
+     the colours Altan approved on 2026-11-21: the accent on the page and the paper, the paper on the recess, the
+     on-colour for an open trigger. A theme that is applied gets the same relations with a floor under each
+     (lib/theme/derive.ts, set inline by applyTheme); derive.test.ts holds the two together within 0.005. */
+  --state-hover-page: var(--accent);
+  --state-hover-recess: var(--surface-paper);
+  --state-hover-paper: var(--accent);
+  --state-on-page: var(--accent);
+  --state-on-recess: var(--surface-paper);
+  --state-on-paper: var(--accent);
+  --state-open-page: var(--control-on);
+  --state-open-recess: var(--control-on);
+  --state-open-paper: var(--control-on);
+  --state-hover: var(--state-hover-page);
+  --state-on: var(--state-on-page);
+  --state-open: var(--state-open-page);
 
   /* Agent lifecycle status palette — the app's primary at-a-glance signal, so both halves are
      tuned against their own ground rather than one set being reused. The dark values glow on
@@ -657,6 +742,7 @@
   --color-control-on-foreground: var(--control-on-foreground);
   --color-pane-active: var(--pane-active);
   --color-tab-active: var(--tab-active);
+  --color-find: var(--find);
   --color-secondary: var(--secondary);
   --color-secondary-foreground: var(--secondary-foreground);
   --color-muted: var(--muted);
@@ -668,6 +754,9 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-rule: var(--rule);
+  --color-edge-firm: var(--edge-firm);
+  --color-surface-recess: var(--surface-recess);
+  --color-surface-paper: var(--surface-paper);
   --color-ring: var(--ring);
   --color-band-ground: var(--band-ground);
   --color-band-rule: var(--band-rule);
@@ -984,6 +1073,48 @@
     U+20A0-20BF, U+2122, U+2190-21FF, U+2212, U+2264-2265, U+2699, U+2713-2714, U+25CF;
 }
 
+/* Nunito, a rounded face a theme may name for its text or its titles, as the starter theme does for
+ * its titles. Rounded terminals on every stroke end, which is the whole reason it is here: a soft
+ * hand for a soft palette. Built by the same scripts/build-ui-font.sh run
+ * (UI_FONT_ONLY=nunito), subset to the same ranges, 30 KB, instanced to wght 400 to 700 like Space
+ * Grotesk, so the 500 and 600 the app asks for are drawn, not synthesised. Opt-in like every face
+ * but the default: fetched when a reader or a theme picks it, never preloaded, never precached.
+ *
+ * ONE COST, SAID OUT LOUD: Nunito carries no `tnum` feature, so `tabular-nums` has nothing to
+ * switch on and its figures stay proportional. The counts column does not align digit for digit.
+ *
+ * `unicode-range` is the subset's own Latin range, so Cyrillic and every other script skip this
+ * face and its stand-in and fall to the system stack.
+ *
+ * Nunito 3.602 is SIL OFL 1.1, from github.com/google/fonts at commit 8b0a1d0f (pinned, with its
+ * sha256, in scripts/build-ui-font.sh): public/fonts/LICENSE-nunito.txt. */
+@font-face {
+  font-family: "Nunito";
+  src: url("/fonts/ui-nunito-3.602-latin.woff2") format("woff2");
+  font-weight: 400 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range:
+    U+0000-00FF, U+0100-017F, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F,
+    U+20A0-20BF, U+2122, U+2190-21FF, U+2212, U+2264-2265, U+2699, U+2713-2714, U+25CF;
+}
+/* Its metric-matched stand-in, on the same terms as the faces above: `local()` only, the same one
+   metric family, Latin only, and every number printed by scripts/build-ui-font.sh. Do not
+   hand-edit. Keep in step with the same block in index.html. */
+@font-face {
+  font-family: "Nunito Fallback";
+  src:
+    local("Arial"), local("Helvetica Neue"), local("Helvetica"),
+    local("Liberation Sans"), local("Arimo"), local("Roboto");
+  size-adjust: 102.23%;
+  ascent-override: 98.9%;
+  descent-override: 34.53%;
+  line-gap-override: 0%;
+  unicode-range:
+    U+0000-00FF, U+0100-017F, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+2000-206F,
+    U+20A0-20BF, U+2122, U+2190-21FF, U+2212, U+2264-2265, U+2699, U+2713-2714, U+25CF;
+}
+
 /* Aldrich — a SHIPPED face a reader picks deliberately (the default until 2026-11-06). Built by the same
  * scripts/build-ui-font.sh run, subset to the same ranges, 8 KB.
  *
@@ -1109,6 +1240,12 @@
     -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   --default-font-family: var(--font-sans);
 }
+:root.font-nunito {
+  --font-sans:
+    "Nunito", "Nunito Fallback", ui-sans-serif, system-ui,
+    -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --default-font-family: var(--font-sans);
+}
 :root.font-aldrich {
   --font-sans:
     "Aldrich", "Aldrich Fallback", ui-sans-serif, system-ui, -apple-system,
@@ -1122,10 +1259,10 @@
  *
  * THE `var()` FALLBACK IS THE OFFLINE STORY, and it is not decoration. A device set to an operator
  * face that cannot be resolved — first paint before /api/config answers, offline, or the operator
- * deleted the row — has no `--font-operator-family`, so the stack starts at "Space Grotesk": the
- * DEFAULT SHIPPED FACE, never a bare `sans-serif`. Aldrich is named a second time after the
- * var() so that a resolved-but-unfetchable face lands there too rather than on the metric twin,
- * which is Arial wearing Aldrich's measurements and not the same thing at all.
+ * deleted the row, has no `--font-operator-family`, so the stack starts at "Atkinson Hyperlegible
+ * Next": the DEFAULT SHIPPED FACE, never a bare `sans-serif`. Atkinson is named a second time after
+ * the var() so that a resolved-but-unfetchable face lands there too rather than on the metric twin,
+ * which is Arial wearing Atkinson's measurements and not the same thing at all.
  *
  * The preference is NOT cleared when this happens. A phone that is briefly offline must not
  * silently forget a choice it will be able to honour again in a minute. */
@@ -1155,7 +1292,9 @@
  * screen plus the bar. A correct WebKit gives `100dvh` either way. iOS never resizes the layout
  * for the keyboard, so nothing here has to track it. Android keeps `dvh`, which is what tracks its
  * keyboard (`interactive-widget=resizes-content`). The expression is its own token so the e2e
- * tier can resolve it in WebKit, which cannot emulate a home-screen launch. */
+ * tier can resolve it in WebKit, which cannot emulate a home-screen launch. A page Android restores
+ * from the background can keep a stale, taller height; lib/viewport-pin.ts then sets `--app-h` inline
+ * to the visible height until the next resize. */
 :root {
   --app-h: 100dvh;
   --app-h-ios-standalone: min(100lvh, calc(100dvh + env(safe-area-inset-top, 0px)));
@@ -1244,12 +1383,17 @@
   [data-slot="collie-mark"] {
     --spacing: 0.25rem;
   }
-  /* THE ICON STROKE (M57 spec 17). lucide-react puts the class `lucide` and the attribute
-     `stroke-width="2"` on every icon it draws; a CSS value beats a presentation attribute, and the
-     paths inherit it. The default is lucide's own 2. Hand-drawn svgs carry no `lucide` class and keep
-     their own widths. In the base layer, so a `stroke-*` utility on one icon still wins. */
-  svg.lucide {
+  /* THE ICON STROKE (M57 spec 17). Every glyph the app draws carries the class `icon`
+     (components/icons/icon.tsx) and lucide's attribute `stroke-width="2"`; a CSS value beats a
+     presentation attribute, and the paths inherit it. The default is lucide's own 2. A fill set
+     (Phosphor) draws no stroke, so the rule changes nothing there; Iconoir is drawn at 1.5 on the
+     same grid, so it takes three quarters of the width. Hand-drawn svgs carry no `icon` class and
+     keep their own widths. In the base layer, so a `stroke-*` utility on one icon still wins. */
+  svg.icon {
     stroke-width: var(--icon-stroke);
+  }
+  svg.icon[data-glyphs="iconoir"] {
+    stroke-width: calc(var(--icon-stroke) * 0.75);
   }
   /* THE DISPLAY FACE (M57 spec 17). The page titles and the header's brand line wear
      `--font-display`, which is the UI face unless a theme names another. Every `h1` and `h2` the app
@@ -1274,6 +1418,7 @@
     min-height: 100%;
     background-color: var(--background);
     background-image: var(--ground-image);
+    background-size: var(--ground-size);
   }
   body {
     /* No fill of its own: a body fill would cover the ground on html. The canvas under it is
@@ -1283,6 +1428,51 @@
        fact you can read in this file instead of a preflight default you have to know about. */
     font-family: var(--font-sans);
     overscroll-behavior-y: none;
+  }
+  /* THE HAND CURSOR (a pointer device only ever sees it; touch has no cursor). Tailwind 4's preflight
+     stopped giving a button the pointer, so on a desktop nothing clickable showed it. ONE rule here
+     names what a person can click: enabled buttons, links with an href, summary, select, a label of a
+     control, the box-like inputs, and the ARIA roles. A disabled control (`:disabled`,
+     `aria-disabled="true"`) keeps the default cursor. The whole selector sits in `:where()` so it
+     adds no specificity, and it is in the base layer, so a component's own `cursor-*` class (a
+     drag handle's `cursor-grab`, a backdrop's `cursor-default`, `disabled:cursor-not-allowed`) still
+     wins. A text field is not in the list and keeps the browser's `text` cursor. Cursor only, no
+     hover style. */
+  :where(
+    button:not(:disabled),
+    a[href],
+    summary,
+    select:not(:disabled),
+    label[for],
+    label:has(
+      :is(
+        input:is([type="checkbox"], [type="radio"], [type="range"], [type="file"]),
+        select,
+        button
+      ):not(:disabled)
+    ),
+    input:is(
+      [type="checkbox"],
+      [type="radio"],
+      [type="range"],
+      [type="file"],
+      [type="button"],
+      [type="submit"],
+      [type="reset"],
+      [type="image"]
+    ):not(:disabled),
+    :is(
+      [role="button"],
+      [role="link"],
+      [role="tab"],
+      [role="switch"],
+      [role="checkbox"],
+      [role="radio"],
+      [role="menuitem"],
+      [role="option"]
+    ):not([aria-disabled="true"], :disabled)
+  ) {
+    cursor: pointer;
   }
 }
 
@@ -1301,6 +1491,17 @@
    its rounded corners; ui/list-group.tsx and the key board editor draw their own frame and opt out
    with `p-0`. */
 @layer components {
+  /* THE SHARED BUTTON'S PRESS REACH (components/ui/tap-target.ts, PRESS_REACH_SOFT). It is a class and not an
+     `active:before:` utility on purpose: that utility is (0,2,1), which beats a caller's own reach
+     (`before:-inset-1`, `before:-inset-y-[7px]`, (0,1,1)) while the finger is down, and the reach would SHRINK
+     under the press (composer Send, the belt's pills). `:where()` takes the pressed state out of the
+     specificity, and the components layer sits below utilities, so a caller's reach always wins and this one
+     only fills in where the caller has none. */
+  .press-reach-soft:where(:active)::before {
+    content: "";
+    position: absolute;
+    inset: -1.5%;
+  }
   [data-slot="list-group"] {
     padding: var(--row-inset);
   }
@@ -1350,7 +1551,9 @@
  * ── The name's suffix: grey at rest, the herd's three inks under a pointer ──
  *
  * "PWA" of the sidebar's ColliePWA rests in the muted ink, the same size as "Collie", as on the
- * website (collie-website `components/wordmark.tsx`). Hover the logo row, or reach its mark with the
+ * website, which draws the same generated component (`components/collie-wordmark.tsx`, made in
+ * collie-brand). The three letters are paths with their own classes, `.wordmark-ink-p|w|a`, and the
+ * stylesheet reaches them by those and never by position. Hover the logo row, or reach its mark with the
  * keyboard, and the three letters take P `--status-done`, W `--status-working`, A `--status-blocked`,
  * fading back over 240ms. Altan tried the inks at rest on 2026-10-24 and reverted it the same day.
  *
@@ -1363,21 +1566,72 @@
   transition: color 240ms ease-out;
 }
 
-.wordmark-ink:nth-child(1) {
+.wordmark-ink-p {
   --wordmark-lit: var(--status-done);
 }
 
-.wordmark-ink:nth-child(2) {
+.wordmark-ink-w {
   --wordmark-lit: var(--status-working);
 }
 
-.wordmark-ink:nth-child(3) {
+.wordmark-ink-a {
   --wordmark-lit: var(--status-blocked);
 }
 
 .wordmark-lockup:hover .wordmark-ink,
 .wordmark-lockup:focus-within .wordmark-ink {
   color: var(--wordmark-lit);
+}
+
+/* Pinch to zoom off (lib/page-zoom.ts): the browser's own pinch is not offered, one finger still pans both
+   ways. Chrome on Android cannot cancel a pinch whose second finger joins a scroll already running; it
+   reads this instead. Set on the root only while the device's switch is off. */
+:root[data-page-zoom-off] {
+  touch-action: pan-x pan-y;
+}
+
+/* A HIDDEN PAGE RUNS NO ANIMATION (issue 748, ADR 0138). lib/page-hidden.ts puts the attribute on <html> while
+   `document.visibilityState` is hidden; this pauses every animation, pseudo-elements included, and a
+   paused animation resumes where it stopped. Important, because it must beat every rule that sets
+   an `animation` shorthand, and the shorthand resets the play state.
+   The second pair is the app under a veil (App.tsx, `data-app-covered`): the idle lock and the update
+   screen blur or dim the app behind them, and an animation under a veil keeps the veil redrawing. */
+:root[data-page-hidden] *,
+:root[data-page-hidden] *::before,
+:root[data-page-hidden] *::after,
+[data-app-covered] *,
+[data-app-covered] *::before,
+[data-app-covered] *::after {
+  animation-play-state: paused !important;
+}
+
+/* A RESTING MARK DRIFTS IN STEPS (issue 748, ADR 0138, amendment 2026-11-13). lib/mark-motion.ts puts
+   `.mark-steps` on a mark that drifts at rest with no input, which is for as long as the page is visible. A
+   smooth animation asks the engine for a frame at every vsync, 60 a second, for as long as the page is open.
+   A stepped timing function asks for a frame only when its value changes. The marks' keyframes run a stop
+   about every 0.8 s (every 1.6 s for the four with half the stops), and CSS applies a timing function BETWEEN
+   two stops, so `steps(10)` is 12.5 steps a second and `steps(20)` is 12.5 for the 1.6 s ones.
+   The sealed marks set `linear` (and `ease-in-out` for the twinkle) in the `animation` shorthand, so this
+   is important, and it lists two values: the second is the near/far swap's own `step-end`, which every bead
+   carries beside its orbit. It reaches every animation under the mark and names no class of a mark, so a
+   regenerated mark keeps it. Pixel is left out: its orbit is already `steps(1)`. Only a mark that drifts
+   at rest carries the class; a live state (`loading`, `applying`) turns smooth, as it is short. */
+svg[data-mark]:not([data-mark="pixel"]).mark-steps * {
+  animation-timing-function: steps(10, end), step-end !important;
+}
+svg[data-mark="glass"].mark-steps *,
+svg[data-mark="glass-front"].mark-steps *,
+svg[data-mark="sheep"].mark-steps *,
+svg[data-mark="owl"].mark-steps * {
+  animation-timing-function: steps(20, end), step-end !important;
+}
+
+/* The two puppy faces also twinkle their pearls: an opacity swell on each of 22 pearls, 7 s a swell, every
+   one on its own delay. 10 steps a half swell would still hand the engine a change every few frames, because
+   the 22 pearls are never in step, so each half swell is 4 steps (a step of about an eighth of the swell). */
+svg[data-mark].mark-steps .ck-tw,
+svg[data-mark].mark-steps .ct-tw {
+  animation-timing-function: steps(4, end) !important;
 }
 
 /* Submission progress bar — a slim indeterminate strip across the very top of the viewport while a
@@ -1434,15 +1688,66 @@
   }
 }
 
+/* A ROW THAT IS OPENING (components/agent-card.tsx, lib/pane-opening.ts): the busy bar's own look, 2px, along
+   the top of the row, in the same two tones and with the same reduced-motion pulse. It is drawn over the
+   row (absolute, no pointer events), so the row's box and its hit area do not change. */
+.row-opening {
+  height: 2px;
+  overflow: hidden;
+  background: color-mix(in oklab, var(--primary) 22%, transparent);
+}
+.row-opening::before {
+  content: "";
+  display: block;
+  height: 100%;
+  width: 40%;
+  border-radius: 9999px;
+  background: var(--primary);
+  animation: busy-bar-slide 1.1s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .row-opening::before {
+    width: 100%;
+    animation: busy-bar-pulse 1.1s ease-in-out infinite;
+  }
+}
+
+/* A PROGRESS BAR THAT KNOWS NO TOTAL (components/ui/progress.tsx, `moving`): a segment, 40% of the bar, that travels
+   along it. IN STEPS, NOT SMOOTH, for the reason the status mark's turn gives below (issue 748): a smooth
+   slide asks for a frame 60 times a second for as long as a program reports, on every row that carries one.
+   Reduced motion: no travel, the same segment held still at half the bar. */
+.progress-moving {
+  width: 40%;
+  animation: progress-travel 1.4s steps(28) infinite;
+}
+@keyframes progress-travel {
+  from {
+    transform: translateX(-110%);
+  }
+  to {
+    transform: translateX(260%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .progress-moving {
+    width: 50%;
+    animation: none;
+  }
+}
+
 /* The working status mark's "live" turn (components/status-badge.tsx StatusDot, `live` prop): the
    half-filled circle rotates, nothing else. ROTATE ONLY, linear, one full turn in 1.8s: no scale and
    no opacity on top, so a handful of un-phased marks on one phone screen read as "alive" and never
    as a strobe, and the turn is visible in the silhouette at any size and to any eye. It REPLACED the
    opacity breathe this rule used to hold (issue 420): a fade is carried by hue and lightness, which
    is what the mark no longer depends on. Only the ONE mark the operator is watching carries the
-   class; every other mark is still. */
+   class; every other mark is still.
+   IN 24 STEPS, NOT LINEAR (issue 748): a linear turn asks the browser for a new frame 60 times a
+   second for as long as an agent works, and on one Android phone that frame rate, all day, drove
+   Chrome's GPU process past the system's file limit. 24 ticks of 15 degrees are about 13 frames a
+   second, and at the dot's size the turn still reads as smooth. */
 .status-turn {
-  animation: status-turn 1.8s linear infinite;
+  animation: status-turn 1.8s steps(24) infinite;
 }
 @keyframes status-turn {
   to {
@@ -1483,15 +1788,17 @@
 
 /* THE WORKING ROW OF A DURABLE THREAD (components/session-stream.tsx `WorkingRow`): three dots in the muted ink, each
    rising and falling a third of a cycle after the one before. Opacity only, so nothing moves and the row keeps its box.
-   Under reduced motion the dots stand still at a middling weight. */
+   Under reduced motion the dots stand still at a middling weight.
+   STEPPED, on one grid (issue 748): each rise and each fall is five steps of 96 ms, and the delays are two and four of
+   them, so all three dots change on the same ticks, about 10 frames a second instead of 60. */
 .working-dots > span {
-  animation: working-dot 1.2s ease-in-out infinite;
+  animation: working-dot 1.2s steps(5) infinite;
 }
 .working-dots > span:nth-child(2) {
-  animation-delay: 0.2s;
+  animation-delay: 0.192s;
 }
 .working-dots > span:nth-child(3) {
-  animation-delay: 0.4s;
+  animation-delay: 0.384s;
 }
 @keyframes working-dot {
   0%,
@@ -1511,9 +1818,9 @@
 }
 
 /* THE HOLD, SHOWN (hooks/use-long-press.ts, M38/02). Every element that spreads `useLongPress`'s props
-   carries `data-holding` from 150ms after the finger lands until the hold fires or is cancelled: the
+   carries `data-holding` from 250ms after the finger lands until the hold fires or is cancelled: the
    dashboard rows, the pane pills, the workspace and tab chips. While it does, the element eases toward
-   "pressed" over the time left to the hold's 450ms mark (the hook sets `animation-duration` inline to
+   "pressed" over the time left to the hold's 500ms mark (the hook sets `animation-duration` inline to
    exactly that), so the press visibly fills toward the moment the sheet opens. Linear, because the fill
    is a clock the thumb reads, not a flourish.
    - A TRANSFORM AND A TINT, NOTHING ELSE. `transform` composes with the element's own `active:scale-*`
@@ -1557,6 +1864,166 @@
 @media (prefers-reduced-motion: reduce) {
   [data-holding] {
     animation-name: hold-tint;
+  }
+}
+
+/* A ROW IN A MOVE (hooks/use-reorder-drag.ts, hooks/use-row-drag.ts, ADR 0202). The dragged row lifts above its
+   neighbours with the house elevation shadow (`--shadow-md`, DESIGN.md) and follows the pointer by `transform` only;
+   its neighbours and any companion rows of a multi-row tab moving together ease out of the way in 150ms. No layout
+   change and no drop line (the open gap shows where the row lands). Reduced motion snaps without sliding. */
+[data-reordering] {
+  position: relative;
+  z-index: 10;
+  box-shadow: var(--shadow-md);
+  will-change: transform;
+}
+[data-reordering="companion"] {
+  z-index: 9;
+  transition: transform 150ms ease-out;
+}
+[data-reordering-shift] {
+  transition: transform 150ms ease-out;
+  will-change: transform;
+}
+[data-reordering-settle] {
+  position: relative;
+  z-index: 10;
+  transition: transform 150ms ease-out;
+}
+/* A part of the dragged block (a child row, a "Started by" line) follows the pointer exactly as the dragged row does:
+   the same lift, and no easing, or it would trail the row it belongs to. */
+[data-reordering="part"] {
+  position: relative;
+  z-index: 10;
+  will-change: transform;
+}
+/* A LIFTED ROW IS SOLID (hooks/use-reorder-drag.ts, DESIGN.md "A raised panel is `--card`"). The dragged row, a
+   companion of a tab move and a row that settles or slides back are things in the hand, so nothing under them shows
+   through: `--card` is the raised surface, edged by `--rule` and the theme's own `--shadow-md` (empty under the flat
+   shadow word, so the edge is what separates it). The row's OWN fill, read by the hook at drag start into
+   `--reorder-own`, is laid over the surface as a gradient, so an active chip stays primary and a muted chip stays
+   muted. This rule is unlayered and beats Tailwind's `bg-*`, which is why the fill has to be carried. The box is the
+   element's own, so the shadow and the edge follow its corner. The Tailwind ring variables are kept in the shadow list,
+   so a chip's open-pane ring stays. No transition on the dragged one: the surface is there from the first frame. */
+[data-reordering-solid] {
+  background-color: var(--card);
+  background-image: linear-gradient(var(--reorder-own, transparent), var(--reorder-own, transparent));
+  box-shadow:
+    var(--tw-inset-shadow, 0 0 #0000), var(--tw-inset-ring-shadow, 0 0 #0000), var(--tw-ring-offset-shadow, 0 0 #0000),
+    var(--tw-ring-shadow, 0 0 #0000), 0 0 0 1px var(--rule), var(--shadow-md);
+}
+:is([data-reordering=""], [data-reordering="part"])[data-reordering-solid] {
+  transition: none;
+}
+/* A row's wrapper in a tree takes the group's corners where it is the first or last row, as its row does. */
+[data-reordering-solid][data-slot="tree-row"] {
+  border-radius: var(--row-top, 0px) var(--row-top, 0px) var(--row-bottom, 0px) var(--row-bottom, 0px);
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-reordering="companion"],
+  [data-reordering-shift],
+  [data-reordering-settle] {
+    transition: none;
+  }
+}
+
+/* THE DROP MARK of a row a dragged session would go under (hooks/use-reorder-drag.ts, ADR 0205). The hook sets
+   `data-order-drop` on the target row while the drag is over its middle half or a place that means it, and opens no gap
+   then: the mark and the gap never show together. The focus ring's ink (`--color-ring`, what the old drop line used) as a
+   2px outline drawn INSIDE the row's own box, on the face's own corners, so it moves nothing and shows on a tinted row. */
+[data-order-drop] > :first-child {
+  outline: 2px solid var(--color-ring);
+  outline-offset: -2px;
+}
+
+/* THE KEYBOARD'S RING over the sidebar (M108, lib/shortcuts/sidebar-focus.ts). Navigate mode marks the row
+   it stands on with `data-shortcut-focus`. DESIGN.md's focus channel, set apart from the row's own state
+   border: a 2px outline in the focus ring ink, 2px out, so it never moves the row and shows on the current
+   row's fill too. The list's 8px inset leaves room for it inside the scroller. */
+[data-shortcut-focus] {
+  outline: 2px solid var(--color-ring);
+  outline-offset: 2px;
+}
+
+/* THE FILL OF A HOLD (components/harness-bar.tsx `ScreenStop`, components/hold-to-approve.tsx). While a
+   finger holds the belt's Stop, or the yes to a trick's code, a tinted layer opens from the start edge to
+   the end edge over the time left to the act (the hook sets `animation-duration` inline), so the button is
+   a clock: full means done. A clip, never a box change (DESIGN.md §2). Linear, and kept under reduced
+   motion, because it is the only thing that says how long to hold.
+   A cancelled hold of the yes runs its fill back to empty from where it stood (`--hold-from`, the clip's
+   right inset when the finger left) over HOLD_BACK_MS (lib/arm.ts), so the person sees the hold undone. */
+.hold-fill-layer {
+  animation: hold-fill-grow 1750ms linear both;
+}
+@keyframes hold-fill-grow {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+  to {
+    clip-path: inset(0 0 0 0);
+  }
+}
+.hold-fill-layer-back {
+  animation: hold-fill-back 200ms ease-out both;
+}
+@keyframes hold-fill-back {
+  from {
+    clip-path: inset(0 var(--hold-from, 100%) 0 0);
+  }
+  to {
+    clip-path: inset(0 100% 0 0);
+  }
+}
+
+/* A CHAT BLOCK ON A TOUCH SCREEN (components/stream-block.tsx). A pinnable block takes no text selection and raises no
+   callout, so a phone's browser starts no selection at its own long-press mark and cancels no pointer, and the block's
+   650ms hold opens its actions sheet every time. Its text is one row away: Select text opens a sheet with the text
+   (components/block-text-sheet.tsx). A mouse and a desk (`pointer: fine`) are untouched. */
+@media (pointer: coarse) {
+  [data-block][data-pinnable] {
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+  }
+}
+
+/* A CHAT BLOCK'S TINT (components/stream-block.tsx). The hold in the making on a block is the tint ONLY: the 0.97
+   scale squeezed a message of text. It shows for a touch or pen press alone (the hook's `showHold: "touch"`). While
+   the actions sheet is open for the block, `data-active` holds the same tint at the strength the hold's fill ends on,
+   so one flows into the other with no flash. */
+[data-block][data-holding] {
+  animation-name: hold-tint;
+}
+[data-block][data-active] {
+  box-shadow: inset 0 0 0 100vmax color-mix(in oklab, currentColor 12%, transparent);
+}
+
+/* A COPY SHOWS WHAT IT COPIED (lib/copied-flash.ts). The thing that was copied carries `data-copied` for 700ms: the
+   block's own tint (the 12% of `data-active`) is there at once and fades out over that time. An overlay, because a
+   code block or a card inside paints its own ground over an inset shadow. It takes no pointer and no space, so no box
+   moves, and it sits under the copy button and the `⋯` (`z-[1]`, `z-[2]`). The thing flashed is `relative` (a block
+   that can be copied from, `CopyableBlock`, the sheet's text area). Reduced motion: the same tint with no fade, for
+   the same 700ms, then the helper takes the attribute off. */
+[data-copied]::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: color-mix(in oklab, currentColor 12%, transparent);
+  animation: copied-flash 700ms ease-out both;
+}
+@keyframes copied-flash {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-copied]::after {
+    animation: none;
   }
 }
 
@@ -1644,6 +2111,40 @@
   .count-skeleton,
   .count-row {
     transition: none;
+  }
+}
+
+/* THE NAME FADE (components/ui/crossfade-text.tsx). A renamed session, tab or Space: the new words fade in
+   in place (the flow keeps them, so the box takes its new width at once) while the old words, an
+   out-of-flow copy, fade out over them. Opacity only: a drift read as the words dropping below the
+   label (operator, 2026-11-19), and the two copies share one line. 200ms, ease-out. Reduced motion: no animation, and the primitive draws
+   no old copy. */
+.crossfade-in {
+  animation: crossfade-in 200ms ease-out both;
+}
+.crossfade-out {
+  animation: crossfade-out 200ms ease-out both;
+}
+@keyframes crossfade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+@keyframes crossfade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .crossfade-in,
+  .crossfade-out {
+    animation: none;
   }
 }
 
@@ -1808,4 +2309,12 @@
 }
 [data-fold="book"] .fold-left-full {
   width: var(--fold-a);
+}
+
+/* A MOUSE DRAG ON THE ACTIONS BELT (components/ui/overflow-edges.tsx, `drag`). While the pointer drags the
+   scrolling part, the whole of it shows the closed hand, the pills' own hand cursor included. At rest the
+   pills keep theirs. */
+[data-belt-dragging],
+[data-belt-dragging] * {
+  cursor: grabbing !important;
 }

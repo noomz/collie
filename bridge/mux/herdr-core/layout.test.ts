@@ -121,7 +121,7 @@ describe("the herdr-core snapshot mapping", () => {
       ["t1", "claude", "blocked", "claude"],
       ["t2", "claude", "unknown", "claude"],
       ["t3", "shell", "unknown", "bash"],
-      ["t4", "codex", "unknown", "bash"],
+      ["t4", "codex", "blocked", "bash"],
       ["t5", "omp", "unknown", "omp"],
       ["t6", "shell", "unknown", "zsh"],
       ["t7", "codex", "idle", "omp"],
@@ -134,7 +134,7 @@ describe("the herdr-core snapshot mapping", () => {
     const snapshot = toSnapshot(
       [
         terminal({ address: "t1", name: "review", title: "✳ Reviewing the diff" }),
-        terminal({ address: "t2", title: "altan@bluefin:~/projects/x" }),
+        terminal({ address: "t2", title: "dev@lodge:~/projects/x" }),
       ],
       null,
       "/home/dev",
@@ -151,6 +151,76 @@ describe("the herdr-core snapshot mapping", () => {
     expect(snapshot.spaces.every((s) => !s.focused)).toBe(true);
     expect(snapshot.tabs.every((t) => !t.focused)).toBe(true);
   });
+
+  test("an unlabelled child terminal joins its live ancestor's space and tab as unpaned", () => {
+    const snapshot = toSnapshot(
+      [
+        terminal({ address: "t1", labels: inSpace("spA", "tbA2", "collie-workspace / fix login") }),
+        terminal({ address: "t2", name: "audit-auth", parent: "t1" }),
+        terminal({ address: "t3", name: "nested", parent: "t2" }),
+      ],
+      LAYOUT,
+      "/home/dev",
+    );
+    expect(snapshot.spaces.map((s) => [s.spaceId, s.paneCount])).toEqual([["spA", 3]]);
+    expect(snapshot.tabs.map((t) => [t.tabId, t.paneCount])).toEqual([["tbA2", 3]]);
+    const t2 = snapshot.panes.find((p) => p.paneId === "t2");
+    const t3 = snapshot.panes.find((p) => p.paneId === "t3");
+    expect(t2).toMatchObject({ spaceId: "spA", tabId: "tbA2", muxParent: "t1", unpaned: true });
+    expect(t3).toMatchObject({ spaceId: "spA", tabId: "tbA2", muxParent: "t2", unpaned: true });
+  });
+
+  test("an unlabelled child under an unlabelled parent in the implicit space is still unpaned", () => {
+    const snapshot = toSnapshot(
+      [
+        terminal({ address: "t1", name: "root" }),
+        terminal({ address: "t2", name: "worker", parent: "t1" }),
+      ],
+      null,
+      "/home/dev",
+    );
+    const t1 = snapshot.panes.find((p) => p.paneId === "t1");
+    const t2 = snapshot.panes.find((p) => p.paneId === "t2");
+    expect(t1?.unpaned).toBeUndefined();
+    expect(t2).toMatchObject({ spaceId: "herdr-core", tabId: "herdr-core.1", muxParent: "t1", unpaned: true });
+  });
+
+  test("a kept child with its own space and tab labels keeps its place and is not marked unpaned", () => {
+    const snapshot = toSnapshot(
+      [
+        terminal({ address: "t1", labels: inSpace("spA", "tbA1") }),
+        terminal({ address: "t2", labels: inSpace("spB", "tbB1"), parent: "t1" }),
+      ],
+      LAYOUT,
+      "/home/dev",
+    );
+    const t2 = snapshot.panes.find((p) => p.paneId === "t2");
+    expect(t2?.spaceId).toBe("spB");
+    expect(t2?.tabId).toBe("tbB1");
+    expect(t2?.muxParent).toBe("t1");
+    expect(t2?.unpaned).toBeUndefined();
+  });
+
+  test("exited, remote, missing and cyclic parents are omitted so orphans stay top-level", () => {
+    const snapshot = toSnapshot(
+      [
+        terminal({ address: "tDead", state: "finished", labels: inSpace("spA", "tbA1") }),
+        terminal({ address: "tOrphanDead", parent: "tDead" }),
+        terminal({ address: "tOrphanRemote", parent: "box/t1" }),
+        terminal({ address: "tOrphanMissing", parent: "t99" }),
+        terminal({ address: "tSelf", parent: "tSelf" }),
+        terminal({ address: "tCycleA", parent: "tCycleB" }),
+        terminal({ address: "tCycleB", parent: "tCycleA" }),
+      ],
+      LAYOUT,
+      "/home/dev",
+    );
+    for (const p of snapshot.panes) {
+      expect(p.muxParent).toBeUndefined();
+      expect(p.unpaned).toBeUndefined();
+      expect(p.spaceId).toBe(IMPLICIT_SPACE_ID);
+    }
+  });
 });
 
 describe("status and app words", () => {
@@ -159,7 +229,7 @@ describe("status and app words", () => {
     ["working", "working"],
     ["blocked", "blocked"],
     ["done", "done"],
-    ["error", "unknown"],
+    ["error", "blocked"],
     ["", "unknown"],
   ])("%s reads as %s", (word, collie) => {
     expect(agentStatus(word)).toBe(collie);
@@ -179,22 +249,43 @@ describe("status and app words", () => {
 });
 
 describe("absoluteCwd", () => {
-  const home = "/home/altan";
+  const home = "/home/dev";
   test("an absolute path stays", () => {
     expect(absoluteCwd("/abs/dir", home)).toBe("/abs/dir");
   });
   test.if(sep === "\\")("a Windows drive path stays on Windows", () => {
-    expect(absoluteCwd("C:\\x", "C:\\Users\\altan")).toBe("C:\\x");
-    expect(absoluteCwd("C:/x", "C:\\Users\\altan")).toBe("C:/x");
+    expect(absoluteCwd("C:\\x", "C:\\Users\\dev")).toBe("C:\\x");
+    expect(absoluteCwd("C:/x", "C:\\Users\\dev")).toBe("C:/x");
   });
   test("~ and ~/x take the home folder", () => {
     expect(absoluteCwd("~", home)).toBe(home);
-    expect(absoluteCwd("~/x", `${home}/`)).toBe("/home/altan/x");
+    expect(absoluteCwd("~/x", `${home}/`)).toBe("/home/dev/x");
   });
   test("relative, ~user, empty and an unknown home are unknown", () => {
     expect(absoluteCwd("rel/dir", home)).toBe("");
     expect(absoluteCwd("~bob/x", home)).toBe("");
     expect(absoluteCwd("", home)).toBe("");
     expect(absoluteCwd("~/x", "")).toBe("");
+  });
+});
+
+describe("whether a space has a name of its own (M98)", () => {
+  const namedBy = (terminals: Parameters<typeof toSnapshot>[0]) => Object.fromEntries(toSnapshot(terminals, LAYOUT, "/home/dev").panes.map((pane) => [pane.paneId, pane.spaceNamed]));
+
+  test("only a space the layout document names is named", () => {
+    expect(namedBy([terminal({ address: "t1", labels: inSpace("spB", "tbB1") })])).toEqual({ t1: true });
+  });
+
+  test("a space named after a `where` label or a folder is not named", () => {
+    expect(
+      namedBy([
+        terminal({ address: "t1", labels: inSpace("spA", "tbA1", "collie-workspace / 1") }),
+        terminal({ address: "t2", labels: inSpace("spA", "tbA1"), foreground: { name: "bash", cwd: "/home/dev/repo" } }),
+      ]),
+    ).toEqual({ t1: false, t2: false });
+  });
+
+  test("a space the document does not know is not named, and neither is the implicit one", () => {
+    expect(namedBy([terminal({ address: "t1", labels: inSpace("spZ", "tbZ", "elsewhere / 1") }), terminal({ address: "t2", labels: {} })])).toEqual({ t1: false, t2: false });
   });
 });

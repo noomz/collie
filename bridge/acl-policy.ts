@@ -47,6 +47,9 @@ export const PRIVATE_ROOTS: readonly PrivateRoot[] = [
       "crew-trust.json",
       // The CLI's read credential (bridge/local-secret.ts), rotated per bridge start.
       "local-secret",
+      // The named client tokens (bridge/client-tokens.ts, M109 spec 01) and when each was last used.
+      "client-tokens.json",
+      "client-tokens-seen.json",
       "paired-devices.json",
       "pairing-pending.json",
       "push-subscriptions.json",
@@ -78,9 +81,12 @@ const KNOWN_NAMES: ReadonlySet<string> = new Set([
   "activity.json",
   "audit.log",
   "cache-watch.json",
+  "client-tokens-seen.json",
+  "client-tokens.json",
   "crew-ops.json",
   "crew-runtime.json",
   "crew-trust.json",
+  "diag-composer.jsonl",
   "folders.json",
   "local-secret",
   "machine-alerts.json",
@@ -110,6 +116,7 @@ const KNOWN_NAMES: ReadonlySet<string> = new Set([
   "keys.toml",
   "launchers.toml",
   "quick-replies.toml",
+  "shortcuts.toml",
   "spaces.toml",
   "theme.toml",
 ]);
@@ -145,7 +152,13 @@ const KNOWN_FOLDERS: ReadonlyMap<string, RegExp> = new Map([
   ["uploads", /^[A-Za-z0-9_-]+-[0-9a-z]+-[0-9a-f]{8}\.[A-Za-z0-9]+$/],
   ["fonts", /^[^\\/]+\.woff2$/i],
   ["acl-backups", /^acl-backup-.+\.sddl$/i],
+  // The folder a sign-in start runs in (`signInFolder`, bridge/account-folder.ts): always empty, so no file name fits.
+  ["sign-in", /(?!)/],
   ["whistle", /^whistle\.(?:cact|json|lock)$|^whistle\.cact\.\d+\.\d+\.part$|^whistle\.json\.\d+\.\d+\.tmp$/],
+  // Collie tricks (M94, bridge/tricks/paths.ts): the switch file and its temporary. A `tricks/` that also
+  // holds a trick's own state folder, or the config folder's `tricks/` with the operator's trick folders,
+  // has subfolders and so is not Collie's by this one-level rule: checked, never changed.
+  ["tricks", /^switches\.json(?:\.tmp)?$/],
 ]);
 
 /**

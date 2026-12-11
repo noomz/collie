@@ -3,15 +3,20 @@ import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { glyphSetsPlugin } from "./vite-glyphs";
 
-// `bun run playground:build`: the states playground alone, as static files in `dist-playground/`.
+import { mathEnginesPlugin } from "./vite.math";
+
+// `bun run playground:build`: the design reference (design.html, with playground.html forwarding to
+// it) as static files in `dist-playground/`.
 // DEV-ONLY, like the page itself. It is a second config on purpose: vite.config.ts stays the app's
 // build (its input is index.html alone, pinned by playground-entry.test.ts), and this one never
 // touches `dist/`, so a playground build cannot overwrite the live dev lane.
 //
 // What it leaves out: the service worker, the PWA manifest, the build-info file, and `public/stt`
 // (the speech engine, 1 MB the page never loads). What it keeps: one chunk per section (the lazy
-// `import()`s in src/playground/app.tsx), minified. Serve it with any static server; `/api/*` then
+// `import()`s in src/playground/app.tsx), minified, and the math engines under `math/`
+// (vite.math.ts). Serve it with any static server; `/api/*` then
 // answers 404, which the page tolerates (it has no bridge either way).
 const WEB = import.meta.dirname;
 const OUT = resolve(WEB, "dist-playground");
@@ -28,8 +33,8 @@ const BUILD_INFO = {
   channel: "release",
 };
 
-/** Drop what the page never loads from the copied `public/` folder, and leave an index.html that
- *  points at the page so the bare address works. */
+/** Drop what the pages never load from the copied `public/` folder, and leave an index.html that
+ *  points at the design reference so the bare address works. */
 const trimPublicPlugin: Plugin = {
   name: "collie-playground-trim",
   apply: "build",
@@ -37,7 +42,7 @@ const trimPublicPlugin: Plugin = {
     rmSync(resolve(OUT, "stt"), { recursive: true, force: true });
     writeFileSync(
       resolve(OUT, "index.html"),
-      '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=playground.html"><a href="playground.html">playground</a>\n',
+      '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="0;url=design.html"><a href="design.html">design reference</a>\n',
     );
   },
 };
@@ -50,14 +55,14 @@ export default defineConfig({
     },
   },
   define: { __BUILD_INFO__: JSON.stringify(BUILD_INFO) },
-  plugins: [react(), tailwindcss(), trimPublicPlugin],
+  plugins: [react(), tailwindcss(), mathEnginesPlugin(), trimPublicPlugin, glyphSetsPlugin(import.meta.dirname)],
   resolve: { alias: { "@": resolve(WEB, "src") } },
   build: {
     outDir: OUT,
     emptyOutDir: true,
     chunkSizeWarningLimit: 900,
     rolldownOptions: {
-      input: resolve(WEB, "playground.html"),
+      input: [resolve(WEB, "design.html"), resolve(WEB, "playground.html")],
     },
   },
 });

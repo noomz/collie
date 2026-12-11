@@ -20,23 +20,34 @@
 
 import { randomUUID } from "node:crypto";
 import type { MuxGrid, MuxGridRequest, MuxOutcome } from "../mux/types.ts";
-import { parseAnsi } from "../../web/src/lib/ansi.ts";
-import { splitLines } from "../../web/src/lib/blocks.ts";
 import { DIALOG_CONTRACT, dialogModelOf } from "../../web/src/lib/harness/dialog-contract.ts";
-import { commitKeysFor, splitWalk } from "../../web/src/lib/harness/prompt-model.ts";
+import { commitKeysFor, echoNames, splitWalk } from "../../web/src/lib/harness/prompt-model.ts";
+import { readRows } from "../../web/src/lib/surface/split.ts";
 import type { AskReason, AskReceipt, AskReply, Answer, AskOutcome } from "../../web/src/lib/surface/ask.ts";
 import { surfaceOfScreen } from "../../web/src/lib/surface/fold.ts";
 import { rowText } from "../../web/src/lib/surface/frame.ts";
-import { askOfLift, liftDialog, readerBlocks, type LiftedDialog } from "../../web/src/lib/surface/lift.ts";
+import { answerEchoOf, askOfLift, hashDialogsAs, liftDialog, readerBlocks, type LiftedDialog } from "../../web/src/lib/surface/lift.ts";
 import type { ProfileMatch } from "../../web/src/lib/surface/profile.ts";
-import type { ReadMark } from "../../web/src/lib/surface/send.ts";
+import { ANOTHER_SEND, type ReadMark } from "../../web/src/lib/surface/send.ts";
 import { askOf, shortHash, type Ask, type Surface } from "../../web/src/lib/surface/surface.ts";
+import { redactText } from "../redact.ts";
 import type { KeyGate } from "./key-gate.ts";
 import type { RowRing, SessionLocks } from "./protocol.ts";
 import type { AskRecord, RequestStore } from "./requests.ts";
 import type { Held, HoldBook } from "./hold.ts";
 
 /** An ask's lifetime when its profile names none: older than this and off the screen, it is voided. */
+
+/**
+ * Hash every ask over the rows the phone reads: masked when this bridge masks its mirror (`redact`,
+ * bridge/redact.ts), as they are when it does not. A menu card's tap is answered only under the hash
+ * of the dialog the phone lifted from its own rows (lib/dialog-ask.ts), so the two must be taken over
+ * the same text (web/src/lib/surface/lift.ts `hashDialogsAs`). Called once at the bridge's start.
+ */
+export function hashAsksAsThePhoneReads(redact: boolean): void {
+  hashDialogsAs(redact ? redactText : null);
+}
+
 export const ASK_LIFETIME_MS = 5000;
 
 /** The answer's step bounds, written as (max reads, max ms). */
@@ -70,7 +81,16 @@ export function askBinding(generation: string, dialog: LiftedDialog): string {
  * dialog still shows after them. The keys may still land, so they are never sent again (MuxRefusal,
  * `unconfirmed`): the receipt says `unknown`, never a failure.
  */
+/** A check read the multiplexer marked partial, twice (M100 spec 03): nothing was sent. */
+export const PARTIAL_ASK_READ = "The terminal says rows may be missing from the screen it reads, so Collie cannot see the dialog whole. Nothing was sent. Tap again.";
+
+/** A check read that failed twice, on a pane the multiplexer does not call gone (M100 spec 03): nothing was sent. */
+export const FAILED_ASK_READ = "The screen could not be read, so Collie cannot see the dialog. Nothing was sent. Tap again.";
+
 export const UNCONFIRMED_COMMIT_DETAIL = "The keys were not confirmed in time and the dialog still shows. They may still arrive, so Collie did not send them again.";
+
+/** The detail of a commit after which the dialog did not show the tap's answer: it still shows, or it closed on another answer. */
+export const ANSWER_NOT_SHOWN_DETAIL = "The keys went out, but the dialog did not show it was answered.";
 
 /** The detail of a walk whose arrows were not confirmed in time and whose highlight did not reach the choice. */
 export const UNCONFIRMED_WALK_DETAIL = "The arrow keys were not confirmed in time and the highlight did not reach your choice, so Enter was not sent. Check the screen before you tap again.";
@@ -200,6 +220,8 @@ export interface AskPlan {
   readonly walk: readonly string[];
   readonly commit: readonly string[];
   readonly label: string;
+  /** The answer the harness echoes once the dialog closes on this option (`PromptOption.echo`), when its reader names one. */
+  readonly echo?: string;
 }
 
 /**
@@ -217,8 +239,9 @@ export function planFor(dialog: LiftedDialog, index: number): AskPlan | null {
       const option = m?.options[index];
       if (m === null || m === undefined || option === undefined || m.feedback?.focused === true) return null;
       const split = splitWalk(option.keys);
-      if (split === null) return { walk: [], commit: option.keys, label: option.label };
-      return { walk: split.walk, commit: commitKeysFor(m, index), label: option.label };
+      const echo = option.echo === undefined ? {} : { echo: option.echo };
+      if (split === null) return { walk: [], commit: option.keys, label: option.label, ...echo };
+      return { walk: split.walk, commit: commitKeysFor(m, index), label: option.label, ...echo };
     }
     case "wizard": {
       const m = dialogModelOf(block, "wizard");
@@ -259,7 +282,7 @@ export function planKeysFor(plan: AskPlan, navigation: NavigationKeys | null): A
     ["Escape", navigation.cancel],
   ]);
   const map = (keys: readonly string[]): string[] => keys.map((key) => named.get(key) ?? key);
-  return { walk: map(plan.walk), commit: map(plan.commit), label: plan.label };
+  return { ...plan, walk: map(plan.walk), commit: map(plan.commit) };
 }
 
 /** Whether two lifts are the same dialog, by the contract's identity (the pointer may have moved). */
@@ -349,6 +372,8 @@ interface AskSnap {
   /** The rows as text, for the hold's evidence line. Never stored. */
   readonly texts: readonly string[];
   readonly dialog: LiftedDialog | null;
+  /** The answer the newest closed dialog echoes at the tail (`answerEchoOf`); null when none is read. */
+  readonly echo: string | null;
   readonly surface: Surface;
 }
 
@@ -364,6 +389,10 @@ interface AskRun {
   readonly keys: string[];
   /** The steps whose keys left and the multiplexer did not confirm in time: they may still land. */
   readonly unconfirmed: Set<"walk" | "commit">;
+  /** The newest read came back marked partial (`MuxGrid.partial`) and was taken as no read. */
+  partialRead?: boolean;
+  /** The newest read failed because the multiplexer says the pane is gone. */
+  readGone?: boolean;
 }
 
 class AskEnded extends Error {
@@ -398,7 +427,7 @@ function sentenceOf(reason: AskReason): string | undefined {
     case "no_plan":
       return "Collie does not answer this choice from here. Use the screen and the keys.";
     case "busy":
-      return "Another send on this pane is still running.";
+      return ANOTHER_SEND;
     case "pane_gone":
       return "The pane holds another program now, or cannot be read.";
     default:
@@ -610,8 +639,12 @@ export class AskAnswerer {
     try {
       if (held.dialog !== null) {
         // The dialog the ask was read from must still be on the screen: else the desk answered.
-        const check = await this.read(state, "check", this.now() + ASK_BOUNDS.check.ms, "refused").catch(() => null);
+        const check = await this.wholeRead(state, "check", ASK_BOUNDS.check.ms).catch(() => null);
         state.marks.check = check;
+        // A read the multiplexer marked partial, twice, proves nothing about the dialog: the hook stays held.
+        if (check === null && state.partialRead === true) {
+          return this.holdReply(answer, target, held, "refused", "unreadable", state, { detail: PARTIAL_ASK_READ });
+        }
         if (check === null || check.dialog === null || !sameDialog(held.dialog, check.dialog)) {
           holds.end(held, "desk");
           return this.holdReply(answer, target, held, "refused", "ask_desk", state, {});
@@ -794,7 +827,7 @@ export class AskAnswerer {
     if (this.deps.generation(target.paneId) !== entry.generation) throw new AskEnded("refused", "pane_gone");
 
     // The check: a fresh read, the dialog lifted again, the same binding. Before any key.
-    const check = await this.readOnce(state, "check", ASK_BOUNDS.check.ms, "refused");
+    const check = await this.readOnce(state, "check", ASK_BOUNDS.check.ms);
     state.marks.check = check;
     if (check.dialog === null) {
       this.deps.book.void(answer.askId);
@@ -835,11 +868,27 @@ export class AskAnswerer {
     this.deps.book.holds?.keysCommitting(state.target.paneId);
     await this.keys(state, plan.commit, bound, "commit");
 
-    const after = await this.poll(state, "after", ASK_BOUNDS.after, (snap) => (snap.dialog === null || snap.dialog.hash !== bound.dialog!.hash ? "pass" : "wait"));
+    // The dialog closed or changed is the evidence. A harness that echoes the answer it took (the option
+    // carries `echo`) must echo the tap: the read goes on while the dialog is gone and the echo is not the
+    // tap's yet, because the harness may draw it a frame after the dialog leaves, and a frame may still
+    // show an earlier answer's echo at the tail. The bound's last read decides (below).
+    const after = await this.poll(state, "after", ASK_BOUNDS.after, (snap) => {
+      if (snap.dialog !== null) return snap.dialog.hash !== bound.dialog!.hash ? "pass" : "wait";
+      if (plan.echo === undefined) return "pass";
+      return snap.echo !== null && echoNames(snap.echo, plan.echo) ? "pass" : "wait";
+    });
     state.marks.after = after.snap;
     if (after.verdict === "pass") return;
+    const last = after.snap;
+    if (last !== null && last.dialog === null) {
+      // Only an option with an echo waits on a closed dialog. Its echo never showed: a layout the reader
+      // cannot read is no evidence against the tap, and the dialog closed stands, as with no echo. An echo
+      // of another answer, or of none, means the dialog closed on an answer that is not the tap.
+      if (last.echo === null) return;
+      throw new AskEnded("unknown", "no_evidence", { detail: ANSWER_NOT_SHOWN_DETAIL });
+    }
     if (state.unconfirmed.has("commit")) throw new AskEnded("unknown", "no_evidence", { detail: UNCONFIRMED_COMMIT_DETAIL });
-    throw new AskEnded("unknown", "no_evidence", { detail: "The keys went out, but the dialog did not show it was answered." });
+    throw new AskEnded("unknown", "no_evidence", { detail: ANSWER_NOT_SHOWN_DETAIL });
   }
 
   /**
@@ -857,8 +906,9 @@ export class AskAnswerer {
     });
     try {
       const grid = await Promise.race([this.deps.mux.readGrid(target.paneId, { scope: "viewport", lines: ASK_READ_LINES, styling: "preserve" }), late]);
-      if (grid === null || !grid.ok) return null;
-      const dialog = liftDialog(readerBlocks(splitLines(parseAnsi(grid.value.text)), target.harness));
+      // A partial read publishes nothing: a dialog missing from it would void the live ask.
+      if (grid === null || !grid.ok || grid.value.partial === true) return null;
+      const dialog = liftDialog(readerBlocks(readRows(grid.value.text), target.harness));
       const match = await this.deps.profile(target.harness, target.paneId);
       return this.deps.book.publish(target.paneId, generation, dialog, askLifetimeOf(match));
     } catch {
@@ -925,8 +975,16 @@ export class AskAnswerer {
     const { paneId, harness } = state.target;
     const grid = await this.within(state, this.deps.mux.readGrid(paneId, { scope: "viewport", lines: ASK_READ_LINES, styling: "preserve" }), until, outcome);
     const gateRevision = this.deps.gate.noteRead(paneId);
+    state.partialRead = false;
+    state.readGone = !grid.ok && grid.reason === "gone";
     if (!grid.ok) return null;
-    const rows = splitLines(parseAnsi(grid.value.text));
+    // The multiplexer says rows may be missing: no read, and nothing published. A dialog missing from it
+    // would void the ask as gone (M100 spec 03).
+    if (grid.value.partial === true) {
+      state.partialRead = true;
+      return null;
+    }
+    const rows = readRows(grid.value.text);
     const texts = rows.map((row) => rowText(row).trimEnd());
     this.deps.ring?.push({ requestId: state.answer.askId, step, at: this.now(), rows: texts });
     const dialog = liftDialog(readerBlocks(rows, harness));
@@ -935,13 +993,35 @@ export class AskAnswerer {
     const ask = this.publish(state, dialog);
     const idle = state.match?.profile.idle ?? null;
     const { surface } = surfaceOfScreen({ seq: 0, source: "screen", at: this.now(), revision: grid.value.revision, rows, ask }, idle);
-    return { revision: grid.value.revision, gateRevision, hash: shortHash(texts.join("\n")), texts, dialog, surface };
+    const echo = dialog === null ? answerEchoOf(rows, harness) : null;
+    return { revision: grid.value.revision, gateRevision, hash: shortHash(texts.join("\n")), texts, dialog, echo, surface };
   }
 
-  private async readOnce(state: AskRun, step: string, ms: number, outcome: "refused" | "unknown"): Promise<AskSnap> {
-    const snap = await this.read(state, step, this.now() + ms, outcome);
-    if (snap === null) throw new AskEnded(outcome, "pane_gone");
-    return snap;
+  /**
+   * A whole read before any key (M100 spec 03): a read that failed or came back partial is no read, so
+   * one more is taken inside the same bound. Null when that one is no whole read either; `partialRead`
+   * then says whether it was partial.
+   */
+  private async wholeRead(state: AskRun, step: string, ms: number): Promise<AskSnap | null> {
+    const until = this.now() + ms;
+    const first = await this.read(state, step, until, "refused");
+    if (first !== null) return first;
+    if (until - this.now() <= FIRST_GAP_MS) return null;
+    await this.sleep(FIRST_GAP_MS);
+    return this.read(state, step, until, "refused");
+  }
+
+  /**
+   * The check's read: a whole one ({@link wholeRead}), or the answer ends `refused(unreadable)` with no
+   * key sent. A read that failed or was partial says nothing of the dialog or the program, so it is
+   * never `ask_gone` and never `pane_gone`.
+   */
+  private async readOnce(state: AskRun, step: string, ms: number): Promise<AskSnap> {
+    const snap = await this.wholeRead(state, step, ms);
+    if (snap !== null) return snap;
+    // The multiplexer itself says the pane is gone: that one is true.
+    if (state.readGone === true) throw new AskEnded("refused", "pane_gone");
+    throw new AskEnded("refused", "unreadable", { detail: state.partialRead === true ? PARTIAL_ASK_READ : FAILED_ASK_READ });
   }
 
   /** Reads until the test passes or fails, inside the step's (reads, ms) bound. */

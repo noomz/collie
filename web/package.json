@@ -1,13 +1,14 @@
 {
   "name": "collie-web",
-  "version": "1.27.0",
+  "version": "1.32.2",
   "private": true,
   "license": "MIT",
   "type": "module",
   "description": "Collie — mobile PWA frontend (Vite + React + shadcn)",
   "scripts": {
     "dev": "vite",
-    "playground": "COLLIE_PLAYGROUND=1 vite --host --port 5199 --strictPort",
+    "playground": "COLLIE_PLAYGROUND=1 vite --host ${COLLIE_DEV_HOST:-127.0.0.1} --port 5199 --strictPort",
+    "design": "COLLIE_PLAYGROUND=1 vite --host ${COLLIE_DEV_HOST:-127.0.0.1} --port 5199 --strictPort",
     "playground:build": "vite build --config vite.playground.config.ts",
     "build": "vite build",
     "preview": "vite preview",
@@ -16,19 +17,26 @@
     "test:watch": "vitest",
     "e2e": "vite build && playwright test",
     "e2e:ui": "playwright test --ui",
-    "e2e:recordings:check": "bun e2e/rig/replay/check.ts"
+    "e2e:recordings:check": "bun e2e/rig/replay/check.ts",
+    "hitbox:check": "bun e2e/hitbox/check.ts"
   },
   "dependencies": {
+    "@mathjax/mathjax-newcm-font": "^4.1.3",
+    "@mathjax/src": "^4.1.3",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
+    "hast-util-from-html": "^2.0.3",
+    "hast-util-to-jsx-runtime": "^2.3.6",
+    "katex": "^0.19.0",
     "lucide-react": "^1.22.0",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
-    "react-router": "^7.18.0",
+    "react-router": "^7.18.6",
     "sugar-high": "2.4.1",
     "tailwind-merge": "^3.6.0"
   },
   "devDependencies": {
+    "@phosphor-icons/core": "2.1.1",
     "@playwright/test": "^1.62.1",
     "@tailwindcss/vite": "^4.3.1",
     "@testing-library/jest-dom": "^6.9.1",
@@ -38,6 +46,7 @@
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^6.0.3",
+    "iconoir": "^7.12.1",
     "jsdom": "^29.1.1",
     "msw": "^2.14.6",
     "tailwindcss": "^4.3.1",

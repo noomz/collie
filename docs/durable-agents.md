@@ -8,9 +8,8 @@ If you built a durable agent with Pi Durable, with Vercel's durable-harness, or 
 the wire, Collie can show it on your phone. It gets approval prompts, history and a chat view without any UI code.
 
 A durable agent is one place a [session](sessions.md) can come from, and each of its conversations is one
-session. The words are in [Terminology](terminology.md). Collie holds no model key: a durable agent uses
-its own API key or a ChatGPT sign-in, and an Anthropic subscription may not be used through a
-third-party harness.
+session. The words are in [Terminology](terminology.md). Collie holds no model key and has no part in how
+a durable agent pays for its model: the agent signs in on its own, and that choice is yours.
 
 ## Quickstart
 
@@ -30,7 +29,7 @@ bun add @colliepwa/durable-sdk@experimental
 
 The package is published under the npm dist-tag `experimental` until the wire leaves its experimental status.
 The `latest` tag carries no promise, so install `@colliepwa/durable-sdk@experimental`. If the package is ever
-retired, it is deprecated ([ADR 0105](../.adr/0105-the-durable-sdk-is-an-npm-package.md)).
+retired, it is deprecated ([ADR 0146](../.adr/0146-a-durable-agent-is-a-session-with-no-screen-that-acts-by-id.md)).
 
 The SDK's Pi Durable entry is tested with Pi Durable 1.1.0 and 1.2.0. Node 22.19 is the floor of
 Pi Durable 1.2.0.
@@ -62,7 +61,7 @@ durable agent itself or from a process it started.
 On macOS, run it with Node. Bun there needs `callerCheck: "off"`, which this durable agent does not set.
 macOS has no `XDG_RUNTIME_DIR`, so set `COLLIE_DURABLE_SOCKET` to an absolute path first.
 
-In a second terminal, attach it to your Collie, then restart so Collie reads the new entry:
+In a second terminal, attach it to your instance, then restart so Collie reads the new entry:
 
 ```bash
 collie durable attach hello --socket /run/user/1000/hello/app.sock
@@ -71,7 +70,7 @@ collie restart
 
 Use the path your durable agent printed. Add `--restart` to the first command to restart in the same
 step. `--restart` restarts the Collie bridge: your phone reconnects in a few seconds, and your
-terminal sessions keep running.
+terminal and agents keep running.
 
 Open Collie on your phone. A Durable agents section shows one row, `hello`, with an Experimental badge and
 one question waiting. Tap the row: it opens on the durable agent's conversation list, where the
@@ -171,7 +170,7 @@ packages your agent already uses.
    WORKFLOW_TARGET_WORLD=local WORKFLOW_LOCAL_DATA_DIR=.workflow-data node server.js
    ```
 
-6. Attach it to your Collie, then restart:
+6. Attach it to your instance, then restart:
 
    ```bash
    collie durable attach desk --url http://127.0.0.1:8080/collie --token-env COLLIE_TOKEN
@@ -238,7 +237,7 @@ out and the call is blocked.
 
 ### What it costs
 
-An open phone asks every 2 s and an idle one every 10 s. Each ask is one call to your route.
+An open phone asks every 2 s and an idle one every 10 s. Each poll is one call to your route.
 
 | | rate | per hour | per day |
 | --- | --- | --- | --- |
@@ -426,11 +425,11 @@ collie restart
 `attach` prints `updated edge`. Give the durable agent the new token before you restart Collie, or the
 phone says the durable agent refused the token. A durable agent may accept a second token while a rotation
 runs, so neither side is locked out. The parked Cloudflare example takes `COLLIE_TOKEN` and, while
-it is set, `COLLIE_TOKEN_NEXT` ([ADR 0103](../.adr/0103-the-wire-has-two-transports-a-private-socket-or-tls-with-a-token.md)).
+it is set, `COLLIE_TOKEN_NEXT` ([ADR 0146](../.adr/0146-a-durable-agent-is-a-session-with-no-screen-that-acts-by-id.md)).
 Set the new token as `COLLIE_TOKEN_NEXT` on the durable agent, re-run `attach` and restart Collie, then
 move the value to `COLLIE_TOKEN` and unset `COLLIE_TOKEN_NEXT`.
 
-## A durable agent alone in one Collie
+## A durable agent alone in one instance
 
 An instance with no terminal, such as a Windows host or a hosted durable agent, can drive one durable agent
 from its `.env`.
@@ -531,7 +530,7 @@ A durable agent has no screen, so Collie reads no screen for it. The bridge read
 instead. A durable agent gets the same Send and Ask as a terminal pane.
 
 - **The state.** The turn comes from its pane state. A question comes from its oldest open
-  ask. The input box is always empty, because a durable agent has no box. The phone gets this state with
+  question card. The input box is always empty, because a durable agent has no box. The phone gets this state with
   each pane, in the same shape as for a terminal pane.
 - **A send.** `POST /api/send` takes a request id from the phone. The bridge writes the request to
   disk and locks the conversation. Then it sends the text to the durable agent once, for the turn it read.
@@ -543,9 +542,9 @@ instead. A durable agent gets the same Send and Ask as a terminal pane.
   request id of that send. A plain send is refused while any question is open, even one Collie
   cannot read. Answer the question, or use Steer or Stop. A turn that started after you looked
   refuses the send, and nothing reaches the durable agent.
-- **A question.** `POST /api/ask/<id>` answers it. The ask id is for one use only. The answer carries
+- **A question.** `POST /api/ask/<id>` answers it. The question card's id is for one use only. The answer carries
   the hash of the question you saw. The bridge compares it with the question the durable agent lists now. When the two differ, nothing reaches the durable agent.
-  The reply shows the question as it is now. The answer goes to the durable agent by its own ask id. No key is ever sent. The receipt
+  The reply shows the question as it is now. The answer goes to the durable agent by its own question card id. No key is ever sent. The receipt
   says `channel: program` and keeps the hash.
 - **What stays on the card.** Some questions do not fit one tap, so the state shows them as a
   question Collie cannot read (`modal: unreadable`). You answer them on its own card.
@@ -566,6 +565,64 @@ durable agent. All writes to one conversation share one lock. While a send runs,
 card answer are refused as busy. Stop waits for the lock, at most until its time limit, so a send
 that hangs never keeps Stop out.
 
+## For a client program
+
+This part is experimental, like the rest of this page. It is for a program you write that talks to
+Collie over HTTP, such as a terminal client. [The API over HTTP](api.md) lists every route, and
+[Client tokens](tokens.md#your-own-client) explains the owner token that the writes below need.
+
+**Tell a durable agent from a terminal pane.** On the snapshot, the pane's `agent` is `durable`.
+The test the phone uses is the capability `paneGrid`. A durable agent has no screen, so `paneGrid` is
+false. Read it from the `caps` of the session's card in the snapshot's `sessions` (a card is sent for a machine
+that runs a durable agent), or from `GET /api/config?session=<name>`, in `mux.capabilities`.
+
+**A durable agent is its own session.** Every read and write for its panes carries `?session=<name>`,
+and `host=<member>` when it runs on a crew member. Without `?session=` a request goes to the primary
+session, and a durable agent that is not the primary is not there. The snapshot shows the durable agent's panes with
+`?session=<name>`, or with `?sessions=all` for every session on the machine.
+
+**Read a conversation.**
+
+- `GET /api/pane/<id>/chat?session=<name>` is the conversation. When the session does not hold the pane,
+  the answer is `200` with `available: false` and the reason `no-session`.
+- The open question card is not in the chat. It is on the snapshot row, in `asks`, and `turnId` names the
+  turn it belongs to.
+- `GET /api/durable/conversations` lists the conversations the durable agent keeps, and
+  `GET /api/durable/conversation/<id>/items` reads one. Both take `?session=<name>`.
+
+**Write.** These routes need an owner token. Each takes a `requestId`, a UUID, in the JSON body. The same
+`requestId` for another request is refused with `409`.
+
+| Route | What it does | Body, besides `requestId` |
+| --- | --- | --- |
+| `POST /api/pane/<id>/send` | send text | `text`, and one of `turnId` or `askId`; `steer: true` to steer a running turn |
+| `POST /api/pane/<id>/answer` | answer a question card | `askId`, `revision`, and one of `optionId`, `optionIds`, `text` or `values` |
+| `POST /api/pane/<id>/abort` | stop a turn | one of `turnId` or `askId` |
+| `POST /api/pane/<id>/close` | close a conversation | none |
+| `GET /api/launchers?session=<name>`, then `POST /api/launch` | start a conversation from a starter | `starter` |
+
+The send, the answer and the stop each answer with an `outcome`:
+
+| Outcome | Status | Meaning |
+| --- | --- | --- |
+| `ok` (a send or a stop) or `taken` (an answer) | `200` | the durable agent took it |
+| `too-late` (an answer) | `200` | the question was already decided; `decided` can say by whom |
+| `maybe-applied` | `200` | a repeat after an `unknown` cannot say whether the first try landed; read the chat |
+| `stale` | `409` | the turn or the question changed since you read it; read again |
+| `refused` | `409` | the durable agent refused it; `reason` and `detail` say why |
+| `unknown` | `504` | the durable agent did not say it took it; read the chat before you send again |
+
+A starter launch answers `{ ok: true, pane: { paneId, ... } }`. A launch the durable agent refuses answers
+`200` with `ok: false`.
+
+**What a durable agent does not have.**
+
+- The screen route answers `409` with the code `pane.no_screen` and `detail.capability: "paneGrid"`. No
+  pane of a durable agent has a screen, so an id the session does not hold answers the same way.
+- `/keys` and `/reply` answer `409` with the outcome `refused` (an owner token names its `id` first). Send text with `/send` instead.
+- An owner token cannot rename or focus a conversation, run a belt action, clear or dequeue, change
+  pins, upload a file or reopen a closed conversation. Those routes answer `403` to it.
+
 ## Versions
 
 Collie and a durable agent agree on a wire version in the hello, and today there is one: version 1.
@@ -585,8 +642,8 @@ Update the older side.
 ## The exit
 
 Collie keeps durable agents as a feature. No outside use and no date is required
-([ADR 0104](../.adr/0104-a-program-is-a-session.md#the-exit)).
+([ADR 0146](../.adr/0146-a-durable-agent-is-a-session-with-no-screen-that-acts-by-id.md)).
 
 If the feature is ever retired, a `sources.json` entry is ignored with one log line for one release, the socket keeps
 working for your durable agent, and the npm package is deprecated, not deleted
-([ADR 0105](../.adr/0105-the-durable-sdk-is-an-npm-package.md#the-exit)).
+([ADR 0146](../.adr/0146-a-durable-agent-is-a-session-with-no-screen-that-acts-by-id.md)).

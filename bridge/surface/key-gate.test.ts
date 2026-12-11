@@ -195,10 +195,13 @@ describe("the key gate is the only key sender", () => {
     const callers = grep("\\.writeKeys\\(")
       .map((line) => line.slice(0, line.indexOf(":")))
       // The adapters themselves, their fixtures and their conformance suite drive the raw call.
-      .filter((file) => !file.startsWith("bridge/mux/") && file !== "scripts/mux-e2e.ts");
+      // scripts/mention-proof.ts (ADR 0208) types into a scratch tmux server with no bridge, as mux-e2e does.
+      .filter((file) => !file.startsWith("bridge/mux/") && file !== "scripts/mux-e2e.ts" && file !== "scripts/mention-proof.ts");
     expect([...new Set(callers)].toSorted()).toEqual([
       "bridge/beacon/decorate.ts",
       "bridge/beacon/hint.ts",
+      // The pane signals wrapper (ADR 0206) feeds its store from the watch and passes every method through.
+      "bridge/pane-signals-mux.ts",
       // The repo facts wrapper (M81/03) adds folder facts to the snapshot and passes every method through.
       "bridge/repo-facts-mux.ts",
       "bridge/surface/key-gate.ts",

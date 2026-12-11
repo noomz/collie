@@ -440,59 +440,108 @@
     "propose": "Upstream: the cursor position of the terminal, or a reverse or bg flag per cell run. Text only: none found, the chips show no pointer glyph in the captures.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
+  "oc--v226-herdr--slash-models.txt": {
+    "why": "opencode's command list marks the pointed command with a fill of its own and no glyph (pointerFill). A plain read finds no pointer, so the typed command's own list reads as a list that holds Enter: composer unknown, modal unreadable.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/command-list.ts paintsFill (profile opencode.json idle.volatile.below.commandList.pointerFill); web/src/lib/surface/cues.ts edgeListHolds",
+    "propose": "Upstream: a background per cell run. Text only: none, the list has no pointer glyph.",
+    "effect": "FAIL-CLOSED: a typed command is not pressed and stays in the box (typed_not_submitted)"
+  },
+  "oc--v226-narrow--slash-compact.txt": {
+    "why": "opencode's command list marks the pointed command with a fill of its own and no glyph (pointerFill). A plain read finds no pointer, so the typed command's own list reads as a list that holds Enter: composer unknown, modal unreadable.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/command-list.ts paintsFill (profile opencode.json idle.volatile.below.commandList.pointerFill); web/src/lib/surface/cues.ts edgeListHolds",
+    "propose": "Upstream: a background per cell run. Text only: none, the list has no pointer glyph.",
+    "effect": "FAIL-CLOSED: a typed command is not pressed and stays in the box (typed_not_submitted)"
+  },
+  "oc--v226-slash-compact.txt": {
+    "why": "opencode's command list marks the pointed command with a fill of its own and no glyph (pointerFill). A plain read finds no pointer, so the typed command's own list reads as a list that holds Enter: composer unknown, modal unreadable.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/command-list.ts paintsFill (profile opencode.json idle.volatile.below.commandList.pointerFill); web/src/lib/surface/cues.ts edgeListHolds",
+    "propose": "Upstream: a background per cell run. Text only: none, the list has no pointer glyph.",
+    "effect": "FAIL-CLOSED: a typed command is not pressed and stays in the box (typed_not_submitted)"
+  },
   "omp--v18-10-ask-batch-moved.txt": {
     "why": "omp marks the current tab of its ask stepper by a background on a bold label. A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
     "class": "colour-needed",
-    "rule": "web/src/lib/harness/omp/ask.ts:370 readTabs (segment.bg and segment.bold)",
+    "rule": "web/src/lib/harness/omp/ask.ts:369 readTabs (one label wholly on a background)",
     "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
   "omp--v18-10-ask-batch-review.txt": {
     "why": "omp marks the current tab of its ask stepper by a background on a bold label. A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
     "class": "colour-needed",
-    "rule": "web/src/lib/harness/omp/ask.ts:370 readTabs (segment.bg and segment.bold)",
+    "rule": "web/src/lib/harness/omp/ask.ts:369 readTabs (one label wholly on a background)",
     "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
   "omp--v18-10-ask-batch-second.txt": {
     "why": "omp marks the current tab of its ask stepper by a background on a bold label. A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
     "class": "colour-needed",
-    "rule": "web/src/lib/harness/omp/ask.ts:370 readTabs (segment.bg and segment.bold)",
+    "rule": "web/src/lib/harness/omp/ask.ts:369 readTabs (one label wholly on a background)",
     "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
   "omp--v18-10-ask-batch-third.txt": {
     "why": "omp marks the current tab of its ask stepper by a background on a bold label. A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
     "class": "colour-needed",
-    "rule": "web/src/lib/harness/omp/ask.ts:370 readTabs (segment.bg and segment.bold)",
+    "rule": "web/src/lib/harness/omp/ask.ts:369 readTabs (one label wholly on a background)",
     "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
   "omp--v18-10-ask-batch.txt": {
     "why": "omp marks the current tab of its ask stepper by a background on a bold label. A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
     "class": "colour-needed",
-    "rule": "web/src/lib/harness/omp/ask.ts:370 readTabs (segment.bg and segment.bold)",
+    "rule": "web/src/lib/harness/omp/ask.ts:369 readTabs (one label wholly on a background)",
+    "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "omp--v18-18-0-nerd-ask-batch--w250.txt": {
+    "why": "omp marks the current tab of its ask stepper by a background on a bold label. A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/omp/ask.ts:366 readTabs (segment.bg and segment.bold)",
+    "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "omp--v18-18-0-nerd-ask-batch-q2--w250.txt": {
+    "why": "omp marks the current tab of its ask stepper by a background on a bold label. A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/omp/ask.ts:366 readTabs (segment.bg and segment.bold)",
+    "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "omp--v18-18-0-nerd-ask-batch-saved--w250.txt": {
+    "why": "omp marks the current tab of its ask stepper by a background on a bold label. A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/omp/ask.ts:366 readTabs (segment.bg and segment.bold)",
+    "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "omp--v18-18-0-nerd-ask-review--w250.txt": {
+    "why": "omp marks the current tab of its ask stepper by a background on a bold label. A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/omp/ask.ts:366 readTabs (segment.bg and segment.bold)",
     "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
   "omp--v18-10-ask-long-expanded.txt": {
     "why": "omp marks the current tab of its ask stepper by a background on a bold label. A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
     "class": "colour-needed",
-    "rule": "web/src/lib/harness/omp/ask.ts:370 readTabs (segment.bg and segment.bold)",
+    "rule": "web/src/lib/harness/omp/ask.ts:369 readTabs (one label wholly on a background)",
     "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
   "omp--v18-10-ask-long.txt": {
     "why": "omp marks the current tab of its ask stepper by a background on a bold label. A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
     "class": "colour-needed",
-    "rule": "web/src/lib/harness/omp/ask.ts:370 readTabs (segment.bg and segment.bold)",
+    "rule": "web/src/lib/harness/omp/ask.ts:369 readTabs (one label wholly on a background)",
     "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
   "omp--v18-10-ask-revisited.txt": {
     "why": "omp marks the current tab of its ask stepper by a background on a bold label. A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
     "class": "colour-needed",
-    "rule": "web/src/lib/harness/omp/ask.ts:370 readTabs (segment.bg and segment.bold)",
+    "rule": "web/src/lib/harness/omp/ask.ts:369 readTabs (one label wholly on a background)",
     "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
@@ -531,6 +580,41 @@
     "propose": "Upstream: the cursor column in terminal.read (ghost text sits after it). Text only: none.",
     "effect": "HOTFIX: the draft shows more text than was typed, so a send that verifies the box can end typed_not_submitted"
   },
+  "omp--v18-18-2-ask-batch--w120.txt": {
+    "why": "omp marks the current tab of its ask stepper by a background on its label (omp 18.18 draws no bold). A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/omp/ask.ts:369 readTabs (one label wholly on a background)",
+    "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "omp--v18-18-2-ask-batch-moved--w120.txt": {
+    "why": "omp marks the current tab of its ask stepper by a background on its label (omp 18.18 draws no bold). A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/omp/ask.ts:369 readTabs (one label wholly on a background)",
+    "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "omp--v18-18-2-ask-batch-review--w120.txt": {
+    "why": "omp marks the current tab of its ask stepper by a background on its label (omp 18.18 draws no bold). A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/omp/ask.ts:369 readTabs (one label wholly on a background)",
+    "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "omp--v18-18-2-ask-batch-second--w120.txt": {
+    "why": "omp marks the current tab of its ask stepper by a background on its label (omp 18.18 draws no bold). A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/omp/ask.ts:369 readTabs (one label wholly on a background)",
+    "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "omp--v18-18-2-ask-batch-third--w120.txt": {
+    "why": "omp marks the current tab of its ask stepper by a background on its label (omp 18.18 draws no bold). A plain read has no current tab, so the ask reader returns null and the ask is lost. The modal reads unreadable.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/omp/ask.ts:369 readTabs (one label wholly on a background)",
+    "propose": "Upstream: a bg or reverse flag per cell run. Text only: none found for the stepper chip.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
   "omp--v18.11.1-powerline-draft--w120.txt": {
     "why": "omp draws its word completion after the cursor in a grey ink. A plain read cannot tell the ghost letters from typed ones, so the draft shows the completion as typed text. The error is toward 'more text than was sent', which holds a send.",
     "class": "colour-needed",
@@ -556,62 +640,62 @@
     "why": "OmO's side panel is found from the editor's status rows at the tail (panel.ts, signs a and b, through composer.ts tailRule), and those rows must be painted (paintedStatus). A plain read finds no panel, so the rows are not cut at the panel's column, the frame's rules run into the panel's text, and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
     "class": "colour-needed",
     "rule": "web/src/lib/harness/pi/panel.ts:121 anchored and :136 overrunColumn via pi/composer.ts:154 tailRule and :100 paintedStatus",
-    "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: the session-cost rule of ask.ts textStatus could stand for paintedStatus in tailRule too, but tailRule also decides the editor and the send, which is out of scope for M78 spec 07.",
+    "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: the stats rule of ask.ts textStatus (context usage or session cost) could stand for paintedStatus in tailRule too, but tailRule also decides the editor and the send, which is out of scope for M78 spec 07.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
   "pi--v110-review-complete.txt": {
-    "why": "On a read with no styling pi's status rows are told by text: the first row opens with the working directory and one of the first two carries pi's session cost (ask.ts textStatus). The PR 397 extension replaces pi's footer with its own row (`⎇ main`), which prints no cost, so the plain read finds no frame and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
+    "why": "On a read with no styling pi's status rows are told by text: the first row opens with the working directory and one of the first two carries pi's context usage or session cost (ask.ts textStatus). The PR 397 extension replaces pi's footer with its own row (`⎇ main`), which prints neither, so the plain read finds no frame and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
     "class": "colour-needed",
-    "rule": "web/src/lib/harness/pi/ask.ts:181 textStatus (statusTailBottom on a plain read); styled: pi/composer.ts:100 paintedStatus",
+    "rule": "web/src/lib/harness/pi/ask.ts:188 textStatus (statusTailBottom on a plain read); styled: pi/composer.ts:100 paintedStatus",
     "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: accepting any footer row under the rule would also accept output under a quoted dialog, so no wider text rule is proposed.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
   "pi--v110-single-desc.txt": {
-    "why": "On a read with no styling pi's status rows are told by text: the first row opens with the working directory and one of the first two carries pi's session cost (ask.ts textStatus). The PR 397 extension replaces pi's footer with its own row (`⎇ main`), which prints no cost, so the plain read finds no frame and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
+    "why": "On a read with no styling pi's status rows are told by text: the first row opens with the working directory and one of the first two carries pi's context usage or session cost (ask.ts textStatus). The PR 397 extension replaces pi's footer with its own row (`⎇ main`), which prints neither, so the plain read finds no frame and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
     "class": "colour-needed",
-    "rule": "web/src/lib/harness/pi/ask.ts:181 textStatus (statusTailBottom on a plain read); styled: pi/composer.ts:100 paintedStatus",
+    "rule": "web/src/lib/harness/pi/ask.ts:188 textStatus (statusTailBottom on a plain read); styled: pi/composer.ts:100 paintedStatus",
     "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: accepting any footer row under the rule would also accept output under a quoted dialog, so no wider text rule is proposed.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
   "pi--v110-single-moved.txt": {
-    "why": "On a read with no styling pi's status rows are told by text: the first row opens with the working directory and one of the first two carries pi's session cost (ask.ts textStatus). The PR 397 extension replaces pi's footer with its own row (`⎇ main`), which prints no cost, so the plain read finds no frame and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
+    "why": "On a read with no styling pi's status rows are told by text: the first row opens with the working directory and one of the first two carries pi's context usage or session cost (ask.ts textStatus). The PR 397 extension replaces pi's footer with its own row (`⎇ main`), which prints neither, so the plain read finds no frame and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
     "class": "colour-needed",
-    "rule": "web/src/lib/harness/pi/ask.ts:181 textStatus (statusTailBottom on a plain read); styled: pi/composer.ts:100 paintedStatus",
+    "rule": "web/src/lib/harness/pi/ask.ts:188 textStatus (statusTailBottom on a plain read); styled: pi/composer.ts:100 paintedStatus",
     "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: accepting any footer row under the rule would also accept output under a quoted dialog, so no wider text rule is proposed.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
   "pi--v110-single-narrow.txt": {
-    "why": "On a read with no styling pi's status rows are told by text: the first row opens with the working directory and one of the first two carries pi's session cost (ask.ts textStatus). The PR 397 extension replaces pi's footer with its own row (`⎇ main`), which prints no cost, so the plain read finds no frame and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
+    "why": "On a read with no styling pi's status rows are told by text: the first row opens with the working directory and one of the first two carries pi's context usage or session cost (ask.ts textStatus). The PR 397 extension replaces pi's footer with its own row (`⎇ main`), which prints neither, so the plain read finds no frame and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
     "class": "colour-needed",
-    "rule": "web/src/lib/harness/pi/ask.ts:181 textStatus (statusTailBottom on a plain read); styled: pi/composer.ts:100 paintedStatus",
+    "rule": "web/src/lib/harness/pi/ask.ts:188 textStatus (statusTailBottom on a plain read); styled: pi/composer.ts:100 paintedStatus",
     "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: accepting any footer row under the rule would also accept output under a quoted dialog, so no wider text rule is proposed.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
   "pi--v110-single.txt": {
-    "why": "On a read with no styling pi's status rows are told by text: the first row opens with the working directory and one of the first two carries pi's session cost (ask.ts textStatus). The PR 397 extension replaces pi's footer with its own row (`⎇ main`), which prints no cost, so the plain read finds no frame and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
+    "why": "On a read with no styling pi's status rows are told by text: the first row opens with the working directory and one of the first two carries pi's context usage or session cost (ask.ts textStatus). The PR 397 extension replaces pi's footer with its own row (`⎇ main`), which prints neither, so the plain read finds no frame and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
     "class": "colour-needed",
-    "rule": "web/src/lib/harness/pi/ask.ts:181 textStatus (statusTailBottom on a plain read); styled: pi/composer.ts:100 paintedStatus",
+    "rule": "web/src/lib/harness/pi/ask.ts:188 textStatus (statusTailBottom on a plain read); styled: pi/composer.ts:100 paintedStatus",
     "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: accepting any footer row under the rule would also accept output under a quoted dialog, so no wider text rule is proposed.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
   "pi--v110-tabs-compact.txt": {
-    "why": "On a read with no styling pi's status rows are told by text: the first row opens with the working directory and one of the first two carries pi's session cost (ask.ts textStatus). The PR 397 extension replaces pi's footer with its own row (`⎇ main`), which prints no cost, so the plain read finds no frame and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
+    "why": "On a read with no styling pi's status rows are told by text: the first row opens with the working directory and one of the first two carries pi's context usage or session cost (ask.ts textStatus). The PR 397 extension replaces pi's footer with its own row (`⎇ main`), which prints neither, so the plain read finds no frame and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
     "class": "colour-needed",
-    "rule": "web/src/lib/harness/pi/ask.ts:181 textStatus (statusTailBottom on a plain read); styled: pi/composer.ts:100 paintedStatus",
+    "rule": "web/src/lib/harness/pi/ask.ts:188 textStatus (statusTailBottom on a plain read); styled: pi/composer.ts:100 paintedStatus",
     "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: accepting any footer row under the rule would also accept output under a quoted dialog, so no wider text rule is proposed.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
   "pi--v110-tabs-single-recorded.txt": {
-    "why": "On a read with no styling pi's status rows are told by text: the first row opens with the working directory and one of the first two carries pi's session cost (ask.ts textStatus). The PR 397 extension replaces pi's footer with its own row (`⎇ main`), which prints no cost, so the plain read finds no frame and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
+    "why": "On a read with no styling pi's status rows are told by text: the first row opens with the working directory and one of the first two carries pi's context usage or session cost (ask.ts textStatus). The PR 397 extension replaces pi's footer with its own row (`⎇ main`), which prints neither, so the plain read finds no frame and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
     "class": "colour-needed",
-    "rule": "web/src/lib/harness/pi/ask.ts:181 textStatus (statusTailBottom on a plain read); styled: pi/composer.ts:100 paintedStatus",
+    "rule": "web/src/lib/harness/pi/ask.ts:188 textStatus (statusTailBottom on a plain read); styled: pi/composer.ts:100 paintedStatus",
     "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: accepting any footer row under the rule would also accept output under a quoted dialog, so no wider text rule is proposed.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
   "pi--v110-tabs-single.txt": {
-    "why": "On a read with no styling pi's status rows are told by text: the first row opens with the working directory and one of the first two carries pi's session cost (ask.ts textStatus). The PR 397 extension replaces pi's footer with its own row (`⎇ main`), which prints no cost, so the plain read finds no frame and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
+    "why": "On a read with no styling pi's status rows are told by text: the first row opens with the working directory and one of the first two carries pi's context usage or session cost (ask.ts textStatus). The PR 397 extension replaces pi's footer with its own row (`⎇ main`), which prints neither, so the plain read finds no frame and the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
     "class": "colour-needed",
-    "rule": "web/src/lib/harness/pi/ask.ts:181 textStatus (statusTailBottom on a plain read); styled: pi/composer.ts:100 paintedStatus",
+    "rule": "web/src/lib/harness/pi/ask.ts:188 textStatus (statusTailBottom on a plain read); styled: pi/composer.ts:100 paintedStatus",
     "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: accepting any footer row under the rule would also accept output under a quoted dialog, so no wider text rule is proposed.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
   },
@@ -642,5 +726,236 @@
     "rule": "web/src/lib/harness/pi/ask.ts:285 framelessFrame (skipped on a plain read in readPiFrame :234)",
     "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: none; with no rules and no status rows, numbered rows over a key-hint line are also what agent prose quoting the screen looks like.",
     "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "pi--v150-gentle-review-consent--w119.txt": {
+    "why": "A dialog with no rules (the Gentle AI review-consent screen) is told from prose by its paint alone: a painted footer as the screen's last row, a painted title and painted note rows. On a read with no styling the frameless reading is not tried, so the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/pi/ask.ts framelessFrame (skipped on a plain read in readPiFrame)",
+    "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: none; with no rules, numbered rows over a key-hint line and one status row are also what agent prose quoting the screen looks like.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "pi--v150-gentle-review-consent-fullscreen--w129.txt": {
+    "why": "A dialog with no rules (the Gentle AI review-consent screen) is told from prose by its paint alone: a painted footer as the screen's last row, a painted title and painted note rows. On a read with no styling the frameless reading is not tried, so the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/pi/ask.ts framelessFrame (skipped on a plain read in readPiFrame)",
+    "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: none; with no rules, numbered rows over a key-hint line and one status row are also what agent prose quoting the screen looks like.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "pi--v150-gentle-review-consent-fullscreen--w198.txt": {
+    "why": "A dialog with no rules (the Gentle AI review-consent screen) is told from prose by its paint alone: a painted footer as the screen's last row, a painted title and painted note rows. On a read with no styling the frameless reading is not tried, so the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/pi/ask.ts framelessFrame (skipped on a plain read in readPiFrame)",
+    "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: none; with no rules, numbered rows over a key-hint line and one status row are also what agent prose quoting the screen looks like.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "pi--v150-gentle-review-consent-moved--w119.txt": {
+    "why": "A dialog with no rules (the Gentle AI review-consent screen) is told from prose by its paint alone: a painted footer as the screen's last row, a painted title and painted note rows. On a read with no styling the frameless reading is not tried, so the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/pi/ask.ts framelessFrame (skipped on a plain read in readPiFrame)",
+    "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: none; with no rules, numbered rows over a key-hint line and one status row are also what agent prose quoting the screen looks like.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "pi--v150-gentle-review-consent-rail-tall--w198.txt": {
+    "why": "A dialog with no rules (the Gentle AI review-consent screen) is told from prose by its paint alone: a painted footer as the screen's last row, a painted title and painted note rows. On a read with no styling the frameless reading is not tried, so the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/pi/ask.ts framelessFrame (skipped on a plain read in readPiFrame)",
+    "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: none; with no rules, numbered rows over a key-hint line and one status row are also what agent prose quoting the screen looks like.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "pi--v150-gentle-review-consent-rail-beside--w198.txt": {
+    "why": "Gentle Shell's side rail stands beside the dialog. The rail is proven by its box edges, one painted colour on every row (pi/rail.ts); a read with no styling proves no rail, so the rows are not cut at the rail's column and the dialog's rows carry the rail's text. The modal reads unreadable: no card, and the pane is still not free.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/pi/rail.ts piRail (edges painted in one colour)",
+    "propose": "Upstream: per-cell colour in terminal.read. Text only: the box glyphs at fixed columns alone are also what a quoted screen or a table in agent output can look like, so no text rule is proposed.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "pi--v150-gentle-rail-choice--w198.txt": {
+    "why": "Gentle Shell's side rail stands beside the dialog. The rail is proven by its box edges, one painted colour on every row (pi/rail.ts); a read with no styling proves no rail, so the rows are not cut at the rail's column and the dialog's rows carry the rail's text. The modal reads unreadable: no card, and the pane is still not free.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/pi/rail.ts piRail (edges painted in one colour)",
+    "propose": "Upstream: per-cell colour in terminal.read. Text only: the box glyphs at fixed columns alone are also what a quoted screen or a table in agent output can look like, so no text rule is proposed.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "pi--v150-gentle-rail-choice-moved--w198.txt": {
+    "why": "Gentle Shell's side rail stands beside the dialog. The rail is proven by its box edges, one painted colour on every row (pi/rail.ts); a read with no styling proves no rail, so the rows are not cut at the rail's column and the dialog's rows carry the rail's text. The modal reads unreadable: no card, and the pane is still not free.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/pi/rail.ts piRail (edges painted in one colour)",
+    "propose": "Upstream: per-cell colour in terminal.read. Text only: the box glyphs at fixed columns alone are also what a quoted screen or a table in agent output can look like, so no text rule is proposed.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "pi--v150-gentle-rail-confirm--w198.txt": {
+    "why": "Gentle Shell's side rail stands beside the dialog. The rail is proven by its box edges, one painted colour on every row (pi/rail.ts); a read with no styling proves no rail, so the rows are not cut at the rail's column and the dialog's rows carry the rail's text. The modal reads unreadable: no card, and the pane is still not free.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/pi/rail.ts piRail (edges painted in one colour)",
+    "propose": "Upstream: per-cell colour in terminal.read. Text only: the box glyphs at fixed columns alone are also what a quoted screen or a table in agent output can look like, so no text rule is proposed.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "pi--v150-gentle-rail-confirm-moved--w198.txt": {
+    "why": "Gentle Shell's side rail stands beside the dialog. The rail is proven by its box edges, one painted colour on every row (pi/rail.ts); a read with no styling proves no rail, so the rows are not cut at the rail's column and the dialog's rows carry the rail's text. The modal reads unreadable: no card, and the pane is still not free.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/pi/rail.ts piRail (edges painted in one colour)",
+    "propose": "Upstream: per-cell colour in terminal.read. Text only: the box glyphs at fixed columns alone are also what a quoted screen or a table in agent output can look like, so no text rule is proposed.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "pi--v150-gentle-rail-review-consent--w198.txt": {
+    "why": "Gentle Shell's side rail stands beside the dialog. The rail is proven by its box edges, one painted colour on every row (pi/rail.ts); a read with no styling proves no rail, so the rows are not cut at the rail's column and the dialog's rows carry the rail's text. The modal reads unreadable: no card, and the pane is still not free.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/pi/rail.ts piRail (edges painted in one colour)",
+    "propose": "Upstream: per-cell colour in terminal.read. Text only: the box glyphs at fixed columns alone are also what a quoted screen or a table in agent output can look like, so no text rule is proposed.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "pi--v150-gentle-rail-review-consent-moved--w198.txt": {
+    "why": "Gentle Shell's side rail stands beside the dialog. The rail is proven by its box edges, one painted colour on every row (pi/rail.ts); a read with no styling proves no rail, so the rows are not cut at the rail's column and the dialog's rows carry the rail's text. The modal reads unreadable: no card, and the pane is still not free.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/pi/rail.ts piRail (edges painted in one colour)",
+    "propose": "Upstream: per-cell colour in terminal.read. Text only: the box glyphs at fixed columns alone are also what a quoted screen or a table in agent output can look like, so no text rule is proposed.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "pi--v150-gentle-norail-review-consent--w198.txt": {
+    "why": "A dialog with no rules (the Gentle AI review-consent screen) is told from prose by its paint alone: a painted footer as the screen's last row, a painted title and painted note rows. On a read with no styling the frameless reading is not tried, so the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/pi/ask.ts framelessFrame (skipped on a plain read in readPiFrame)",
+    "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: none; with no rules, numbered rows over a key-hint line and one status row are also what agent prose quoting the screen looks like.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "pi--v150-gentle-review-consent-regular--w69.txt": {
+    "why": "A dialog with no rules (the Gentle AI review-consent screen) is told from prose by its paint alone: a painted footer as the screen's last row, a painted title and painted note rows. On a read with no styling the frameless reading is not tried, so the ask is lost. The modal reads unreadable: no card, and the pane is still not free.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/harness/pi/ask.ts framelessFrame (skipped on a plain read in readPiFrame)",
+    "propose": "Upstream: per-row attributes (a dim or fg flag per row) in terminal.read. Text only: none; with no rules, numbered rows over a key-hint line and one status row are also what agent prose quoting the screen looks like.",
+    "effect": "ask card lost: no tap answer from the phone; the pane is not free, so a send is refused, which is correct"
+  },
+  "pi--v130-quiet-prompt-two-line-draft--w140.txt": {
+    "why": "An extension draws pi's editor with `❯` in column 0, and a draft typed with newlines lines up under it like a pointed list between two rules. Only the editor's own cursor, one reverse-video cell, proves the rows are the draft's lines (#722). A plain read has no cell, so the box stays a list.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/cues.ts draftWrap / oneCaretCell (profile pi.json idle.frame.draftCaret)",
+    "propose": "Upstream: the cursor position in the read. Text only: none, a newline draft and a two-row menu under the glyph are the same rows.",
+    "effect": "SAFE SIDE: a newline draft under the glyph reads unreadable, so a send is refused, never typed into a dialog"
+  },
+  "pi--v130-quiet-prompt-three-line-draft--w140.txt": {
+    "why": "An extension draws pi's editor with `❯` in column 0, and a draft typed with newlines lines up under it like a pointed list between two rules. Only the editor's own cursor, one reverse-video cell, proves the rows are the draft's lines (#722). A plain read has no cell, so the box stays a list.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/cues.ts draftWrap / oneCaretCell (profile pi.json idle.frame.draftCaret)",
+    "propose": "Upstream: the cursor position in the read. Text only: none, a newline draft and a two-row menu under the glyph are the same rows.",
+    "effect": "SAFE SIDE: a newline draft under the glyph reads unreadable, so a send is refused, never typed into a dialog"
+  },
+  "pi--v130-quiet-prompt-three-line-cursor-up--w140.txt": {
+    "why": "An extension draws pi's editor with `❯` in column 0, and a draft typed with newlines lines up under it like a pointed list between two rules. Only the editor's own cursor, one reverse-video cell, proves the rows are the draft's lines (#722). A plain read has no cell, so the box stays a list.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/cues.ts draftWrap / oneCaretCell (profile pi.json idle.frame.draftCaret)",
+    "propose": "Upstream: the cursor position in the read. Text only: none, a newline draft and a two-row menu under the glyph are the same rows.",
+    "effect": "SAFE SIDE: a newline draft under the glyph reads unreadable, so a send is refused, never typed into a dialog"
+  },
+  "pi--v150-zentui-idle--w120.txt": {
+    "why": "pi-zentui's rail editor (issue 747) is found under its Starship footer only as a painted footer: that footer opens with a space and the folder name, which the profile's under rule does not take. A plain read carries no paint, so it finds no frame and the composer reads unknown. With zentui's native footer the plain read finds the box (the native-footer fixtures).",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/frame.ts:838 interiorFrameAt under check, frame.ts:303 paintedFooter (profile pi.json idle.frameAlternates rail layout, underPainted)",
+    "propose": "Upstream: per-row dim or fg flag. Text only: an under rule that takes a row opening with a space would also take pi's prose, which pi indents by one space, under the framed echo of a sent prompt, so no wider rule is proposed.",
+    "effect": "the pane is never free on a plain read: a send is held or refused, which is safe"
+  },
+  "pi--v150-zentui-idle--w80.txt": {
+    "why": "pi-zentui's rail editor (issue 747) is found under its Starship footer only as a painted footer: that footer opens with a space and the folder name, which the profile's under rule does not take. A plain read carries no paint, so it finds no frame and the composer reads unknown. With zentui's native footer the plain read finds the box (the native-footer fixtures).",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/frame.ts:838 interiorFrameAt under check, frame.ts:303 paintedFooter (profile pi.json idle.frameAlternates rail layout, underPainted)",
+    "propose": "Upstream: per-row dim or fg flag. Text only: an under rule that takes a row opening with a space would also take pi's prose, which pi indents by one space, under the framed echo of a sent prompt, so no wider rule is proposed.",
+    "effect": "the pane is never free on a plain read: a send is held or refused, which is safe"
+  },
+  "pi--v150-zentui-draft--w120.txt": {
+    "why": "pi-zentui's rail editor (issue 747) is found under its Starship footer only as a painted footer: that footer opens with a space and the folder name, which the profile's under rule does not take. A plain read carries no paint, so it finds no frame and the composer reads unknown. With zentui's native footer the plain read finds the box (the native-footer fixtures).",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/frame.ts:838 interiorFrameAt under check, frame.ts:303 paintedFooter (profile pi.json idle.frameAlternates rail layout, underPainted)",
+    "propose": "Upstream: per-row dim or fg flag. Text only: an under rule that takes a row opening with a space would also take pi's prose, which pi indents by one space, under the framed echo of a sent prompt, so no wider rule is proposed.",
+    "effect": "the pane is never free on a plain read: a send is held or refused, which is safe"
+  },
+  "pi--v150-zentui-draft--w80.txt": {
+    "why": "pi-zentui's rail editor (issue 747) is found under its Starship footer only as a painted footer: that footer opens with a space and the folder name, which the profile's under rule does not take. A plain read carries no paint, so it finds no frame and the composer reads unknown. With zentui's native footer the plain read finds the box (the native-footer fixtures).",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/frame.ts:838 interiorFrameAt under check, frame.ts:303 paintedFooter (profile pi.json idle.frameAlternates rail layout, underPainted)",
+    "propose": "Upstream: per-row dim or fg flag. Text only: an under rule that takes a row opening with a space would also take pi's prose, which pi indents by one space, under the framed echo of a sent prompt, so no wider rule is proposed.",
+    "effect": "the pane is never free on a plain read: a send is held or refused, which is safe"
+  },
+  "pi--v150-zentui-multiline-draft--w120.txt": {
+    "why": "pi-zentui's rail editor (issue 747) is found under its Starship footer only as a painted footer: that footer opens with a space and the folder name, which the profile's under rule does not take. A plain read carries no paint, so it finds no frame and the composer reads unknown. With zentui's native footer the plain read finds the box (the native-footer fixtures).",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/frame.ts:838 interiorFrameAt under check, frame.ts:303 paintedFooter (profile pi.json idle.frameAlternates rail layout, underPainted)",
+    "propose": "Upstream: per-row dim or fg flag. Text only: an under rule that takes a row opening with a space would also take pi's prose, which pi indents by one space, under the framed echo of a sent prompt, so no wider rule is proposed.",
+    "effect": "the pane is never free on a plain read: a send is held or refused, which is safe"
+  },
+  "pi--v150-zentui-multiline-draft--w80.txt": {
+    "why": "pi-zentui's rail editor (issue 747) is found under its Starship footer only as a painted footer: that footer opens with a space and the folder name, which the profile's under rule does not take. A plain read carries no paint, so it finds no frame and the composer reads unknown. With zentui's native footer the plain read finds the box (the native-footer fixtures).",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/frame.ts:838 interiorFrameAt under check, frame.ts:303 paintedFooter (profile pi.json idle.frameAlternates rail layout, underPainted)",
+    "propose": "Upstream: per-row dim or fg flag. Text only: an under rule that takes a row opening with a space would also take pi's prose, which pi indents by one space, under the framed echo of a sent prompt, so no wider rule is proposed.",
+    "effect": "the pane is never free on a plain read: a send is held or refused, which is safe"
+  },
+  "pi--v150-zentui-wrapped-draft--w120.txt": {
+    "why": "pi-zentui's rail editor (issue 747) is found under its Starship footer only as a painted footer: that footer opens with a space and the folder name, which the profile's under rule does not take. A plain read carries no paint, so it finds no frame and the composer reads unknown. With zentui's native footer the plain read finds the box (the native-footer fixtures).",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/frame.ts:838 interiorFrameAt under check, frame.ts:303 paintedFooter (profile pi.json idle.frameAlternates rail layout, underPainted)",
+    "propose": "Upstream: per-row dim or fg flag. Text only: an under rule that takes a row opening with a space would also take pi's prose, which pi indents by one space, under the framed echo of a sent prompt, so no wider rule is proposed.",
+    "effect": "the pane is never free on a plain read: a send is held or refused, which is safe"
+  },
+  "pi--v150-zentui-pipe-draft--w80.txt": {
+    "why": "pi-zentui's rail editor (issue 747) is found under its Starship footer only as a painted footer: that footer opens with a space and the folder name, which the profile's under rule does not take. A plain read carries no paint, so it finds no frame and the composer reads unknown. With zentui's native footer the plain read finds the box (the native-footer fixtures).",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/frame.ts:838 interiorFrameAt under check, frame.ts:303 paintedFooter (profile pi.json idle.frameAlternates rail layout, underPainted)",
+    "propose": "Upstream: per-row dim or fg flag. Text only: an under rule that takes a row opening with a space would also take pi's prose, which pi indents by one space, under the framed echo of a sent prompt, so no wider rule is proposed.",
+    "effect": "the pane is never free on a plain read: a send is held or refused, which is safe"
+  },
+  "pi--v150-zentui-nerd-idle--w120.txt": {
+    "why": "pi-zentui's rail editor (issue 747) is found under its Starship footer only as a painted footer: that footer opens with a space and the folder name, which the profile's under rule does not take. A plain read carries no paint, so it finds no frame and the composer reads unknown. With zentui's native footer the plain read finds the box (the native-footer fixtures).",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/frame.ts:838 interiorFrameAt under check, frame.ts:303 paintedFooter (profile pi.json idle.frameAlternates rail layout, underPainted)",
+    "propose": "Upstream: per-row dim or fg flag. Text only: an under rule that takes a row opening with a space would also take pi's prose, which pi indents by one space, under the framed echo of a sent prompt, so no wider rule is proposed.",
+    "effect": "the pane is never free on a plain read: a send is held or refused, which is safe"
+  },
+  "pi--v150-zentui-nerd-draft--w120.txt": {
+    "why": "pi-zentui's rail editor (issue 747) is found under its Starship footer only as a painted footer: that footer opens with a space and the folder name, which the profile's under rule does not take. A plain read carries no paint, so it finds no frame and the composer reads unknown. With zentui's native footer the plain read finds the box (the native-footer fixtures).",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/frame.ts:838 interiorFrameAt under check, frame.ts:303 paintedFooter (profile pi.json idle.frameAlternates rail layout, underPainted)",
+    "propose": "Upstream: per-row dim or fg flag. Text only: an under rule that takes a row opening with a space would also take pi's prose, which pi indents by one space, under the framed echo of a sent prompt, so no wider rule is proposed.",
+    "effect": "the pane is never free on a plain read: a send is held or refused, which is safe"
+  },
+  "pi--v150-zentui-echo-idle--w120.txt": {
+    "why": "pi-zentui's rail editor (issue 747) is found under its Starship footer only as a painted footer: that footer opens with a space and the folder name, which the profile's under rule does not take. A plain read carries no paint, so it finds no frame and the composer reads unknown. With zentui's native footer the plain read finds the box (the native-footer fixtures).",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/frame.ts:838 interiorFrameAt under check, frame.ts:303 paintedFooter (profile pi.json idle.frameAlternates rail layout, underPainted)",
+    "propose": "Upstream: per-row dim or fg flag. Text only: an under rule that takes a row opening with a space would also take pi's prose, which pi indents by one space, under the framed echo of a sent prompt, so no wider rule is proposed.",
+    "effect": "the pane is never free on a plain read: a send is held or refused, which is safe"
+  },
+  "grok--v1.0.77-slash-ghost--w120.txt": {
+    "why": "Grok Build 1.0.77 paints the rest of the highlighted slash command after the typed text in grey (`/stat` typed, `usline` painted). A plain read cannot tell the ghost letters from typed ones, so the draft shows the completion as typed text. The error is toward 'more text than was sent', which holds a send.",
+    "class": "colour-needed",
+    "rule": "web/src/lib/surface/frame.ts:479 hintStart; web/src/lib/surface/profiles/grok.json idle.inlineHint.fg",
+    "propose": "Upstream: the cursor column in terminal.read (ghost text sits after it). Text only: none.",
+    "effect": "HOTFIX: the draft shows more text than was typed, so a send that verifies the box can end typed_not_submitted"
+  },
+  "claude--v2-1-333-agent-view--w120.txt": {
+    "why": "Claude Code 2.1.333's agent view (opened with Enter on an agents panel row, issue 879) draws the placeholder `Message @general-purpose…` faint in the agent's own box. A plain read shows it as a typed draft; the turn reads running either way.",
+    "class": "text-rule-possible",
+    "rule": "web/src/lib/surface/frame.ts holeIsFaint (profile claude.json idle.placeholders.sgr 2); text fallback isPlaceholderText covers only idle.placeholders.patterns",
+    "propose": "A placeholder pattern for the agent box, `^Message @\\S+…$`, in claude.json idle.placeholders.patterns, once the agent view gets a reader of its own (issue 879).",
+    "effect": "On a plain read the agent's empty box reads as a draft that is not there; the styled read is right"
+  },
+  "claude--v2-1-333-agent-view--w82.txt": {
+    "why": "Claude Code 2.1.333's agent view (opened with Enter on an agents panel row, issue 879) draws the placeholder `Message @general-purpose…` faint in the agent's own box. A plain read shows it as a typed draft; the turn reads running either way.",
+    "class": "text-rule-possible",
+    "rule": "web/src/lib/surface/frame.ts holeIsFaint (profile claude.json idle.placeholders.sgr 2); text fallback isPlaceholderText covers only idle.placeholders.patterns",
+    "propose": "A placeholder pattern for the agent box, `^Message @\\S+…$`, in claude.json idle.placeholders.patterns, once the agent view gets a reader of its own (issue 879).",
+    "effect": "On a plain read the agent's empty box reads as a draft that is not there; the styled read is right"
+  },
+  "claude--v2-1-333-agent-view-escape--w82.txt": {
+    "why": "Claude Code 2.1.333's agent view (opened with Enter on an agents panel row, issue 879) draws the placeholder `Message @general-purpose…` faint in the agent's own box. A plain read shows it as a typed draft; the turn reads running either way.",
+    "class": "text-rule-possible",
+    "rule": "web/src/lib/surface/frame.ts holeIsFaint (profile claude.json idle.placeholders.sgr 2); text fallback isPlaceholderText covers only idle.placeholders.patterns",
+    "propose": "A placeholder pattern for the agent box, `^Message @\\S+…$`, in claude.json idle.placeholders.patterns, once the agent view gets a reader of its own (issue 879).",
+    "effect": "On a plain read the agent's empty box reads as a draft that is not there; the styled read is right"
+  },
+  "claude--v2-1-333-agent-view-main-focused--w82.txt": {
+    "why": "Claude Code 2.1.333's agent view (opened with Enter on an agents panel row, issue 879) draws the placeholder `Message @general-purpose…` faint in the agent's own box. A plain read shows it as a typed draft; the turn reads running either way.",
+    "class": "text-rule-possible",
+    "rule": "web/src/lib/surface/frame.ts holeIsFaint (profile claude.json idle.placeholders.sgr 2); text fallback isPlaceholderText covers only idle.placeholders.patterns",
+    "propose": "A placeholder pattern for the agent box, `^Message @\\S+…$`, in claude.json idle.placeholders.patterns, once the agent view gets a reader of its own (issue 879).",
+    "effect": "On a plain read the agent's empty box reads as a draft that is not there; the styled read is right"
   }
 }

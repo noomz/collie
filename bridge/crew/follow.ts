@@ -2,7 +2,7 @@ import type { InstallKind } from "../../cli/install-kind.ts";
 import { compareSemver, majorOf, parsePrereleaseTag } from "../update.ts";
 import { isEdgeBuild, type ReleaseLine } from "../update-line.ts";
 import type { PeerRunReport, PreflightReport } from "../update-action.ts";
-import { firstRed } from "../update-action.ts";
+import { CONFIG_CHECK_ID, firstRed } from "../update-action.ts";
 import type { UpdateRun } from "../update-run.ts";
 import { inFlight } from "../update-run.ts";
 
@@ -245,7 +245,7 @@ export function followGuards(f: FollowFacts): FollowDecision {
 
   // ── 1. RELEASE BUILDS ONLY ─────────────────────────────────────────────────
   // A `1.4.1-dev+ab12cd3` build never self-levels, full stop. **This is what keeps the dev lane
-  // still**: the dev crew's peer is the `~/apps/collie-next` checkout on minibuch, built from a
+  // still**: the dev crew's peer is the `~/apps/collie-next` checkout on workshop, built from a
   // working copy that its operator is editing, and a machine that levelled itself to a published
   // release would silently discard the very build it exists to test.
   // An EDGE build is a release on the Edge line (ADR 0110): a member on one follows an Edge lead.
@@ -330,11 +330,12 @@ export function followGuards(f: FollowFacts): FollowDecision {
   // fix in {@link UpdateTurns.observe} handed out the turn while it was still on its OLD release,
   // so a member one release further behind levelled to that intermediate version under the run's
   // id, and then refused the lead's real target an hour long: the 1.12.0 release run left
-  // minibuch on 1.11.1 that way. A member whose last attempt is a `done` in this very run, to a
+  // workshop on 1.11.1 that way. A member whose last attempt is a `done` in this very run, to a
   // version below the one the lead now states, is finishing an attempt the limit already counted.
   // The loop protection holds: each such step needs a strictly higher version than the last one
   // that succeeded, a rolled-back step never qualifies, and there is no downgrade path, so a lead
-  // can walk a member up the published tags at most once each and never round in a circle.
+  // can walk a member up the published tags at most once each and never round in a circle. Every other
+  // recent attempt (another run, a run from a terminal) still waits the full hour.
   // A STEP DOWN skips it once per run: it needs a person's rollback or switch on the lead, and each
   // of those mints a fresh run id, so a lead cannot cycle a member through it.
   const since = attemptAgeMs(f.run, f.now);
@@ -411,6 +412,9 @@ export async function followDecision(f: FollowFacts, e: FollowEffects): Promise<
     // asked for one exact release, so a tag the lead named and the peer's repo does not publish
     // lands here with the remote's own sentence rather than a guess of ours.
     const reason = red.id === UPSTREAM_CHECK_ID ? "tag-does-not-resolve" : "preflight-red";
+    // A config that does not load carries this machine's file path in its sentence: the follow record
+    // keeps a plain line, and the person reads the sentence on the machine itself (ADR 0194).
+    if (red.id === CONFIG_CHECK_ID) return refuse(reason, "this machine's config does not load; run `collie doctor` on it");
     return refuse(reason, red.reason);
   }
   return guarded;
@@ -447,7 +451,7 @@ export interface CrewFollowerDeps {
     down?: boolean;
     line?: ReleaseLine;
     step?: LeadStep;
-  }) => { ok: true } | { ok: false; reason: string };
+  }) => { ok: true } | { ok: false; reason: string } | Promise<{ ok: true } | { ok: false; reason: string }>;
   readonly now?: () => number;
   /**
    * Where a `[crew] follow:` line goes — `console.log`, this peer's own journal, unless a caller
@@ -608,7 +612,10 @@ export class CrewFollower {
       this.record(decision, mine);
       if (decision.kind === "follow") {
         const { kind: _kind, ...asked } = decision;
-        const started = this.deps.start(asked);
+        // Awaited for the LAUNCH decision only (the bridge may ask the service manager patiently);
+        // the update itself is never waited on. `deciding` stays set across it, so no second
+        // sweep starts a second updater meanwhile.
+        const started = await this.deps.start(asked);
         if (started.ok) {
           this.started = { runId: decision.runId, tag: decision.tag, at: this.now() };
         } else {
@@ -670,6 +677,20 @@ export interface TurnMember {
 
 const PEER_IN_FLIGHT: ReadonlySet<string> = new Set(["preflight", "staging", "restarting", "verifying"]);
 const PEER_FAILED: ReadonlySet<string> = new Set(["rolled-back", "stuck", "interrupted"]);
+
+/**
+ * Did THIS run (`runId`) fail? Its record names the run and ended `rolled-back`, `stuck` or
+ * `interrupted`, or it ended `idle` WITH a reason: the shape a refused run writes (`endRecordRefused`
+ * in `cli/update.ts`: another instance held the install, nothing on disk names its service), where
+ * nothing changed, so no other state is true. `idle` with no reason, or a record of another run, is
+ * read as before. A 1.31.0 lead does not know the refused shape: its leg for such a member closes at
+ * the wall clock ({@link LEG_WALL_CLOCK_MS}), as it always did.
+ */
+function runFailed(run: { readonly state: string; readonly runId?: string | null; readonly reason?: string | null }, runId: string): boolean {
+  if (run.runId !== runId) return false;
+  if (PEER_FAILED.has(run.state)) return true;
+  return run.state === "idle" && (run.reason ?? "").trim() !== "";
+}
 
 /** The two leg states a run is still waiting on. Everything else is terminal and settles a run. */
 const LEG_OPEN: ReadonlySet<PeerLegState> = new Set<PeerLegState>(["waiting", "updating"]);
@@ -955,7 +976,7 @@ export class UpdateTurns {
    * carries no version, so a member levels to whatever the release header says — and a full run
    * opens its queue the instant the operator confirms, before the detached updater has written a
    * record, while the header still states the lead's OLD release. On the 1.12.0 run that sent
-   * minibuch from 1.11.0 to 1.11.1 under the run's id, and its hourly limit then refused 1.12.0.
+   * workshop from 1.11.0 to 1.11.1 under the run's id, and its hourly limit then refused 1.12.0.
    * Waiting until the lead states the target is the whole fix on this side: the run's target is
    * the only version a member can be sent to. The production caller always passes it; a caller
    * that passes nothing is a test about the queue alone.
@@ -1120,7 +1141,8 @@ export class UpdateTurns {
    */
   private leadStop(lead: LeadFacts | undefined, runId: string, target: string, now: number): string | null {
     const run = lead?.run ?? null;
-    if (run !== null && run.runId === runId && PEER_FAILED.has(run.state)) {
+    if (run !== null && runFailed(run, runId)) {
+      if (run.state === "idle") return `not started: the lead's update was refused: ${run.reason ?? ""}`;
       return `not started: the lead's update ${run.state === "rolled-back" ? "rolled back" : `ended ${run.state}`}`;
     }
     if (run !== null && PEER_IN_FLIGHT.has(run.state)) {
@@ -1285,7 +1307,7 @@ function shortRunId(runId: string): string {
  */
 export interface LeadFacts {
   readonly release: string | null;
-  readonly run?: Pick<UpdateRun, "state" | "runId" | "to"> | null;
+  readonly run?: Pick<UpdateRun, "state" | "runId" | "to" | "reason"> | null;
 }
 
 /** What one folded sweep answers. Named, because a turn being released is what earns a re-sweep. */
@@ -1336,7 +1358,7 @@ function legOf(
     if (PEER_IN_FLIGHT.has(m.run.state)) {
       return withStamp({ ...base, state: "updating" }, m.run.updatedAt);
     }
-    if (PEER_FAILED.has(m.run.state)) {
+    if (runFailed(m.run, a.runId)) {
       return withStamp(
         { ...base, state: "rolled-back", reason: m.run.reason ?? `that machine's run ended ${m.run.state}` },
         m.run.updatedAt,

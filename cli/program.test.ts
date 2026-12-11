@@ -6,9 +6,13 @@ import { DEVICES_SUBCOMMANDS } from "./pairing.ts";
 import { PUSH_SUBCOMMANDS } from "./push.ts";
 import { STT_SUBCOMMANDS } from "./stt.ts";
 import { CONFIG_SUBCOMMANDS } from "./config.ts";
+import { ASKS_SUBCOMMANDS } from "./hill.ts";
+import { VIEW_SUBCOMMANDS, viewTopLines } from "./trick-view.ts";
 import { WALKY_SUBCOMMANDS } from "./walky.ts";
 import { DURABLE_SUBCOMMANDS } from "./durable-attach.ts";
 import { MUX_SUBCOMMANDS } from "./mux-list.ts";
+import { HARNESS_SUBCOMMANDS } from "./harness-link.ts";
+import { TRICK_SUBCOMMANDS } from "./trick.ts";
 import { SESSIONS_VERB } from "./sessions.ts";
 import {
   type Command,
@@ -21,6 +25,10 @@ import {
   run,
   usageLine,
 } from "./program.ts";
+import { isolateTestProcess } from "./test-isolation.ts";
+
+// A scratch HOME and no Herdr for every test here (round 9 point 2, cli/test-isolation.ts).
+isolateTestProcess();
 
 // The dispatch surface is a contract with the plugin manifest and with anyone's muscle memory from
 // `collie-ctl.sh`, so the verb table and the 0/1/2 exit codes are pinned here rather than left to
@@ -70,7 +78,9 @@ const CREW_VERBS = ["join", "leave", "crew", "pack", "promote", "reconnect"];
 
 // The diagnostic verbs (M7/02). No shell ancestor either, and they sit between the two groups above
 // because that is where they are declared — the usage line's order is the table's order.
-const DIAGNOSTIC_VERBS = ["doctor"];
+// `console` (M116 spec 03) sits right after `doctor`: a screen over the same reads, and world-touching
+// here for the same reason (a real context, the pane socket). cli/console.test.ts drives it against fakes.
+const DIAGNOSTIC_VERBS = ["doctor", "console"];
 
 // The PATH-name verbs (ADR 0021). No shell ancestor either, and declared right after the
 // diagnostics — they answer "where does the binary live", not "is the service healthy".
@@ -81,9 +91,11 @@ const LINK_VERBS = ["link", "unlink"];
 // internal emitter the entry it writes calls.
 const BEACON_VERBS = ["hooks", "beacon"];
 
-// The device-pairing verbs. Declared between the diagnostics and the crew, because that is where
-// they sit in the table, and grouped separately for the same reason as the two above.
-const PAIRING_VERBS = ["pair", "devices"];
+// The device-pairing verbs, and the named client tokens beside them (M109 spec 01). Declared between the
+// diagnostics and the crew, because that is where they sit in the table, and grouped separately for the
+// same reason as the two above. `token` writes the client token file of this host's real state dir;
+// cli/token.test.ts drives every sub-verb against a scratch folder.
+const PAIRING_VERBS = ["pair", "devices", "token"];
 
 // The push-subscription verb (#104). `push-test` sits in SHELL_VERBS above — it is the shell's, and
 // keeps its spelling — while `push` is the tree that grew around it, declared next to `devices`
@@ -96,14 +108,27 @@ const PUSH_VERBS = ["push"];
 const STT_VERBS = ["stt"];
 /** The config-file tree (ADR 0040). Declared right after `stt`, for the same reasons. */
 const CONFIG_VERBS = ["config"];
+// Collie tricks (M94 slice 01). Declared after `config`: a trick is a folder in the same config dir.
+// `tricks` is the switch for tricks as a whole (cli/tricks-switch.ts), beside the one trick's verb.
+const TRICK_VERBS = ["trick", "tricks"];
 const DURABLE_VERBS = ["durable"];
 // `mux list` (M76 spec 02). Declared after `durable`: it reads the multiplexers the durable adapter is one of.
 const MUX_VERBS = ["mux"];
+// The harness parts (M99 spec 09), declared right after `mux`: both are about the programs Collie drives.
+const HARNESS_VERBS = ["harness"];
 // The agent-session list (M76 spec 03), declared right after `mux`. The name is `SESSIONS_VERB`.
 const SESSIONS_VERBS = [SESSIONS_VERB];
 // Walky talky (M62). Declared after `sessions`. One spelling: the `wt` alias was dropped before
 // release, because Windows Terminal's binary is `wt.exe`.
 const WALKY_VERBS = ["walky"];
+// The hill (M96), declared right after `walky`: an agent posts a decision over the same socket.
+const HILL_VERBS = ["asks", "hill"];
+/** The local door's switch, and its self-check child (ADR 0181). */
+const DOOR_VERBS = ["door", "_door-probe"];
+// The local API's command face (M105), declared right after `hill`.
+const API_VERBS = ["api", "mcp"];
+// `theme check` (M59 spec 05), declared after `walky`. It reads files and touches no state.
+const THEME_VERBS = ["theme"];
 // The manual, printed out of the binary: `collie skill` for an AI agent, `collie docs` for the
 // operator pages. Neither was ever a shell verb — there was nothing to print before it was embedded.
 const MANUAL_VERBS = ["skill", "docs"];
@@ -125,10 +150,17 @@ describe("the verb table", () => {
       ...PUSH_VERBS,
       ...STT_VERBS,
       ...CONFIG_VERBS,
+      ...TRICK_VERBS,
       ...DURABLE_VERBS,
       ...MUX_VERBS,
+      ...HARNESS_VERBS,
       ...SESSIONS_VERBS,
       ...WALKY_VERBS,
+      ...HILL_VERBS,
+      ...DOOR_VERBS,
+      "_install-lock",
+      ...API_VERBS,
+      ...THEME_VERBS,
       ...CREW_VERBS,
       ...MANUAL_VERBS,
       "help",
@@ -144,6 +176,12 @@ describe("the verb table", () => {
       "_supervise",
       // The emitter is spelled by a hook, never typed — see cli/beacon.ts.
       "beacon",
+      // `collie hill` is gone (ADR 0179): it only names the new verb of each old one.
+      "hill",
+      // The local door's self-check child: the bridge spawns it against its own socket (bridge/door/probe.ts).
+      "_door-probe",
+      // A crew push's take and release of the member's install lock (cli/install-lock.ts).
+      "_install-lock",
       // The `crew` alias. Dispatchable, but never named in the usage line (ADR 0038).
       "pack",
     ]);
@@ -195,9 +233,11 @@ describe("dispatch", () => {
     const command: Command = {
       name,
       summary: `spy on ${name}`,
+      instanceFlag: "lane",
       subcommands: sub?.map((s) => ({
         name: s,
         summary: `spy on ${name} ${s}`,
+        instanceFlag: "lane" as const,
         run: (args) => {
           seen.push([s, ...args]);
           return EXIT.OK;
@@ -306,6 +346,30 @@ describe("dispatch", () => {
     expect(ran).toEqual(["serve status"]);
   });
 
+  test("the bare `link` and `unlink` refuse an argument with exit 2 and name `collie harness link` (M99 spec 09)", async () => {
+    for (const verb of ["link", "unlink"]) {
+      for (const argv of [[verb, "claude"], [verb, "status"], [verb, "sync"]]) {
+        // The real table: the refusal comes before any seam is built, so nothing on this machine is read.
+        const io = capture();
+        expect(await run(argv, io)).toBe(EXIT.USAGE);
+        expect(io.stdout).toEqual([]);
+        expect(io.stderr).toEqual([`error: \`collie ${verb}\` takes no argument; it ${verb === "link" ? "puts `collie` on your PATH" : "removes `collie` from your PATH"}. To ${verb} a harness, run \`collie harness ${verb} <harness>\`.`]);
+      }
+    }
+  });
+
+  test("`link --help` names only the PATH name; a bare `harness` names the harness verbs", async () => {
+    const io = capture();
+    expect(await run(["link", "--help"], io, spied().table)).toBe(EXIT.OK);
+    expect(io.stdout.join("\n")).toContain("~/.local/bin/collie");
+    expect(io.stdout.join("\n")).not.toContain("<harness>");
+    // The bare tree, as `mux`: its usage on stderr, exit 2. The real table: it reads nothing.
+    const tree = capture();
+    expect(await run(["harness"], tree)).toBe(EXIT.USAGE);
+    const words = tree.stderr.join("\n");
+    for (const sub of ["link", "unlink", "status", "sync"]) expect(words).toContain(`harness ${sub}`);
+  });
+
   test("`_apply-update --help` runs nothing and exits non-zero", async () => {
     const { table, ran } = spied();
     const io = capture();
@@ -392,9 +456,22 @@ describe("dispatch", () => {
     ]);
   });
 
+  test("--plain among the words of a message reaches the verb as a word (M116 spec 02)", async () => {
+    const { command, seen } = spy("walky", ["send"]);
+    expect(await go(["walky", "send", "a/1", "tell", "him", "to", "pass", "--plain"], [command])).toBe(EXIT.OK);
+    expect(await go(["--plain", "walky", "send", "a/1", "hi"], [command])).toBe(EXIT.OK);
+    expect(await go(["walky", "send", "a/1", "hi", "--", "--plain"], [command])).toBe(EXIT.OK);
+    expect(seen).toEqual([
+      ["send", "a/1", "tell", "him", "to", "pass", "--plain"],
+      ["send", "a/1", "hi"],
+      // Commander drops the `--` before the verb sees its words; the word after it stays.
+      ["send", "a/1", "hi", "--plain"],
+    ]);
+  });
+
   test("a verb's exit code is the run's exit code — every family, unaltered", async () => {
     for (const code of [EXIT.OK, EXIT.FAIL, EXIT.USAGE, EXIT.STATE, EXIT.REFUSED, EXIT.UNREACHABLE]) {
-      const command: Command = { name: "x", summary: "returns a code", run: () => code };
+      const command: Command = { name: "x", summary: "returns a code", instanceFlag: "lane", run: () => code };
       expect(await go(["x"], [command])).toBe(code);
     }
   });
@@ -428,12 +505,35 @@ describe("the subcommand trees", () => {
     expect(findCommand("wt")).toBeUndefined();
   });
 
+  test("`asks` declares exactly `cli/hill.ts`'s sub-verbs, in its order; `hill` is gone, with no children", () => {
+    expect(findCommand("asks")?.subcommands?.map((s) => s.name)).toEqual([...ASKS_SUBCOMMANDS]);
+    expect(findCommand("hill")?.subcommands).toEqual([]);
+  });
+
+  test("there is no `morph` verb any more: an agent view is `trick view <trick> <verb>`", () => {
+    expect(findCommand("morph")).toBeUndefined();
+    const view = findCommand("trick")?.subcommands?.find((s) => s.name === "view");
+    expect(view).toBeDefined();
+    expect(view?.usage?.()).toEqual(viewTopLines());
+    for (const verb of VIEW_SUBCOMMANDS) expect(view?.summary).toContain(verb);
+  });
+
   test("`durable` declares exactly `cli/durable-attach.ts`'s sub-verbs, in its order", () => {
     expect(findCommand("durable")?.subcommands?.map((s) => s.name)).toEqual([...DURABLE_SUBCOMMANDS]);
   });
 
+  test("`trick` declares exactly `cli/trick.ts`'s sub-verbs, in its order", () => {
+    // `view` is declared first in cli/program.ts but listed last in `TRICK_SUBCOMMANDS` (cli/trick.ts): the
+    // rest keep one order, and one of the two lists should move `view` so this reads as a plain equality.
+    expect(findCommand("trick")?.subcommands?.map((s) => s.name)).toEqual([...TRICK_SUBCOMMANDS]);
+  });
+
   test("`mux` declares exactly `cli/mux-list.ts`'s sub-verbs, in its order", () => {
     expect(findCommand("mux")?.subcommands?.map((s) => s.name)).toEqual([...MUX_SUBCOMMANDS]);
+  });
+
+  test("`harness` declares exactly `cli/harness-link.ts`'s sub-verbs, in its order", () => {
+    expect(findCommand("harness")?.subcommands?.map((s) => s.name)).toEqual([...HARNESS_SUBCOMMANDS]);
   });
 
   test("no other verb declares a tree — the grammar is one level deep everywhere else", () => {
@@ -443,12 +543,20 @@ describe("the subcommand trees", () => {
       "hooks",
       "beacon",
       "devices",
+      "token",
       "push",
       "stt",
       "config",
+      "trick",
+      // `tricks on|off|status`: the switch for tricks as a whole (cli/tricks-switch.ts).
+      "tricks",
       "durable",
       "mux",
+      "harness",
       "walky",
+      "asks",
+      "hill",
+      "theme",
       "crew",
       // The alias carries the SAME array — that is what `cli/crew.test.ts` pins.
       "pack",
@@ -574,19 +682,42 @@ describe("exit codes", () => {
       // that same real path before they decide anything. cli/config.test.ts drives all three against
       // fakes in a temp dir.
       ...CONFIG_VERBS,
+      // `trick on`/`off`/`init` write into the developer's own config and state dirs, `list` dials this
+      // host's bridge, and `check --run` runs a provider. cli/trick.test.ts drives all five against temp dirs.
+      // `add`/`update` fetch over the network and write a trick folder, `remove` deletes one;
+      // cli/trick-add.test.ts drives them against a local bare repository through the test seam.
+      // `trick view` talks to this host's running bridges over their local sockets, and a `show` puts a
+      // screen on one; cli/trick-view.test.ts drives every sub-verb against a temp socket.
+      // `tricks on|off` write the switch for tricks as a whole into the state dir; cli/tricks-switch.test.ts.
+      ...TRICK_VERBS,
       ...DURABLE_VERBS,
       // `mux list` resolves the real context and reads the real hook target registry, and removes the
       // record of a dead bridge there. cli/mux-list.test.ts drives it against fakes.
       ...MUX_VERBS,
+      // `harness link` and `unlink` run the harness's own CLI and write a part into the config dir; `status`
+      // and `sync` read and rewrite it. cli/harness-link.test.ts drives every sub-verb against temp dirs.
+      ...HARNESS_VERBS,
       // `walky` talks to this host's running bridges over their local sockets, and a `send`
       // would type into a real pane. cli/walky.test.ts drives every sub-verb against a temp socket.
       ...WALKY_VERBS,
+      // `hill` talks to the same sockets, and a `post` puts a decision on a running bridge's hill.
+      // cli/hill.test.ts drives every sub-verb against a temp socket.
+      ...HILL_VERBS,
+      // `api` dials the local API socket of this host's own running bridge, when a trick is on there.
+      // cli/api.test.ts drives it against a scratch socket.
+      ...API_VERBS,
+      // `door` writes the switch in this host's real state dir and waits for its running bridge; `_door-probe`
+      // dials a socket. cli/door.test.ts and bridge/door/ drive both against scratch folders.
+      ...DOOR_VERBS,
       // `sessions` dials this host's own running bridge for its snapshot. cli/sessions.test.ts drives it against a fake fetch.
       ...SESSIONS_VERBS,
+      // `_install-lock` writes this host's real install lock. cli/update-round6.test.ts drives it against fakes and a scratch HOME.
+      "_install-lock",
     ];
     // `skill` and `docs` print text compiled into this binary. They read nothing, resolve no state
-    // dir and touch no machine, so the suite may run them for real.
-    const readOnly = ["version", "help", "skill", "docs"];
+    // dir and touch no machine, so the suite may run them for real. `theme` reads only the files it
+    // is named, resolves no context and writes nothing (cli/theme-check.test.ts).
+    const readOnly = ["version", "help", "skill", "docs", ...THEME_VERBS];
     for (const name of [...worldTouching, ...readOnly]) expect(findCommand(name)).toBeDefined();
     expect([...worldTouching, ...readOnly].length).toBe(COMMANDS.length);
     // The grep stops at the verb's closing quote, NOT at the `"]` that used to follow it: a verb
@@ -601,6 +732,7 @@ describe("exit codes", () => {
     const boom: Command = {
       name: "boom",
       summary: "explodes",
+      instanceFlag: "lane",
       run() {
         throw new Error("kaboom");
       },

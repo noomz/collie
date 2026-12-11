@@ -20,6 +20,7 @@ import {
   type MuxStarterOutcome,
   type MuxStarters,
   type MuxSubscription,
+  type MuxSplitRequest,
   type MuxTabRequest,
   type MuxWatchOptions,
 } from "../mux/types.ts";
@@ -77,12 +78,16 @@ class StubAdapter implements MuxAdapter {
   paneActions?: MuxAdapter["paneActions"];
   controlTurn?: MuxAdapter["controlTurn"];
   renameSpace?: MuxAdapter["renameSpace"];
+  moveSpace?: MuxAdapter["moveSpace"];
+  moveTab?: MuxAdapter["moveTab"];
   listConversations?: MuxAdapter["listConversations"];
   conversationItems?: MuxAdapter["conversationItems"];
   reopenConversation?: MuxAdapter["reopenConversation"];
   /** The foreground argv, when a case gives it one. Absent by default, like a multiplexer
    *  without the call — the decorators must carry it without inventing it. */
   foregroundProcesses?: (paneId: string) => Promise<MuxOutcome<readonly ForegroundProcess[]>>;
+  readPorts?: MuxAdapter["readPorts"];
+  readClipboard?: MuxAdapter["readClipboard"];
   paneLabels?: (paneId: string) => Record<string, string> | undefined;
   pasteText?: (paneId: string, text: string) => Promise<MuxAck>;
   pasteBlock?: (paneId: string, text: string) => Promise<MuxAck>;
@@ -147,6 +152,11 @@ class StubAdapter implements MuxAdapter {
   createTab(request: MuxTabRequest) {
     this.note("createTab", request);
     return Promise.resolve(muxOk({ paneId: "%9", spaceId: "space", spaceLabel: "space", tabId: "tab", cwd: "/tmp" }));
+  }
+
+  splitPane(request: MuxSplitRequest) {
+    this.note("splitPane", request);
+    return Promise.resolve(muxOk({ paneId: "%10", spaceId: "space", spaceLabel: "space", tabId: "tab", cwd: "/tmp" }));
   }
 
   renameTab(tabId: string, label: string) {
@@ -356,15 +366,20 @@ describe("a decorator preserves the adapter's whole surface", () => {
     pasteText: true,
     pasteBlock: true,
     renameSpace: true,
+    moveSpace: true,
+    moveTab: true,
     listConversations: true,
     conversationItems: true,
     reopenConversation: true,
+    readPorts: true,
+    readClipboard: true,
     typeText: true,
     writeKeys: true,
     renamePane: true,
     closePane: true,
     setFocus: true,
     createTab: true,
+    splitPane: true,
     renameTab: true,
     closeTab: true,
     createSpace: true,
@@ -399,10 +414,14 @@ describe("a decorator preserves the adapter's whole surface", () => {
     stub.paneActions = () => undefined;
     stub.controlTurn = () => Promise.resolve({ kind: "ok", replayed: false });
     stub.foregroundProcesses = () => Promise.resolve(muxOk([]));
+    stub.readPorts = () => Promise.resolve(muxOk({ status: "ok" as const, ports: [] }));
+    stub.readClipboard = () => Promise.resolve(muxOk({ text: "", total: 0 }));
     stub.paneLabels = () => undefined;
     stub.pasteText = () => Promise.resolve(muxAck());
     stub.pasteBlock = () => Promise.resolve(muxAck());
     stub.renameSpace = () => Promise.resolve(muxAck());
+    stub.moveSpace = () => Promise.resolve(muxOk("moved" as const));
+    stub.moveTab = () => Promise.resolve(muxOk("keep" as const));
     stub.listConversations = () => Promise.resolve(muxOk({ items: [] }));
     stub.conversationItems = () => Promise.resolve(muxOk({ items: [], more: false }));
     stub.reopenConversation = () => Promise.resolve(muxOk({}));
@@ -474,6 +493,7 @@ describe("everything but capabilities and snapshot is a pass-through", () => {
     await decorated.closePane("%1");
     await decorated.setFocus("%1");
     await decorated.createTab({ spaceId: "space" });
+    await decorated.splitPane({ paneId: "%1", direction: "down" });
     await decorated.renameTab("tab", "label");
     await decorated.closeTab("tab");
     await decorated.createSpace({ cwd: "/tmp" });
@@ -488,6 +508,7 @@ describe("everything but capabilities and snapshot is a pass-through", () => {
       { method: "closePane", args: ["%1"] },
       { method: "setFocus", args: ["%1"] },
       { method: "createTab", args: [{ spaceId: "space" }] },
+      { method: "splitPane", args: [{ paneId: "%1", direction: "down" }] },
       { method: "renameTab", args: ["tab", "label"] },
       { method: "closeTab", args: ["tab"] },
       { method: "createSpace", args: [{ cwd: "/tmp" }] },

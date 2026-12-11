@@ -1,4 +1,4 @@
-import { AArrowDown, AArrowUp, ChevronDown, Type } from "lucide-react";
+import { Icon } from "@/components/icons/icon";
 
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -68,7 +68,7 @@ export function FontSettingsControl() {
     <Card className="gap-0 py-0">
       <div className="flex items-center justify-between gap-4 p-4">
         <div className="flex min-w-0 items-start gap-3">
-          <Type className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
+          <Icon name="font" className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
           <div className="min-w-0">
             <div className="font-medium">{t("settings.fonts.title")}</div>
             <p className="text-sm text-muted-foreground">{t("settings.fonts.description")}</p>
@@ -83,8 +83,10 @@ export function FontSettingsControl() {
           </label>
           {/* Same construction as LanguageControl's select, for the same reasons: the wrapper owns
               the border and the chevron, `appearance-none` removes the engine's own caret, and the
-              box is `shrink-0` so a long family name never resizes the row. */}
-          <div className="relative shrink-0">
+              box is `min-w-0` with a truncating select, so a long family name never resizes the
+              row, and on a narrow phone a long label shrinks the box and cuts the name with an
+              ellipsis instead of pushing it out of the card. */}
+          <div className="relative min-w-0">
             <select
               id="pref-font-family"
               value={prefs.fontFamily}
@@ -95,7 +97,7 @@ export function FontSettingsControl() {
                 const next = event.target.value;
                 if (isFontFamily(next)) setFontFamily(next);
               }}
-              className="min-h-11 appearance-none rounded-md border border-border/60 bg-background py-2 pl-3 pr-9 text-sm font-medium text-foreground"
+              className="min-h-11 max-w-full appearance-none truncate rounded-md border border-border/60 bg-background py-2 pl-3 pr-9 text-sm font-medium text-foreground"
             >
               {FONT_FAMILIES.map((family) => (
                 <option key={family} value={family}>
@@ -103,7 +105,8 @@ export function FontSettingsControl() {
                 </option>
               ))}
             </select>
-            <ChevronDown
+            <Icon
+              name="select-caret"
               aria-hidden="true"
               className="pointer-events-none absolute right-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
             />
@@ -111,7 +114,7 @@ export function FontSettingsControl() {
         </div>
 
         <div className="flex items-center justify-between gap-4 px-4 py-3">
-          <div className="text-sm font-medium">{t("settings.fonts.size")}</div>
+          <div className="text-sm font-medium">{t("settings.textSize.terminal")}</div>
           <div className="flex shrink-0 items-center gap-1">
             <Button
               variant="outline"
@@ -121,7 +124,7 @@ export function FontSettingsControl() {
               onClick={() => stepFontSize(-1)}
               aria-label={t("settings.display.textSize.decrease")}
             >
-              <AArrowDown className="size-4" />
+              <Icon name="text-smaller" className="size-4" />
             </Button>
             {/* Fixed width + tabular figures: the number must not resize its own slot as it steps,
                 or the two buttons beside it walk. */}
@@ -136,7 +139,7 @@ export function FontSettingsControl() {
               onClick={() => stepFontSize(1)}
               aria-label={t("settings.display.textSize.increase")}
             >
-              <AArrowUp className="size-4" />
+              <Icon name="text-larger" className="size-4" />
             </Button>
           </div>
         </div>
@@ -153,7 +156,7 @@ export function FontSettingsControl() {
             is worse than one that says so. */}
         <div className="flex items-start justify-between gap-4 px-4 py-3">
           <div className="min-w-0">
-            <div className="text-sm font-medium">{t("settings.fonts.draftSize")}</div>
+            <div className="text-sm font-medium">{t("settings.textSize.draft")}</div>
             <p className="mt-0.5 text-xs leading-snug text-muted-foreground">
               {t("settings.fonts.draftSize.hint")}
             </p>
@@ -167,7 +170,7 @@ export function FontSettingsControl() {
               onClick={() => stepDraftFontSize(-1)}
               aria-label={t("settings.fonts.draftSize.decrease")}
             >
-              <AArrowDown className="size-4" />
+              <Icon name="text-smaller" className="size-4" />
             </Button>
             <span className="w-8 text-center text-xs tabular-nums text-muted-foreground">
               {prefs.draftFontSize}
@@ -180,7 +183,7 @@ export function FontSettingsControl() {
               onClick={() => stepDraftFontSize(1)}
               aria-label={t("settings.fonts.draftSize.increase")}
             >
-              <AArrowUp className="size-4" />
+              <Icon name="text-larger" className="size-4" />
             </Button>
           </div>
         </div>

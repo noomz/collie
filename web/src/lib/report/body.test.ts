@@ -4,12 +4,14 @@ import type { SendReceiptRow } from "../surface/send";
 import { readReportContext } from "./context";
 import { asJsonObject, asJsonString, parseJson, type JsonObject } from "../json";
 import type { ReportDoctorRow } from "./context";
+import { silhouetteRowsOf, silhouetteSteps } from "./body";
+import type { ReportSilhouette } from "./context";
 import { CLIPBOARD_LINE, doctorLine, rowsCutLine, FIELD_IDS, fitLink, hasTyped, ISSUE_URL_MAX, issueLink, reportFields, reportText, searchLink, sendLine, signature, type ClientFacts, type ReportContext, type ReportInput } from "./body";
 import type { DialogTrouble } from "./store";
 
 // The bridge's answer as JSON, for the reader.
-const WIRE: JsonObject = { collie: "1.24.1+abc1234", line: "edge", os: "linux", arch: "x64", mux: "herdr", harness: "claude", screenable: true };
-const CONTEXT: ReportContext = { collie: "1.24.1+abc1234", line: "edge", os: "linux", arch: "x64", mux: "herdr", harness: "claude", screenable: true };
+const WIRE: JsonObject = { collie: "1.24.1+abc1234", line: "edge", os: "linux", arch: "x64", mux: "herdr", harness: "claude", harnessVersion: null, screenable: true };
+const CONTEXT: ReportContext = { collie: "1.24.1+abc1234", line: "edge", os: "linux", arch: "x64", mux: "herdr", harness: "claude", harnessVersion: null, screenable: true };
 const AT = Date.parse("2026-10-25T18:00:00Z");
 
 function row(n: number, extra: Partial<SendReceiptRow> = {}): SendReceiptRow {
@@ -51,6 +53,19 @@ describe("reportFields: local paths stay on the machine", () => {
   });
 });
 
+describe("reportFields: a refused code", () => {
+  it("a code_rejected send's report holds no screen row", () => {
+    // The bridge's detail for this reason is the agent's own error row, read off the screen.
+    const rejected = row(1, { reason: "code_rejected", detail: "Invalid code for marker-row-qz7", keys: ["text", "Enter"] });
+    const input: ReportInput = { ...BASE, sends: [rejected] };
+    const fields = reportFields(input);
+    const link = fitLink(fields);
+    const everything = [fields.title, fields.what, fields.sends, fields.setup, fields.screen, reportText(fields), link.url, decodeURIComponent(link.url)].join("\n");
+    expect(everything).not.toContain("marker-row-qz7");
+    expect(fields.sends).toContain("detail: The agent did not take the code.");
+  });
+});
+
 describe("reportFields: what a report holds by default", () => {
   it("names the trouble, the harness and version from the receipt, and the mux, in the title and the signature", () => {
     const fields = reportFields(BASE);
@@ -68,6 +83,12 @@ describe("reportFields: what a report holds by default", () => {
     );
     expect(reportText(fields)).not.toContain("deploy it now");
     expect(fields.screen).toBe("");
+  });
+
+  it("a send line carries the person's word as a technical token after queued, and none when there is none (M102 spec 01)", () => {
+    expect(sendLine(row(1, { queued: true, word: "arrived", outcome: "unknown", reason: "no_evidence" }), false)).toContain("saw=idle/none/empty  queued  word=arrived");
+    expect(sendLine(row(1, { word: "override" }), false)).toContain("saw=idle/none/empty  word=override");
+    expect(sendLine(row(1), false)).not.toContain("word=");
   });
 
   it("puts the setup in one JSON block: version, line, OS, mux, harness, version and profile", () => {
@@ -131,7 +152,7 @@ describe("the link", () => {
   it("a short report fits whole: nothing cut, the preview is the whole text", () => {
     const fields = reportFields(BASE);
     const link = fitLink(fields);
-    expect(link.cut).toEqual({ screen: "none", doctor: 0, sends: 0, note: false });
+    expect(link.cut).toEqual({ screen: "none", doctor: 0, silhouette: "none", sends: 0, note: false });
     expect(link.fields).toEqual(fields);
     expect(link.url.length).toBeLessThanOrEqual(ISSUE_URL_MAX);
   });
@@ -176,6 +197,70 @@ describe("the link", () => {
 
   it("the duplicate search looks for the signature line", () => {
     expect(decodeURIComponent(searchLink(BASE))).toBe('https://github.com/AltanS/collie/issues?q=is:issue "collie-sig: send/probe_failed/claude@2.1.291/herdr"');
+  });
+});
+
+describe("the menu sign of a refused send (issues 861, 863)", () => {
+  const refused = (extra: Partial<SendReceiptRow> = {}): SendReceiptRow => row(1, { outcome: "refused", reason: "menu_open", keys: [], saw: { turn: "idle", modal: "unreadable", composer: "unknown" }, ...extra });
+
+  it("a refused send with a menu sign prints sign=<kind>@<row>", () => {
+    const line = sendLine(refused({ menuSign: { kind: "hint", row: 17 } }), false);
+    expect(line).toContain("refused/menu_open");
+    expect(line).toContain("saw=idle/unreadable/unknown  sign=hint@17");
+    expect(sendLine(refused({ menuSign: { kind: "pointed-list", row: 3 }, queued: true, word: "override" }), false)).toContain("sign=pointed-list@3  queued  word=override");
+    expect(reportText(reportFields({ ...BASE, sends: [refused({ menuSign: { kind: "numbered", row: 9 } })] }))).toContain("sign=numbered@9");
+  });
+
+  it("a send with no menu sign prints no sign", () => {
+    expect(sendLine(refused(), false)).not.toContain("sign=");
+    expect(sendLine(row(1), false)).not.toContain("sign=");
+  });
+
+  it("the sign holds no screen text: kind and row only, and a receipt with rows or a stray kind prints none of it", () => {
+    const marker = "MARKER-SCREEN-TEXT-7f3a";
+    // A receipt the way a bridge could send it: rows beside the sign, and a kind that is no kind of ours.
+    const withRows = { ...refused({ menuSign: { kind: "yes-no", row: 5 } }), rows: [marker, `1. ${marker}`] };
+    // SAFETY: the test plays a bridge that sent a kind outside MENU_SIGN_KINDS; sendLine must print none of it.
+    const stray = refused({ menuSign: { kind: marker as never, row: 4 } });
+    const noIndex = refused({ menuSign: { kind: "hint", row: Number.NaN } });
+    const input: ReportInput = { ...BASE, sends: [stray, noIndex, withRows] };
+    const fields = reportFields(input);
+    const everything = [fields.title, fields.what, fields.sends, fields.setup, reportText(fields), issueLink(fields), decodeURIComponent(issueLink(fields)), searchLink(input)].join("\n");
+    expect(everything).not.toContain(marker);
+    expect(fields.sends).toContain("sign=yes-no@5");
+    expect(fields.sends.match(/sign=/gu)).toHaveLength(1);
+  });
+
+  it("the longest report still fits the link, and the cut order is the same with signs", () => {
+    const signs = (n: number) => refused({ requestId: `rep-${String(n).padStart(6, "0")}`, at: AT + n * 1000, detail: "d".repeat(240), menuSign: { kind: "pointed-list", row: 23 } });
+    const doctor: readonly ReportDoctorRow[] = [
+      { check: "sends-claude", status: "warn", detail: "s".repeat(150), harness: "claude" },
+      { check: "holds-claude", status: "warn", detail: "h".repeat(150), harness: "claude" },
+      { check: "screen-claude", status: "warn", detail: "c".repeat(150), harness: "claude" },
+    ];
+    const sends = Array.from({ length: 10 }, (_, i) => signs(i + 1)).toReversed();
+    const plain = sends.map(({ menuSign: _sign, ...rest }) => rest);
+    const input = (list: readonly SendReceiptRow[]): ReportInput => ({ ...BASE, sends: list, context: { ...CONTEXT, doctor }, screen: "z".repeat(5000), note: "n".repeat(600) });
+    // The stage a link reached: the screen goes first, then the doctor rows, then the sends, then the note.
+    const stage = (link: ReturnType<typeof fitLink>): number => (link.cut.note ? 4 : link.cut.sends > 0 ? 3 : link.cut.doctor > 0 ? 2 : link.cut.screen !== "none" ? 1 : 0);
+    for (const list of [sends, plain]) {
+      const full = reportFields(input(list));
+      const whole = fitLink(full);
+      expect(whole.clipboard).toBe(false);
+      expect(whole.url.length).toBeLessThanOrEqual(ISSUE_URL_MAX);
+      expect(whole.fields.sends.split("\n").at(-1)).toBe(signature(input(list)));
+      let last = 0;
+      for (let max = ISSUE_URL_MAX; max > 400; max -= 50) {
+        const link = fitLink(full, max);
+        if (link.clipboard) break;
+        expect(link.url.length).toBeLessThanOrEqual(max);
+        expect(stage(link)).toBeGreaterThanOrEqual(last);
+        last = stage(link);
+      }
+      expect(last).toBe(4);
+    }
+    // A sign costs a few bytes a line: `  sign=pointed-list@23`.
+    expect(sendLine(signs(1), false).length - sendLine(plain[0]!, false).length).toBe("  sign=pointed-list@23".length);
   });
 });
 
@@ -401,5 +486,88 @@ describe("the doctor rows in the setup block (M71 spec 05)", () => {
     const { doctor: _all, ...whole } = setupOf(full);
     expect(rest).toEqual(whole);
     expect(kept(full)).toHaveLength(DOCTOR.length);
+  });
+});
+
+// ── The screen's shape (amendment 2026-11-25) ────────────────────────────────
+
+/** A shape as the bridge answers it: four sizes, each packed (a stand-in string here) with its blanked rows. */
+function silhouette(packedLength: number): ReportSilhouette {
+  const variant = (rows: number) => ({ rows, total: 40, hash: "0123456789abcdef", packed: "Q".repeat(Math.round((packedLength * rows) / 40)), text: Array.from({ length: rows }, () => "│ aaaa 0 │") });
+  return {
+    at: "refusal",
+    cols: 120,
+    variants: [variant(40), variant(30), variant(20), variant(10)],
+    reader: { src: "styled", profile: "claude", status: "verified", range: "2.1.0 - 2.1.*", version: "2.1.300", frame: { top: 30, prompt: 31, bottom: 33 }, placeholder: false, cues: [{ kind: "pointer-row", row: 35 }], strength: "strong", sign: { kind: "pointer", row: 35 } },
+  };
+}
+
+describe("reportFields: the screen's shape", () => {
+  it("carries the header, the reader line of codes and the packed body in the form field shape", () => {
+    const input: ReportInput = { ...BASE, silhouette: silhouette(400) };
+    const fields = reportFields(input);
+    const [header, reader, packed] = fields.silhouette.split("\n");
+    expect(header).toBe("shape1 cols=120 rows=40/40 at=refusal h=0123456789abcdef");
+    expect(reader).toBe("reader: src=styled profile=claude status=verified range=2.1.0-2.1.* version=2.1.300 frame=30,31,33 placeholder=no cues=pointer-row@35 strength=strong sign=pointer@35");
+    expect(packed).toBe("Q".repeat(400));
+    expect(query(issueLink(fields)).get(FIELD_IDS.silhouette)).toBe(fields.silhouette);
+    expect(reportText(fields)).toContain(`### The screen's shape\n\n${fields.silhouette}`);
+  });
+
+  it("a reader line word that is no code prints a dash, so a bridge cannot put text into it", () => {
+    const loud = silhouette(10);
+    const input: ReportInput = { ...BASE, silhouette: { ...loud, reader: { ...loud.reader, profile: "a person's words here", version: "x y" } } };
+    expect(reportFields(input).silhouette.split("\n")[1]).toContain("profile=- status=verified range=2.1.0-2.1.* version=- ");
+  });
+
+  it("is absent when the switch is off", () => {
+    expect(reportFields({ ...BASE, silhouette: null }).silhouette).toBe("");
+    expect(query(issueLink(reportFields(BASE))).has(FIELD_IDS.silhouette)).toBe(false);
+  });
+
+  it("the longest report with a 40-row capture at 184 columns fits the link uncut", () => {
+    // 1600 packed characters is above the largest packed capture measured (1564, a 119-column omp screen).
+    const doctor: ReportDoctorRow[] = [
+      { check: "sends-claude", status: "warn", detail: "3 refused (probe_failed 3)", harness: "claude" },
+      { check: "holds-claude", status: "ok", detail: "no hold open", harness: "claude" },
+      { check: "screen-claude", status: "ok", detail: "the screen reads", harness: "claude" },
+    ];
+    const input: ReportInput = { ...BASE, context: { ...CONTEXT, doctor }, silhouette: silhouette(1600) };
+    const fields = reportFields(input);
+    const link = fitLink(fields, ISSUE_URL_MAX, silhouetteSteps(input));
+    expect(link.cut).toEqual({ screen: "none", doctor: 0, silhouette: "none", sends: 0, note: false });
+  });
+
+  it("is cut after the screen and the doctor rows and before the sends: smaller sizes first, then its reader line alone", () => {
+    const doctor: ReportDoctorRow[] = [{ check: "sends-claude", status: "warn", detail: "s".repeat(150), harness: "claude" }];
+    const input: ReportInput = { ...BASE, context: { ...CONTEXT, doctor }, screen: Array.from({ length: 40 }, (_, i) => `row ${String(i)} ${"w".repeat(60)}`).join("\n"), silhouette: silhouette(4000) };
+    const fields = reportFields(input);
+    const link = fitLink(fields, ISSUE_URL_MAX, silhouetteSteps(input));
+    expect(link.cut.screen).toBe("all");
+    expect(link.cut.doctor).toBe(1);
+    expect(link.cut.silhouette).toBe("part");
+    expect(link.cut.sends).toBe(0);
+    // The rows near the box stay: a smaller size keeps the bottom rows.
+    expect(silhouetteRowsOf(link.fields.silhouette)).toBeLessThan(40);
+    expect(silhouetteRowsOf(link.fields.silhouette)).toBeGreaterThan(0);
+
+    const huge: ReportInput = { ...input, silhouette: silhouette(40000) };
+    const cut = fitLink(reportFields(huge), ISSUE_URL_MAX, silhouetteSteps(huge));
+    expect(cut.cut.silhouette).toBe("all");
+    expect(cut.fields.silhouette.startsWith("reader: ")).toBe(true);
+    expect(cut.cut.sends).toBe(0);
+  });
+});
+
+describe("sendLine: the receipt facts that hold no text", () => {
+  it("prints cap, draftSeen, textAlreadyTyped and late when the row has them, and never the text length or the rows hash", () => {
+    const withFacts = row(1, { cap: { count: 3, limit: 3, harness: "claude", version: "2.1.291" }, draftSeen: true, textAlreadyTyped: true, late: "returned" });
+    const line = sendLine(withFacts, false);
+    expect(line).toContain("cap=3/3");
+    expect(line).toContain("draftSeen");
+    expect(line).toContain("textAlreadyTyped");
+    expect(line).toContain("late=returned");
+    expect(line).not.toContain("textLength");
+    expect(line).not.toContain("rowsHash");
   });
 });

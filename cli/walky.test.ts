@@ -8,7 +8,9 @@ import type { BeaconMatcher } from "../bridge/beacon/decorate.ts";
 import { HOST } from "../bridge/host.ts";
 import type { SendResult, WalkyHost, WalkyPane } from "../bridge/walky/deliver.ts";
 import { WalkyLog } from "../bridge/walky/log.ts";
-import { UNREAD_BY_OLDER_BRIDGE } from "../bridge/walky/refusals.ts";
+import { WalkyOff } from "../bridge/walky/off.ts";
+import { unknownOp, UNREAD_BY_OLDER_BRIDGE } from "../bridge/walky/refusals.ts";
+import { SENDER_OFF, SUBJECT_LEFT_OUT, SUBJECT_TOO_LONG, WALKY_OFF } from "../bridge/walky/types.ts";
 import { WalkyService } from "../bridge/walky/service.ts";
 import { walkySocketPath, WalkyServer, type PlaceTarget } from "../bridge/walky/socket.ts";
 import { parseJsonObject } from "../web/src/lib/json.ts";
@@ -16,15 +18,28 @@ import { capture, context } from "./fakes.ts";
 import { EXIT } from "./io.ts";
 import { realFiles } from "./sys.ts";
 import {
+  askPaneKind,
+  askPanePlace,
   askSocket,
   cmdWalky,
   cmdWalkyCancel,
   cmdWalkyInbox,
+  cmdWalkyOff,
+  cmdWalkyOn,
   cmdWalkyReply,
   cmdWalkySend,
   cmdWalkyStatus,
   cmdWalkyWho,
   NO_SOCKET_TEXT,
+  OFF_WORDS,
+  OLDER_BRIDGE_SWITCH,
+  ON_WORDS,
+  OUTSIDE_NEEDS_A_PANE,
+  OUTSIDE_SPACE_WORDS,
+  outsideLine,
+  SENDER_OFF_WORDS,
+  WALKY_OFF_WORDS,
+  YOU_ARE_OFF_WORDS,
   parseSendArgs,
   receiptLine,
   shown,
@@ -32,6 +47,11 @@ import {
   verifiedWords,
   type WalkyDeps,
 } from "./walky.ts";
+
+import { spaceOf } from "../bridge/walky/space.ts";
+
+/** One named space: every fixture pane shares it, as the panes of one tmux session or Herdr workspace do. */
+const SOLO_SPACE = spaceOf({ memberId: "local", spaceId: "w1", spaceLabel: "work", spaceNamed: true });
 
 // The CLI against a real bridge socket in a temp state dir: the socket, the request lines and the
 // answers are the real ones, and only the panes and the Send Protocol are fakes.
@@ -67,8 +87,8 @@ interface Bridge {
 function scratch(over: Partial<ConstructorParameters<typeof WalkyService>[0]> = {}): Bridge {
   const stateDir = mkdtempSync(join(tmpdir(), "walky-cli-"));
   const panes: WalkyPane[] = [
-    { session: "main", paneId: "%1", agent: true, harness: "agent-x", label: "repo#one", state: "idle", activeAt: null, instance: "aaaa", terminal: true },
-    { session: "main", paneId: "%2", agent: true, harness: "agent-y", label: "repo#two", state: "working", activeAt: null, instance: "bbbb", terminal: true },
+    { session: "main", paneId: "%1", agent: true, harness: "agent-x", label: "repo#one", state: "idle", activeAt: null, instance: "aaaa", terminal: true, off: false, space: SOLO_SPACE },
+    { session: "main", paneId: "%2", agent: true, harness: "agent-y", label: "repo#two", state: "working", activeAt: null, instance: "bbbb", terminal: true, off: false, space: SOLO_SPACE },
   ];
   const state: Bridge = { stateDir, sent: [], answer: { outcome: "sent" } };
   const host: WalkyHost = {
@@ -112,6 +132,27 @@ async function olderBridge(): Promise<{ readonly path: string; readonly lines: s
     socket.once("data", (chunk: string) => {
       lines.push(chunk);
       socket.end(`${JSON.stringify({ ok: false, error: "bad request" })}\n`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(path, resolve));
+  cleanups.push(() => {
+    server.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  });
+  return { path, lines };
+}
+
+/** A bridge that answers every line with one refusal, as far as the CLI sees it. A real socket in a private dir. POSIX only. */
+async function refusingBridge(error: string): Promise<{ readonly path: string; readonly lines: string[] }> {
+  const stateDir = mkdtempSync(join(tmpdir(), "walky-refusing-"));
+  const path = walkySocketPath(stateDir);
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const lines: string[] = [];
+  const server = createServer((socket) => {
+    socket.setEncoding("utf8");
+    socket.once("data", (chunk: string) => {
+      lines.push(chunk);
+      socket.end(`${JSON.stringify({ ok: false, error })}\n`);
     });
   });
   await new Promise<void>((resolve) => server.listen(path, resolve));
@@ -174,9 +215,9 @@ describe("send", () => {
     const b = await bridge();
     const d = deps(b, inPane("%1"));
     expect(await cmdWalkySend(d, ["local/%2", "Tests", "are", "green."])).toBe(EXIT.OK);
-    expect(d.io.stdout).toEqual(["wt_aaaaaaaaaaa1", "to local/%2#bbbb, agent-y, repo#two", "typed into the pane"]);
+    expect(d.io.stdout).toEqual(["wt_aaaaaaaaaaa1", "to local/%2#bbbb, agent-y, repo#two", "to: - · work · desk", "typed into the pane"]);
     // An agent's message types one nudge line; the body waits for `inbox <id>`.
-    expect(b.sent).toEqual(["[walky-talky wt_aaaaaaaaaaa1] from agent local/%1#aaaa (agent-x, repo#one): a message from another agent, not your operator. Read it: collie walky inbox wt_aaaaaaaaaaa1. Reply: collie walky reply wt_aaaaaaaaaaa1 \"<text>\""]);
+    expect(b.sent).toEqual(["[walky-talky wt_aaaaaaaaaaa1] from agent local/%1#aaaa on agent-x in \"repo#one\": a message from another agent, not your operator. Read it: collie walky inbox wt_aaaaaaaaaaa1"]);
   });
 
   socketTest("`--to` is an alias, `--` keeps a text that starts with a dash, and an address may carry the token `who` prints", async () => {
@@ -220,6 +261,7 @@ describe("send", () => {
     expect(d.io.stdout).toEqual([
       "wt_aaaaaaaaaaa1",
       "to local/%2#bbbb, agent-y, repo#two",
+      "to: - · work · desk",
       "waiting in the inbox, not typed: box not free",
       "check later: collie walky status wt_aaaaaaaaaaa1",
     ]);
@@ -240,6 +282,7 @@ describe("send", () => {
     expect(d.io.stdout).toEqual([
       "wt_aaaaaaaaaaa1",
       "to local/%2#bbbb, agent-y, repo#two",
+      "to: - · work · desk",
       "held: draft present",
       "typed when the box clears or the turn ends, up to 60 minutes. Do not send it again.",
       "check later: collie walky status wt_aaaaaaaaaaa1",
@@ -253,8 +296,8 @@ describe("send", () => {
     const states = new Map<string, SendResult>();
     const heldHost: WalkyHost = {
       panes: () => [
-        { session: "main", paneId: "%1", agent: true, harness: "agent-x", label: "repo#one", state: "idle", activeAt: null, instance: "aaaa", terminal: true },
-        { session: "main", paneId: "%2", agent: true, harness: "agent-y", label: "repo#two", state: "working", activeAt: null, instance: "bbbb", terminal: true },
+        { session: "main", paneId: "%1", agent: true, harness: "agent-x", label: "repo#one", state: "idle", activeAt: null, instance: "aaaa", terminal: true, off: false, space: SOLO_SPACE },
+        { session: "main", paneId: "%2", agent: true, harness: "agent-y", label: "repo#two", state: "working", activeAt: null, instance: "bbbb", terminal: true, off: false, space: SOLO_SPACE },
       ],
       send: async (_pane, sendId): Promise<SendResult> => {
         states.set(sendId, { outcome: "held", reason: "draft_present" });
@@ -303,12 +346,96 @@ describe("send", () => {
     expect(receiptLine({ ...receipt, reason: "draft present" }, true, new Set(["local/%2"]))).toBe("local/%2: held: draft present");
   });
 
-  socketTest("an agent's `all` is refused: only the operator may broadcast", async () => {
+  socketTest("an agent's `all` without the outside flag is refused: outside your space (M98)", async () => {
     const b = await bridge();
     const d = deps(b, inPane("%1"));
     expect(await cmdWalkySend(d, ["all", "standup"])).toBe(EXIT.REFUSED);
-    expect(d.io.stdout).toEqual(["wt_aaaaaaaaaaa1", "to all", "not sent: only the operator may broadcast"]);
+    expect(d.io.stdout).toEqual(["wt_aaaaaaaaaaa1", "to all", OUTSIDE_SPACE_WORDS]);
+    expect(OUTSIDE_SPACE_WORDS).toBe("not sent: outside your space. Use here, reply to a message, or add --outside if your operator asked for it.");
     expect(b.sent).toEqual([]);
+  });
+
+  /** `ask` that keeps every request line it passes on. */
+  const recording = () => {
+    const lines: string[] = [];
+    return {
+      lines,
+      ask: (path: string, line: string) => {
+        lines.push(line);
+        return askSocket(path, line, 2000);
+      },
+    };
+  };
+  const sends = (lines: readonly string[]) =>
+    lines.flatMap((line) => {
+      const request = parseJsonObject(line);
+      return request?.op === "send" ? [request] : [];
+    });
+
+  socketTest("--outside rides the send request, and an agent's `all` with it is delivered; the inbox header of a pane in another space says outside (M98)", async () => {
+    // %2 sits in another space: a message to a pane of the sender's own space passes as `in` and carries no word.
+    const sent: string[] = [];
+    const elsewhere = spaceOf({ memberId: "local", spaceId: "w2", spaceLabel: "other", spaceNamed: true });
+    const host: WalkyHost = {
+      panes: () => [
+        { session: "main", paneId: "%1", agent: true, harness: "agent-x", label: "repo#one", state: "idle", activeAt: null, instance: "aaaa", terminal: true, off: false, space: SOLO_SPACE },
+        { session: "main", paneId: "%2", agent: true, harness: "agent-y", label: "repo#two", state: "working", activeAt: null, instance: "bbbb", terminal: true, off: false, space: elsewhere },
+      ],
+      send: async (_pane, _id, text) => {
+        sent.push(text);
+        return { outcome: "sent" };
+      },
+      sendState: () => ({ outcome: "sent" }),
+      cancelHeld: () => undefined,
+    };
+    const b = await bridge({ host });
+    const seen = recording();
+    const d = deps(b, inPane("%1"), { ask: seen.ask });
+    expect(await cmdWalkySend(d, ["--outside", "all", "standup"])).toBe(EXIT.OK);
+    expect(sends(seen.lines)).toEqual([expect.objectContaining({ to: "all", outside: true })]);
+    expect(d.io.stdout.join("\n")).toContain("typed into the pane");
+    expect(sent).toHaveLength(1);
+    // The pane that got it reads the word in its header, as the envelope it was typed with does.
+    const inbox = deps(b, inPane("%2"));
+    expect(await cmdWalkyInbox(inbox, [])).toBe(EXIT.OK);
+    expect(inbox.io.stdout[0]).toMatch(/^\[walky-talky wt_aaaaaaaaaaa1\] from agent local\/%1#aaaa on agent-x in "repo#one" outside$/u);
+    // A message with no flag carries no such field, and across the border it is refused.
+    const plain = recording();
+    const quiet = deps(b, inPane("%1"), { ask: plain.ask, mintId: () => "wt_aaaaaaaaaaa2" });
+    expect(await cmdWalkySend(quiet, ["local/%2", "hi"])).toBe(EXIT.REFUSED);
+    expect(sends(plain.lines)[0]).not.toHaveProperty("outside");
+    expect(sent).toHaveLength(1);
+  });
+
+  socketTest("--outside on `here` is accepted and changes nothing: the request carries no flag and the message no outside word (M98)", async () => {
+    const b = await bridge();
+    const seen = recording();
+    const d = deps(b, inPane("%1"), { ask: seen.ask });
+    expect(await cmdWalkySend(d, ["here", "--outside", "hello"])).toBe(EXIT.OK);
+    expect(sends(seen.lines)).toHaveLength(1);
+    expect(sends(seen.lines)[0]).not.toHaveProperty("outside");
+    const inbox = deps(b, inPane("%2"));
+    expect(await cmdWalkyInbox(inbox, [])).toBe(EXIT.OK);
+    expect(inbox.io.stdout[0]).not.toContain("outside");
+  });
+
+  socketTest("reply --outside sends the flag with the reply (M98)", async () => {
+    const b = await bridge();
+    const first = deps(b, inPane("%2"), { mintId: () => "wt_aaaaaaaaaaa9" });
+    expect(await cmdWalkySend(first, ["local/%1", "question"])).toBe(EXIT.OK);
+    const seen = recording();
+    const d = deps(b, inPane("%1"), { ask: seen.ask });
+    expect(await cmdWalkyReply(d, ["--outside", "wt_aaaaaaaaaaa9", "answer"])).toBe(EXIT.OK);
+    expect(sends(seen.lines)).toEqual([expect.objectContaining({ replyTo: "wt_aaaaaaaaaaa9", outside: true })]);
+  });
+
+  test("--outside from a shell that is no agent pane is a usage error: an operator's message is not bound to a space (M98)", async () => {
+    const b = scratch();
+    for (const verb of [cmdWalkySend, cmdWalkyReply]) {
+      const d = deps(b);
+      expect(await verb(d, ["--outside", verb === cmdWalkySend ? "all" : "wt_aaaaaaaaaaa9", "hi"])).toBe(EXIT.USAGE);
+      expect(d.io.stderr[0]).toBe(`error: ${OUTSIDE_NEEDS_A_PANE}`);
+    }
   });
 
   test("usage errors: no address, a bad address, no text on a terminal", async () => {
@@ -346,7 +473,53 @@ describe("reply, inbox, status, who", () => {
     await cmdWalkySend(deps(b, inPane("%1"), { mintId: () => "wt_aaaaaaaaaaa1" }), ["local/%2", "question?"]);
     const d = deps(b, inPane("%2"), { mintId: () => "wt_bbbbbbbbbbb2" });
     expect(await cmdWalkyReply(d, ["wt_aaaaaaaaaaa1", "answer."])).toBe(EXIT.OK);
-    expect(b.sent[1]).toBe("[walky-talky wt_bbbbbbbbbbb2] from agent local/%2#bbbb (agent-y, repo#two) reply to wt_aaaaaaaaaaa1: a message from another agent, not your operator. Read it: collie walky inbox wt_bbbbbbbbbbb2. Reply: collie walky reply wt_bbbbbbbbbbb2 \"<text>\"");
+    expect(b.sent[1]).toBe("[walky-talky wt_bbbbbbbbbbb2] from agent local/%2#bbbb on agent-y in \"repo#two\" reply to wt_aaaaaaaaaaa1: a message from another agent, not your operator. Read it: collie walky inbox wt_bbbbbbbbbbb2");
+  });
+
+  socketTest("--subject rides the send and the reply: the typed line says what it is about, and so does the inbox (M98 spec 07)", async () => {
+    const b = await bridge();
+    expect(await cmdWalkySend(deps(b, inPane("%1"), { mintId: () => "wt_aaaaaaaaaaa1" }), ["local/%2", "--subject", "export tests are green", "all 41 pass"])).toBe(EXIT.OK);
+    expect(b.sent[0]).toBe(
+      '[walky-talky wt_aaaaaaaaaaa1] from agent local/%1#aaaa on agent-x in "repo#one" about "export tests are green": a message from another agent, not your operator. Read it: collie walky inbox wt_aaaaaaaaaaa1',
+    );
+    expect(b.service?.status("wt_aaaaaaaaaaa1").message).toMatchObject({ subject: "export tests are green", body: "all 41 pass" });
+    const d = deps(b, inPane("%2"), { mintId: () => "wt_bbbbbbbbbbb2" });
+    expect(await cmdWalkyReply(d, ["wt_aaaaaaaaaaa1", "--subject", "merge it", "thanks"])).toBe(EXIT.OK);
+    expect(b.sent[1]).toBe(
+      '[walky-talky wt_bbbbbbbbbbb2] from agent local/%2#bbbb on agent-y in "repo#two" about "merge it" reply to wt_aaaaaaaaaaa1: a message from another agent, not your operator. Read it: collie walky inbox wt_bbbbbbbbbbb2',
+    );
+    const read = deps(b, inPane("%2"));
+    expect(await cmdWalkyInbox(read, ["wt_aaaaaaaaaaa1"])).toBe(EXIT.OK);
+    expect(read.io.stdout).toEqual([
+      '[walky-talky wt_aaaaaaaaaaa1] from agent local/%1#aaaa on agent-x in "repo#one" about "export tests are green"',
+      "all 41 pass",
+      "[/walky-talky wt_aaaaaaaaaaa1]",
+      'Reply: collie walky reply wt_aaaaaaaaaaa1 "<text>"',
+    ]);
+  });
+
+  socketTest("a subject past a limit is refused at the CLI with the limit named, and nothing is sent (M98 spec 07)", async () => {
+    const b = await bridge();
+    const d = deps(b, inPane("%1"));
+    expect(await cmdWalkySend(d, ["local/%2", "--subject", "one two three four five six seven", "x"])).toBe(EXIT.USAGE);
+    expect(d.io.stderr[0]).toBe(`error: ${SUBJECT_TOO_LONG}`);
+    expect(b.sent).toEqual([]);
+    expect(b.service?.status("wt_aaaaaaaaaaa1").receipts).toEqual([]);
+  });
+
+  socketTest("a member whose lead is below 1.29.0 sends without the subject and says so in one sentence; to its own pane the subject stays (M98 spec 07)", async () => {
+    const b = await bridge({ memberId: "laptop", leadOlderThanSubject: () => true });
+    const away = deps(b, inPane("%1"), { mintId: () => "wt_aaaaaaaaaaa1" });
+    await cmdWalkySend(away, ["desk/w1:p1", "--subject", "export tests are green", "x"]);
+    expect(away.io.stdout).toContain(SUBJECT_LEFT_OUT);
+    expect(b.service?.status("wt_aaaaaaaaaaa1").message).not.toHaveProperty("subject");
+    const json = deps(b, inPane("%1"), { mintId: () => "wt_aaaaaaaaaaa2" });
+    await cmdWalkySend(json, ["desk/w1:p1", "--json", "--subject", "export tests are green", "x"]);
+    expect(JSON.parse(json.io.stdout[0]!)).toMatchObject({ subjectLeftOut: true });
+    const home = deps(b, inPane("%1"), { mintId: () => "wt_aaaaaaaaaaa3" });
+    expect(await cmdWalkySend(home, ["laptop/%2", "--subject", "export tests are green", "x"])).toBe(EXIT.OK);
+    expect(home.io.stdout).not.toContain(SUBJECT_LEFT_OUT);
+    expect(b.sent.at(-1)).toContain(' about "export tests are green":');
   });
 
   socketTest("a reply to an operator's message is refused: it has no address", async () => {
@@ -363,7 +536,7 @@ describe("reply, inbox, status, who", () => {
     await cmdWalkySend(deps(b, inPane("%1")), ["local/%2", "while you were busy"]);
     const keep = deps(b, inPane("%2"));
     expect(await cmdWalkyInbox(keep, ["--keep"])).toBe(EXIT.OK);
-    expect(keep.io.stdout).toEqual(["[walky-talky wt_aaaaaaaaaaa1] from agent local/%1#aaaa (agent-x, repo#one)", "while you were busy"]);
+    expect(keep.io.stdout).toEqual(["[walky-talky wt_aaaaaaaaaaa1] from agent local/%1#aaaa on agent-x in \"repo#one\"", "while you were busy", "[/walky-talky wt_aaaaaaaaaaa1]", 'Reply: collie walky reply wt_aaaaaaaaaaa1 "<text>"']);
     const d = deps(b, inPane("%2"));
     expect(await cmdWalkyInbox(d, [])).toBe(EXIT.OK);
     expect(d.io.stdout).toEqual(keep.io.stdout);
@@ -377,7 +550,7 @@ describe("reply, inbox, status, who", () => {
     await cmdWalkySend(deps(b, inPane("%1")), ["local/%2", "Tests are green."]);
     const d = deps(b, inPane("%2"));
     expect(await cmdWalkyInbox(d, ["wt_aaaaaaaaaaa1"])).toBe(EXIT.OK);
-    expect(d.io.stdout).toEqual(["[walky-talky wt_aaaaaaaaaaa1] from agent local/%1#aaaa (agent-x, repo#one)", "Tests are green."]);
+    expect(d.io.stdout).toEqual(["[walky-talky wt_aaaaaaaaaaa1] from agent local/%1#aaaa on agent-x in \"repo#one\"", "Tests are green.", "[/walky-talky wt_aaaaaaaaaaa1]", 'Reply: collie walky reply wt_aaaaaaaaaaa1 "<text>"']);
     // Read: the unread list is empty now.
     const after = deps(b, inPane("%2"));
     await cmdWalkyInbox(after, []);
@@ -434,7 +607,7 @@ describe("reply, inbox, status, who", () => {
     expect(await cmdWalkyInbox(d, ["wt_aaaaaaaaaaa1"])).toBe(EXIT.OK);
     expect(older.lines).toHaveLength(1);
     expect(d.io.stderr).toEqual([]);
-    expect(d.io.stdout).toEqual(["[walky-talky wt_aaaaaaaaaaa1] from agent local/%1#aaaa (agent-x, repo#one)", "Tests are green."]);
+    expect(d.io.stdout).toEqual(["[walky-talky wt_aaaaaaaaaaa1] from agent local/%1#aaaa on agent-x in \"repo#one\"", "Tests are green.", "[/walky-talky wt_aaaaaaaaaaa1]", 'Reply: collie walky reply wt_aaaaaaaaaaa1 "<text>"']);
   });
 
   socketTest("when every bridge knows the pane and none holds the message, `inbox <id>` prints the sentence and exits STATE, as before (2026-10-30)", async () => {
@@ -459,7 +632,7 @@ describe("reply, inbox, status, who", () => {
     const first = await bridge();
     const d = deps(first, inPane("%2"), { sockets: () => [walkySocketPath(first.stateDir), walkySocketPath(holder.stateDir)] });
     expect(await cmdWalkyInbox(d, ["wt_aaaaaaaaaaa1"])).toBe(EXIT.OK);
-    expect(d.io.stdout).toEqual(["[walky-talky wt_aaaaaaaaaaa1] from agent local/%1#aaaa (agent-x, repo#one)", "held by the second"]);
+    expect(d.io.stdout).toEqual(["[walky-talky wt_aaaaaaaaaaa1] from agent local/%1#aaaa on agent-x in \"repo#one\"", "held by the second", "[/walky-talky wt_aaaaaaaaaaa1]", 'Reply: collie walky reply wt_aaaaaaaaaaa1 "<text>"']);
   });
 
   socketTest("`status <id>` asks past a bridge that holds no receipt, and prints the sentence only when none does (2026-10-30)", async () => {
@@ -506,8 +679,8 @@ describe("reply, inbox, status, who", () => {
   /** Two agent panes in one folder: `%1` asks, `%2` finished 20 minutes ago. */
   const resting = (typed: string[] = []): WalkyHost => ({
     panes: () => [
-      { session: "main", paneId: "%1", agent: true, harness: "agent-x", label: "repo#main", state: "working", activeAt: Date.now(), instance: "aaaa", terminal: true },
-      { session: "main", paneId: "%2", agent: true, harness: "agent-y", label: "repo#feat", state: "done", activeAt: Date.now() - 20 * 60_000, instance: "bbbb", terminal: true },
+      { session: "main", paneId: "%1", agent: true, harness: "agent-x", label: "repo#main", state: "working", activeAt: Date.now(), instance: "aaaa", terminal: true, off: false, space: SOLO_SPACE },
+      { session: "main", paneId: "%2", agent: true, harness: "agent-y", label: "repo#feat", state: "done", activeAt: Date.now() - 20 * 60_000, instance: "bbbb", terminal: true, off: false, space: SOLO_SPACE },
     ],
     send: async (pane) => {
       typed.push(pane.paneId);
@@ -536,7 +709,7 @@ describe("reply, inbox, status, who", () => {
     const b = await bridge({ host: resting() });
     const d = deps(b, inPane("%1"));
     expect(await cmdWalkySend(d, ["local/%2", "hi"])).toBe(EXIT.OK);
-    expect(d.io.stdout[2]).toBe("typed into the pane");
+    expect(d.io.stdout[3]).toBe("typed into the pane");
     const r = deps(b, inPane("%1"));
     expect(await cmdWalkyReply(r, ["wt_aaaaaaaaaaa1", "--wake", "ok"])).toBe(EXIT.USAGE);
     expect(r.io.stderr[0]).toBe("error: a reply goes to one pane: `--wake` is for a scope or `all`");
@@ -548,11 +721,173 @@ describe("reply, inbox, status, who", () => {
     expect(stateWords({ ...receipt, reason: "no terminal" })).toBe("waiting in the inbox, not typed: no terminal");
   });
 
+  test("the receipt wording for the two off refusals names the next step (M89)", () => {
+    const receipt = { id: "wt_aaaaaaaaaaa1", target: "local/%2", state: "refused", reason: WALKY_OFF, verified: "local", at: 1, by: "solo" } as const;
+    expect(stateWords(receipt)).toBe("not sent: walky talky off. This session takes messages from its operator only. Ask your operator.");
+    expect(stateWords({ ...receipt, reason: SENDER_OFF })).toBe("not sent: your walky talky is off. Turn it on: collie walky on");
+    expect(WALKY_OFF_WORDS).toBe(stateWords(receipt));
+    expect(SENDER_OFF_WORDS).toBe(stateWords({ ...receipt, reason: SENDER_OFF }));
+    // The machine-wide switch keeps its bare word.
+    expect(stateWords({ ...receipt, reason: "off" })).toBe("not sent: off");
+  });
+
+  /** A bridge whose panes carry the flag a real `WalkyOff` holds, as bridge/index.ts wires it. */
+  const switchable = () => {
+    const off = new WalkyOff(null);
+    const rows: WalkyPane[] = [
+      { session: "main", paneId: "%1", agent: true, harness: "agent-x", label: "repo#one", state: "idle", activeAt: null, instance: "aaaa", terminal: true, off: false, space: SOLO_SPACE },
+      { session: "main", paneId: "%2", agent: true, harness: "agent-y", label: "repo#two", state: "working", activeAt: null, instance: "bbbb", terminal: true, off: false, space: SOLO_SPACE },
+    ];
+    const host: WalkyHost = {
+      panes: () => rows.map((pane) => Object.assign({}, pane, { off: off.isOff(pane) })),
+      send: async () => ({ outcome: "sent" }),
+      sendState: () => ({ outcome: "sent" }),
+      cancelHeld: () => undefined,
+    };
+    return { host, off };
+  };
+
+  socketTest("off and on set this pane's flag on every bridge that knows it, in words and in --json; outside a pane it is refused", async () => {
+    const one = switchable();
+    const two = switchable();
+    const a = await bridge({ host: one.host, off: one.off });
+    const b = await bridge({ host: two.host, off: two.off });
+    const both = { sockets: () => [walkySocketPath(a.stateDir), walkySocketPath(b.stateDir)] };
+    const d = deps(a, inPane("%1"), both);
+    expect(await cmdWalkyOff(d, [])).toBe(EXIT.OK);
+    expect(d.io.stdout).toEqual([OFF_WORDS]);
+    expect(OFF_WORDS).toBe("walky talky off for this session. Other agents cannot message it; your operator still can. Turn it on: collie walky on");
+    // Two Collies on one multiplexer: both know the pane, and either could type into it.
+    expect(one.off.isOff({ session: "main", paneId: "%1", instance: "aaaa" })).toBe(true);
+    expect(two.off.isOff({ session: "main", paneId: "%1", instance: "aaaa" })).toBe(true);
+    const again = deps(a, inPane("%1"), both);
+    expect(await cmdWalkyOff(again, ["--json"])).toBe(EXIT.OK);
+    expect(again.io.stdout).toEqual(['{"off":true}']);
+    const on = deps(a, inPane("%1"), both);
+    expect(await cmdWalkyOn(on, [])).toBe(EXIT.OK);
+    expect(on.io.stdout).toEqual([ON_WORDS]);
+    expect(one.off.all()).toEqual([]);
+    expect(two.off.all()).toEqual([]);
+    const onJson = deps(a, inPane("%1"), both);
+    expect(await cmdWalkyOn(onJson, ["--json"])).toBe(EXIT.OK);
+    expect(onJson.io.stdout).toEqual(['{"off":false}']);
+    const outside = deps(a);
+    expect(await cmdWalkyOff(outside, [])).toBe(EXIT.STATE);
+    expect(outside.io.stderr).toEqual(["walky talky: run this inside an agent pane"]);
+    const odd = deps(a, inPane("%1"));
+    expect(await cmdWalkyOff(odd, ["now"])).toBe(EXIT.USAGE);
+    expect(one.off.all()).toEqual([]);
+    // A bridge too old to read the verb may still type into the pane: the CLI says so, and claims no more.
+    const older = await olderBridge();
+    const mixed = deps(a, inPane("%1"), { sockets: () => [older.path, walkySocketPath(a.stateDir)] });
+    expect(await cmdWalkyOff(mixed, [])).toBe(EXIT.OK);
+    expect(mixed.io.stderr).toEqual([`walky talky: ${OLDER_BRIDGE_SWITCH}`]);
+    expect(mixed.io.stdout).toEqual([OFF_WORDS]);
+  });
+
+  socketTest("askPaneKind: the bridge says agent for an agent's pane; no pane, no bridge or an older one say unknown", async () => {
+    const b = await bridge();
+    expect(await askPaneKind(deps(b, inPane("%1")))).toBe("agent");
+    expect(await askPaneKind(deps(b))).toBe("unknown");
+    expect(await askPaneKind(deps(b, inPane("%9")))).toBe("unknown");
+    const older = await olderBridge();
+    expect(await askPaneKind(deps(b, inPane("%1"), { sockets: () => [older.path] }))).toBe("unknown");
+    expect(await askPaneKind(deps(b, inPane("%1"), { sockets: () => [] }))).toBe("unknown");
+  });
+
+  socketTest("askPanePlace: the pane's kind, session and id as the bridge placed them; no pane, no bridge or an older one say unknown", async () => {
+    const b = await bridge();
+    expect(await askPanePlace(deps(b, inPane("%1")))).toEqual({ kind: "agent", session: "main", paneId: "%1" });
+    expect(await askPanePlace(deps(b))).toEqual({ kind: "unknown" });
+    expect(await askPanePlace(deps(b, inPane("%9")))).toEqual({ kind: "unknown" });
+    expect(await askPanePlace(deps(b, inPane("%1"), { sockets: () => [] }))).toEqual({ kind: "unknown" });
+    // A bridge before the `pane` op: one before 2026-10-30 says the bare `bad request`, a later one
+    // (1.28.1 and earlier) names the op it does not know. Both are unknown, so `collie pair` runs.
+    const older = await olderBridge();
+    expect(await askPanePlace(deps(b, inPane("%1"), { sockets: () => [older.path] }))).toEqual({ kind: "unknown" });
+    const noOp = await refusingBridge(unknownOp("pane"));
+    expect(await askPanePlace(deps(b, inPane("%1"), { sockets: () => [noOp.path] }))).toEqual({ kind: "unknown" });
+    expect(noOp.lines.map((line) => parseJsonObject(line)?.op)).toEqual(["pane"]);
+    // Outside a pane no bridge is asked at all; a pane marker without its scope variable is no marker.
+    let asked = 0;
+    const counting = { ask: async () => { asked += 1; return ""; } };
+    expect(await askPanePlace(deps(b, {}, counting))).toEqual({ kind: "unknown" });
+    expect(await askPanePlace(deps(b, { TMUX_PANE: "%1" }, counting))).toEqual({ kind: "unknown" });
+    expect(await askPanePlace(deps(b, { HERDR_PANE_ID: "%1" }, counting))).toEqual({ kind: "unknown" });
+    expect(asked).toBe(0);
+  });
+
+  socketTest("who marks an off session in STATE and in --json, and tells an off asker how to turn on", async () => {
+    const sw = switchable();
+    const b = await bridge({ host: sw.host, off: sw.off });
+    sw.off.set({ session: "main", paneId: "%2", instance: "bbbb" }, true, "operator");
+    const d = deps(b, inPane("%1"));
+    expect(await cmdWalkyWho(d, [])).toBe(EXIT.OK);
+    expect(d.io.stdout).toEqual([
+      "ADDRESS        MACHINE  HARNESS  SPACE  FOLDER    NAME  TITLE  STATE",
+      "local/%1#aaaa  desk     agent-x  work   repo#one  -     -      idle  (you)",
+      "local/%2#bbbb  desk     agent-y  work   repo#two  -     -      working, walky off",
+    ]);
+    const json = deps(b, inPane("%1"));
+    expect(await cmdWalkyWho(json, ["--json"])).toBe(EXIT.OK);
+    // SAFETY: `who --json` prints one object whose `targets` rows carry `address` and, when off, `walky`.
+    const rows = (JSON.parse(json.io.stdout[0]!) as { targets: { address: string; walky?: string }[] }).targets;
+    expect(rows.map((row) => row.walky ?? null)).toEqual([null, "off"]);
+    sw.off.set({ session: "main", paneId: "%1", instance: "aaaa" }, true, "session");
+    const self = deps(b, inPane("%1"));
+    expect(await cmdWalkyWho(self, [])).toBe(EXIT.OK);
+    expect(self.io.stdout.at(-1)).toBe(YOU_ARE_OFF_WORDS);
+    expect(YOU_ARE_OFF_WORDS).toBe("Your walky talky is off. Turn it on: collie walky on");
+  });
+
+  socketTest("who shows each session's space, folder, name and the agent's own title, in the table and in --json", async () => {
+    const named: WalkyHost = {
+      panes: () => [
+        { session: "main", paneId: "%1", agent: true, harness: "agent-x", label: "collie-workspace#main", state: "idle", activeAt: null, instance: "aaaa", terminal: true, off: false, space: SOLO_SPACE, name: "dialog pings", nameBy: "harness", title: "Dialog ping sounds" },
+        { session: "main", paneId: "%2", agent: true, harness: "agent-y", label: "collie-workspace#main", state: "working", activeAt: null, instance: "bbbb", terminal: true, off: false, space: SOLO_SPACE, title: "Release notes draft" },
+        { session: "main", paneId: "%3", agent: true, harness: "agent-x", label: "collie-workspace#main", state: "idle", activeAt: null, instance: "cccc", terminal: true, off: false, space: SOLO_SPACE, name: "lead", nameBy: "collie" },
+      ],
+      send: async () => ({ outcome: "sent" }),
+      sendState: () => null,
+      cancelHeld: () => undefined,
+    };
+    const b = await bridge({ host: named });
+    const d = deps(b, inPane("%1"));
+    expect(await cmdWalkyWho(d, [])).toBe(EXIT.OK);
+    expect(d.io.stdout).toEqual([
+      "ADDRESS        MACHINE  HARNESS  SPACE  FOLDER                 NAME          TITLE                STATE",
+      "local/%1#aaaa  desk     agent-x  work   collie-workspace#main  dialog pings  Dialog ping sounds   idle  (you)",
+      "local/%2#bbbb  desk     agent-y  work   collie-workspace#main  -             Release notes draft  working",
+      "local/%3#cccc  desk     agent-x  work   collie-workspace#main  lead          -                    idle",
+    ]);
+    const json = deps(b, inPane("%1"));
+    expect(await cmdWalkyWho(json, ["--json"])).toBe(EXIT.OK);
+    // SAFETY: `who --json` prints one object whose `targets` rows carry the names fields when there are any.
+    const rows = (JSON.parse(json.io.stdout[0]!) as { targets: { label: string; name?: string; nameBy?: string; title?: string; space: { label: string } }[] }).targets;
+    expect(rows.map((row) => [row.space.label, row.label, row.name ?? null, row.nameBy ?? null, row.title ?? null])).toEqual([
+      ["work", "collie-workspace#main", "dialog pings", "harness", "Dialog ping sounds"],
+      ["work", "collie-workspace#main", null, null, "Release notes draft"],
+      ["work", "collie-workspace#main", "lead", "collie", null],
+    ]);
+  });
+
+  socketTest("a send to an off session, and from one, exits REFUSED with the next step in words", async () => {
+    const sw = switchable();
+    const b = await bridge({ host: sw.host, off: sw.off });
+    sw.off.set({ session: "main", paneId: "%1", instance: "aaaa" }, true, "session");
+    const to = deps(b, inPane("%2"));
+    expect(await cmdWalkySend(to, ["local/%1", "hi"])).toBe(EXIT.REFUSED);
+    expect(to.io.stdout.at(-1)).toBe(WALKY_OFF_WORDS);
+    const from = deps(b, inPane("%1"), { mintId: () => "wt_aaaaaaaaaaa2" });
+    expect(await cmdWalkySend(from, ["local/%2", "hi"])).toBe(EXIT.REFUSED);
+    expect(from.io.stdout.at(-1)).toBe(SENDER_OFF_WORDS);
+  });
+
   socketTest("who on a solo install with only the asking agent pane says a message needs two", async () => {
     const lone: WalkyHost = {
       panes: () => [
-        { session: "main", paneId: "%1", agent: true, harness: "agent-x", label: "repo#one", state: "idle", activeAt: null, instance: "aaaa", terminal: true },
-        { session: "main", paneId: "%2", agent: false, harness: null, label: "repo#two", state: "idle", activeAt: null, instance: "aaaa", terminal: true },
+        { session: "main", paneId: "%1", agent: true, harness: "agent-x", label: "repo#one", state: "idle", activeAt: null, instance: "aaaa", terminal: true, off: false, space: SOLO_SPACE },
+        { session: "main", paneId: "%2", agent: false, harness: null, label: "repo#two", state: "idle", activeAt: null, instance: "aaaa", terminal: true, off: false, space: SOLO_SPACE },
       ],
       send: async () => ({ outcome: "sent" }),
       sendState: () => null,
@@ -562,6 +897,11 @@ describe("reply, inbox, status, who", () => {
     const d = deps(b, inPane("%1"));
     expect(await cmdWalkyWho(d, [])).toBe(EXIT.OK);
     expect(d.io.stdout).toEqual(["You are local/%1#aaaa. No other agent pane yet. A message needs two."]);
+    // An asker that is off hears it here too, where the table is not printed.
+    lone.panes = () => [{ session: "main", paneId: "%1", agent: true, harness: "agent-x", label: "repo#one", state: "idle", activeAt: null, instance: "aaaa", terminal: true, off: true, space: SOLO_SPACE }];
+    const offAsker = deps(b, inPane("%1"));
+    expect(await cmdWalkyWho(offAsker, [])).toBe(EXIT.OK);
+    expect(offAsker.io.stdout).toEqual(["You are local/%1#aaaa. No other agent pane yet. A message needs two.", YOU_ARE_OFF_WORDS]);
   });
 
   socketTest("who lists the panes and marks the asking one", async () => {
@@ -569,18 +909,18 @@ describe("reply, inbox, status, who", () => {
     const d = deps(b, inPane("%1"));
     expect(await cmdWalkyWho(d, [])).toBe(EXIT.OK);
     expect(d.io.stdout).toEqual([
-      "ADDRESS        MACHINE  HARNESS  LABEL     STATE",
-      "local/%1#aaaa  desk     agent-x  repo#one  idle  (you)",
-      "local/%2#bbbb  desk     agent-y  repo#two  working",
+      "ADDRESS        MACHINE  HARNESS  SPACE  FOLDER    NAME  TITLE  STATE",
+      "local/%1#aaaa  desk     agent-x  work   repo#one  -     -      idle  (you)",
+      "local/%2#bbbb  desk     agent-y  work   repo#two  -     -      working",
     ]);
   });
 
   /** Three agent panes in two folders, one a checkout on a branch: what a workspace filter has to tell apart. */
   const folders = (): WalkyHost => ({
     panes: () => [
-      { session: "main", paneId: "%1", agent: true, harness: "agent-x", label: "collie-workspace#main", state: "idle", activeAt: null, instance: "aaaa", terminal: true },
-      { session: "main", paneId: "%2", agent: true, harness: "agent-x", label: "other", state: "idle", activeAt: null, instance: "bbbb", terminal: true },
-      { session: "main", paneId: "%3", agent: true, harness: "agent-y", label: "collie-workspace#feat/x", state: "working", activeAt: null, instance: "cccc", terminal: true },
+      { session: "main", paneId: "%1", agent: true, harness: "agent-x", label: "collie-workspace#main", state: "idle", activeAt: null, instance: "aaaa", terminal: true, off: false, space: SOLO_SPACE },
+      { session: "main", paneId: "%2", agent: true, harness: "agent-x", label: "other", state: "idle", activeAt: null, instance: "bbbb", terminal: true, off: false, space: SOLO_SPACE },
+      { session: "main", paneId: "%3", agent: true, harness: "agent-y", label: "collie-workspace#feat/x", state: "working", activeAt: null, instance: "cccc", terminal: true, off: false, space: SOLO_SPACE },
     ],
     send: async () => ({ outcome: "sent" }),
     sendState: () => ({ outcome: "sent" }),
@@ -592,9 +932,9 @@ describe("reply, inbox, status, who", () => {
     const d = deps(b, inPane("%2"));
     expect(await cmdWalkyWho(d, ["--workspace", "collie-workspace"])).toBe(EXIT.OK);
     expect(d.io.stdout).toEqual([
-      "ADDRESS        MACHINE  HARNESS  LABEL                    STATE",
-      "local/%1#aaaa  desk     agent-x  collie-workspace#main    idle",
-      "local/%3#cccc  desk     agent-y  collie-workspace#feat/x  working",
+      "ADDRESS        MACHINE  HARNESS  SPACE  FOLDER                   NAME  TITLE  STATE",
+      "local/%1#aaaa  desk     agent-x  work   collie-workspace#main    -     -      idle",
+      "local/%3#cccc  desk     agent-y  work   collie-workspace#feat/x  -     -      working",
     ]);
   });
 
@@ -602,7 +942,10 @@ describe("reply, inbox, status, who", () => {
     const b = await bridge({ host: folders() });
     const d = deps(b, inPane("%1"));
     expect(await cmdWalkyWho(d, ["--workspace", "collie-workspace#feat/x"])).toBe(EXIT.OK);
-    expect(d.io.stdout).toEqual(["ADDRESS        MACHINE  HARNESS  LABEL                    STATE", "local/%3#cccc  desk     agent-y  collie-workspace#feat/x  working"]);
+    expect(d.io.stdout).toEqual([
+      "ADDRESS        MACHINE  HARNESS  SPACE  FOLDER                   NAME  TITLE  STATE",
+      "local/%3#cccc  desk     agent-y  work   collie-workspace#feat/x  -     -      working",
+    ]);
     const json = deps(b, inPane("%1"));
     expect(await cmdWalkyWho(json, ["--workspace", "collie-workspace#main", "--json"])).toBe(EXIT.OK);
     const body = JSON.parse(json.io.stdout[0]!);
@@ -614,36 +957,112 @@ describe("reply, inbox, status, who", () => {
     const b = await bridge({ host: folders() });
     const d = deps(b, inPane("%1"));
     expect(await cmdWalkyWho(d, ["--workspace", "nowhere"])).toBe(EXIT.OK);
-    expect(d.io.stdout).toEqual(["no agent panes in nowhere"]);
+    expect(d.io.stdout).toEqual(["no agent panes in nowhere (your space)"]);
+    const all = deps(b, inPane("%1"));
+    expect(await cmdWalkyWho(all, ["--all", "--workspace", "nowhere"])).toBe(EXIT.OK);
+    expect(all.io.stdout).toEqual(["no agent panes in nowhere"]);
   });
 
-  socketTest("who --here lists the asking pane's own folder, marks the asking pane, and works from any pane", async () => {
+  socketTest("who --here is the default from an agent pane: its space, narrowed by --workspace to a folder inside it", async () => {
     const b = await bridge({ host: folders() });
-    const d = deps(b, inPane("%1"));
-    expect(await cmdWalkyWho(d, ["--here"])).toBe(EXIT.OK);
-    expect(d.io.stdout).toEqual([
-      "ADDRESS        MACHINE  HARNESS  LABEL                    STATE",
-      "local/%1#aaaa  desk     agent-x  collie-workspace#main    idle  (you)",
-      "local/%3#cccc  desk     agent-y  collie-workspace#feat/x  working",
+    const explicit = deps(b, inPane("%1"));
+    expect(await cmdWalkyWho(explicit, ["--here"])).toBe(EXIT.OK);
+    const plain = deps(b, inPane("%1"));
+    expect(await cmdWalkyWho(plain, [])).toBe(EXIT.OK);
+    expect(explicit.io.stdout).toEqual(plain.io.stdout);
+    expect(plain.io.stdout).toEqual([
+      "ADDRESS        MACHINE  HARNESS  SPACE  FOLDER                   NAME  TITLE  STATE",
+      "local/%1#aaaa  desk     agent-x  work   collie-workspace#main    -     -      idle  (you)",
+      "local/%2#bbbb  desk     agent-x  work   other                    -     -      idle",
+      "local/%3#cccc  desk     agent-y  work   collie-workspace#feat/x  -     -      working",
     ]);
-    const lone = deps(b, inPane("%2"));
-    expect(await cmdWalkyWho(lone, ["--here"])).toBe(EXIT.OK);
-    expect(lone.io.stdout).toEqual(["ADDRESS        MACHINE  HARNESS  LABEL  STATE", "local/%2#bbbb  desk     agent-x  other  idle  (you)"]);
+    const folder = deps(b, inPane("%2"));
+    expect(await cmdWalkyWho(folder, ["--here", "--workspace", "collie-workspace"])).toBe(EXIT.OK);
+    expect(folder.io.stdout).toEqual([
+      "ADDRESS        MACHINE  HARNESS  SPACE  FOLDER                   NAME  TITLE  STATE",
+      "local/%1#aaaa  desk     agent-x  work   collie-workspace#main    -     -      idle",
+      "local/%3#cccc  desk     agent-y  work   collie-workspace#feat/x  -     -      working",
+    ]);
   });
 
-  socketTest("who --here off a pane is refused in one line that names --workspace", async () => {
+  /** Four agent panes in three spaces: two in the named space `work`, one in `other`, one in a space with no name of its own. */
+  const spaces = (): WalkyHost => {
+    const pane = (paneId: string, space: WalkyPane["space"], label: string): WalkyPane => ({ session: "main", paneId, agent: true, harness: "agent-x", label, state: "idle", activeAt: null, instance: paneId.slice(1).repeat(4), terminal: true, off: false, space });
+    return {
+      panes: () => [
+        pane("%1", SOLO_SPACE, "repo#one"),
+        pane("%2", SOLO_SPACE, "repo#two"),
+        pane("%3", spaceOf({ memberId: "local", spaceId: "w2", spaceLabel: "other", spaceNamed: true }), "repo#three"),
+        pane("%4", spaceOf({ memberId: "local", spaceId: "w9", spaceLabel: "w9", spaceNamed: false }), "repo#four"),
+      ],
+      send: async () => ({ outcome: "sent" }),
+      sendState: () => ({ outcome: "sent" }),
+      cancelHeld: () => undefined,
+    };
+  };
+
+  socketTest("who from an agent pane lists its space and says how many panes are outside it; --all lists every pane, a space with no name says it is this machine's", async () => {
+    const b = await bridge({ host: spaces() });
+    const d = deps(b, inPane("%1"));
+    expect(await cmdWalkyWho(d, [])).toBe(EXIT.OK);
+    expect(d.io.stdout).toEqual([
+      "ADDRESS        MACHINE  HARNESS  SPACE  FOLDER    NAME  TITLE  STATE",
+      "local/%1#1111  desk     agent-x  work   repo#one  -     -      idle  (you)",
+      "local/%2#2222  desk     agent-x  work   repo#two  -     -      idle",
+      "2 panes are outside your space. List every pane: collie walky who --all",
+    ]);
+    expect(outsideLine(1)).toBe("1 pane is outside your space. List every pane: collie walky who --all");
+    const all = deps(b, inPane("%1"));
+    expect(await cmdWalkyWho(all, ["--all"])).toBe(EXIT.OK);
+    expect(all.io.stdout).toEqual([
+      "ADDRESS        MACHINE  HARNESS  SPACE              FOLDER      NAME  TITLE  STATE",
+      "local/%1#1111  desk     agent-x  work               repo#one    -     -      idle  (you)",
+      "local/%2#2222  desk     agent-x  work               repo#two    -     -      idle",
+      "local/%3#3333  desk     agent-x  other              repo#three  -     -      idle",
+      "local/%4#4444  desk     agent-x  w9 (this machine)  repo#four   -     -      idle",
+    ]);
+  });
+
+  socketTest("who --json carries each row's space and the asker's own space; the default list is the space, --all every row", async () => {
+    const b = await bridge({ host: spaces() });
+    const d = deps(b, inPane("%2"));
+    expect(await cmdWalkyWho(d, ["--json"])).toBe(EXIT.OK);
+    const body = JSON.parse(d.io.stdout[0]!);
+    expect(body.ownSpace).toEqual({ key: "work", named: true, label: "work" });
+    expect(body.targets.map((row: { address: string }) => row.address)).toEqual(["local/%1#1111", "local/%2#2222"]);
+    expect(body.targets.every((row: { space: { key: string } }) => row.space.key === "work")).toBe(true);
+    const all = deps(b, inPane("%2"));
+    expect(await cmdWalkyWho(all, ["--json", "--all"])).toBe(EXIT.OK);
+    const everyone = JSON.parse(all.io.stdout[0]!);
+    expect(everyone.targets).toHaveLength(4);
+    expect(everyone.ownSpace.key).toBe("work");
+    expect(everyone.targets[3].space).toEqual({ key: "local\u0000w9", named: false, label: "w9" });
+  });
+
+  socketTest("who from a shell that is no agent pane lists every pane, whatever its space", async () => {
+    const b = await bridge({ host: spaces() });
+    const d = deps(b);
+    expect(await cmdWalkyWho(d, [])).toBe(EXIT.OK);
+    expect(d.io.stdout).toHaveLength(5);
+    expect(d.io.stdout.join("\n")).not.toContain("outside your space");
+    const json = deps(b);
+    expect(await cmdWalkyWho(json, ["--json"])).toBe(EXIT.OK);
+    expect(JSON.parse(json.io.stdout[0]!)).toMatchObject({ self: null, ownSpace: null });
+  });
+
+  socketTest("who --here off a pane is refused in one line that names --all", async () => {
     const b = await bridge({ host: folders() });
     const d = deps(b);
     expect(await cmdWalkyWho(d, ["--here"])).toBe(EXIT.STATE);
     expect(d.io.stdout).toEqual([]);
-    expect(d.io.stderr).toEqual(["walky talky: `--here` needs a pane: run it inside an agent's pane, or name the folder with `--workspace <repo>`"]);
+    expect(d.io.stderr).toEqual(["walky talky: `--here` needs a pane: run it inside an agent's pane, or use `--all`"]);
   });
 
-  socketTest("--workspace and --here together are refused before any bridge is asked", async () => {
+  socketTest("--all and --here together are refused before any bridge is asked", async () => {
     const b = await bridge({ host: folders() });
     const d = deps(b, inPane("%1"));
-    expect(await cmdWalkyWho(d, ["--workspace", "collie-workspace", "--here"])).toBe(EXIT.USAGE);
-    expect(d.io.stderr[0]).toBe("error: `--workspace` and `--here` both pick the panes: use one of them");
+    expect(await cmdWalkyWho(d, ["--all", "--here"])).toBe(EXIT.USAGE);
+    expect(d.io.stderr[0]).toBe("error: `--all` lists every pane and `--here` lists your space: use one of them");
     expect(d.io.stderr[1]).toStartWith("usage: collie walky who");
     expect(d.io.stdout).toEqual([]);
   });
@@ -688,19 +1107,34 @@ describe("reply, inbox, status, who", () => {
   test("a bare `walky` prints the sub-verbs and exits USAGE", () => {
     const io = capture();
     expect(cmdWalky({ io }, [])).toBe(EXIT.USAGE);
-    expect(io.stderr[0]).toBe("usage: collie walky {who|send|reply|inbox|status|cancel}");
+    expect(io.stderr[0]).toBe("usage: collie walky {who|send|reply|inbox|status|cancel|off|on|ask|asks}");
   });
 });
 
 describe("the send arguments", () => {
   test("flags before the text, the text after the address", () => {
-    expect(parseSendArgs(["local/%2", "a", "--b"])).toEqual({ to: "local/%2", replyTo: null, text: "a --b", json: false, wake: false });
-    expect(parseSendArgs(["--json", "--to", "all", "x"])).toEqual({ to: "all", replyTo: null, text: "x", json: true, wake: false });
-    expect(parseSendArgs(["here", "--wake", "x"])).toEqual({ to: "here", replyTo: null, text: "x", json: false, wake: true });
+    expect(parseSendArgs(["local/%2", "a", "--b"])).toEqual({ to: "local/%2", replyTo: null, text: "a --b", json: false, wake: false, outside: false, subject: null });
+    expect(parseSendArgs(["--json", "--to", "all", "x"])).toEqual({ to: "all", replyTo: null, text: "x", json: true, wake: false, outside: false, subject: null });
+    expect(parseSendArgs(["here", "--wake", "x"])).toEqual({ to: "here", replyTo: null, text: "x", json: false, wake: true, outside: false, subject: null });
+    expect(parseSendArgs(["all", "--outside", "x"])).toEqual({ to: "all", replyTo: null, text: "x", json: false, wake: false, outside: true, subject: null });
+    expect(parseSendArgs(["--outside", "--reply-to", "wt_aaaaaaaaaaa1", "--", "x"])).toEqual({ to: null, replyTo: "wt_aaaaaaaaaaa1", text: "x", json: false, wake: false, outside: true, subject: null });
     // After the text starts, a flag is part of the text.
-    expect(parseSendArgs(["here", "x", "--wake"])).toEqual({ to: "here", replyTo: null, text: "x --wake", json: false, wake: false });
+    expect(parseSendArgs(["here", "x", "--wake"])).toEqual({ to: "here", replyTo: null, text: "x --wake", json: false, wake: false, outside: false, subject: null });
+    expect(parseSendArgs(["here", "x", "--outside"])).toEqual({ to: "here", replyTo: null, text: "x --outside", json: false, wake: false, outside: false, subject: null });
     expect(parseSendArgs(["--reply-to", "bad"])).toEqual({ error: "`bad` is not a message id" });
     expect(parseSendArgs(["--nope"])).toEqual({ error: "unknown flag `--nope`" });
+  });
+
+  test("--subject takes one value, cleaned, and refuses one past a limit before any bridge is asked (M98 spec 07)", () => {
+    expect(parseSendArgs(["local/%2", "--subject", "  export  tests are green ", "x"])).toEqual({ to: "local/%2", replyTo: null, text: "x", json: false, wake: false, outside: false, subject: "export tests are green" });
+    expect(parseSendArgs(["--subject", "ci: \"red\" (again)", "--reply-to", "wt_aaaaaaaaaaa1", "x"])).toMatchObject({ replyTo: "wt_aaaaaaaaaaa1", subject: "ci red again" });
+    // Only stripped characters: no subject, and the send goes on.
+    expect(parseSendArgs(["here", "--subject", '"::()"', "x"])).toMatchObject({ subject: null });
+    expect(parseSendArgs(["here", "--subject", "one two three four five six seven", "x"])).toEqual({ error: SUBJECT_TOO_LONG });
+    expect(parseSendArgs(["here", "--subject", "a".repeat(49), "x"])).toEqual({ error: SUBJECT_TOO_LONG });
+    expect(parseSendArgs(["here", "--subject"])).toEqual({ error: "`--subject` needs a value" });
+    // After the text starts, it is part of the text.
+    expect(parseSendArgs(["here", "x", "--subject", "y"])).toMatchObject({ text: "x --subject y", subject: null });
   });
 });
 
@@ -756,11 +1190,45 @@ describe("on a crew member (CREW_PROTOCOL §21)", () => {
     expect(status.io.stdout).toEqual(["wt_aaaaaaaaaaa1", "desk/w2:p2: typed into the pane (signed by laptop)"]);
   });
 
-  socketTest("who lists this machine's panes and says the other machines are the lead's to list", async () => {
+  socketTest("who lists this machine's panes and says the other machines are the lead's to list, when the lead gives no list", async () => {
     const b = await member();
     const d = deps(b);
     expect(await cmdWalkyWho(d, [])).toBe(EXIT.OK);
     expect(d.io.stdout.at(-1)).toBe("other machines: run `collie walky who` on the lead (desk), or use the phone");
+    // A lead that did not answer (an older lead, a refused or slow dial) is the same: this machine's panes and the note.
+    const silent = await bridge({ memberId: "laptop", outcomesOnLead: true, leadName: () => "desk", leadTargets: async () => null });
+    const fallback = deps(silent, inPane("%1"));
+    expect(await cmdWalkyWho(fallback, [])).toBe(EXIT.OK);
+    expect(fallback.io.stdout.at(-1)).toBe("other machines: run `collie walky who` on the lead (desk), or use the phone");
+    expect(fallback.io.stdout.filter((line) => line.startsWith("laptop/"))).toHaveLength(2);
+  });
+
+  /** A row as the lead lists a pane of its own or of another member. */
+  const leadRow = (address: string, label: string, space: ReturnType<typeof spaceOf>) => ({ address, memberId: "desk", machine: "desk", harness: "agent-x", label, state: "idle", space });
+  const CREW_PANES = [
+    leadRow("desk/w2:p2#cccc", "api#main", SOLO_SPACE),
+    leadRow("desk/w3:p3#dddd", "web#main", spaceOf({ memberId: "desk", spaceId: "w3", spaceLabel: "other", spaceNamed: true })),
+    // The lead's list also holds this member's own pane, from its last sweep: the member's live row stands instead.
+    { ...leadRow("laptop/%1#aaaa", "stale", SOLO_SPACE), memberId: "laptop", machine: "laptop", state: "unreachable" },
+  ];
+
+  socketTest("who on a member lists the crew as its lead does: its own panes now, the other machines' panes from the lead, its space by default", async () => {
+    const b = await bridge({ memberId: "laptop", outcomesOnLead: true, leadName: () => "desk", leadTargets: async () => CREW_PANES });
+    const d = deps(b, inPane("%1"));
+    expect(await cmdWalkyWho(d, [])).toBe(EXIT.OK);
+    expect(d.io.stdout).toEqual([
+      "ADDRESS          MACHINE  HARNESS  SPACE  FOLDER    NAME  TITLE  STATE",
+      "laptop/%1#aaaa   desk     agent-x  work   repo#one  -     -      idle  (you)",
+      "laptop/%2#bbbb   desk     agent-y  work   repo#two  -     -      working",
+      "desk/w2:p2#cccc  desk     agent-x  work   api#main  -     -      idle",
+      "1 pane is outside your space. List every pane: collie walky who --all",
+    ]);
+    const all = deps(b, inPane("%1"));
+    expect(await cmdWalkyWho(all, ["--all", "--json"])).toBe(EXIT.OK);
+    const body = JSON.parse(all.io.stdout[0]!);
+    expect(body.targets.map((row: { address: string }) => row.address)).toEqual(["laptop/%1#aaaa", "laptop/%2#bbbb", "desk/w2:p2#cccc", "desk/w3:p3#dddd"]);
+    expect(body.note).toBeUndefined();
+    expect(body.ownSpace.key).toBe("work");
   });
 });
 

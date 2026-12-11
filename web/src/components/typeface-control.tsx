@@ -1,4 +1,4 @@
-import { ChevronDown, CaseSensitive } from "lucide-react";
+import { Icon } from "@/components/icons/icon";
 
 import { Card } from "@/components/ui/card";
 import { DEFAULT_FONT, SHIPPED_FONTS, isDesignFont, isShippedFont, setDesignFont, useDesignPrefs } from "@/lib/design";
@@ -35,6 +35,7 @@ const FAMILY_LABELS = {
   plex: "IBM Plex Sans",
   geist: "Geist",
   atkinson: "Atkinson Hyperlegible Next",
+  nunito: "Nunito",
 } satisfies Record<Exclude<(typeof SHIPPED_FONTS)[number], "system">, string>;
 
 const NOTE_KEYS = {
@@ -44,6 +45,7 @@ const NOTE_KEYS = {
   plex: "settings.typeface.note.plex",
   geist: "settings.typeface.note.geist",
   atkinson: "settings.typeface.note.atkinson",
+  nunito: "settings.typeface.note.nunito",
 } as const satisfies Record<(typeof SHIPPED_FONTS)[number], `settings.typeface.note.${string}`>;
 
 /** Settings card: the app's own typeface. Device-local, like theme and language. */
@@ -64,7 +66,7 @@ export function TypefaceControl() {
     <Card className="gap-0 py-0">
       <div className="flex items-center justify-between gap-4 p-4">
         <div className="flex min-w-0 items-start gap-3">
-          <CaseSensitive className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
+          <Icon name="typeface" className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
           <div className="min-w-0">
             <div className="font-medium">{t("settings.typeface.title")}</div>
             <p className="text-sm text-muted-foreground">{t("settings.typeface.description")}</p>
@@ -78,9 +80,10 @@ export function TypefaceControl() {
             {t("settings.typeface.family")}
           </label>
           {/* Same construction as LanguageControl's select: the wrapper owns the border and the
-              chevron, `appearance-none` removes the engine's caret, `shrink-0` keeps a long family
-              name from resizing the row. */}
-          <div className="relative shrink-0">
+              chevron, `appearance-none` removes the engine's caret, `min-w-0` with a truncating select
+              keeps a long family name from resizing the row, and on a narrow phone the box shrinks
+              and cuts the name with an ellipsis instead of leaving the card. */}
+          <div className="relative min-w-0">
             <select
               id="pref-typeface"
               value={chosen}
@@ -95,7 +98,7 @@ export function TypefaceControl() {
                 if (face === null) setDesignFont(next);
                 else setDesignFont(next, face);
               }}
-              className="min-h-11 appearance-none rounded-md border border-border/60 bg-background py-2 pl-3 pr-9 text-sm font-medium text-foreground"
+              className="min-h-11 max-w-full appearance-none truncate rounded-md border border-border/60 bg-background py-2 pl-3 pr-9 text-sm font-medium text-foreground"
             >
               {SHIPPED_FONTS.map((font) => (
                 <option key={font} value={font}>
@@ -111,7 +114,8 @@ export function TypefaceControl() {
                 </option>
               ))}
             </select>
-            <ChevronDown
+            <Icon
+              name="select-caret"
               aria-hidden="true"
               className="pointer-events-none absolute right-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
             />

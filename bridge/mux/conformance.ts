@@ -47,6 +47,7 @@ import {
   type MuxPane,
   type MuxRefusalOutcome,
   type MuxSnapshot,
+  type MuxSpaceRequest,
   type MuxSubscription,
   muxUnsupported,
 } from "./types.ts";
@@ -150,6 +151,31 @@ export interface MuxConformanceWorld {
    */
   pokeTopology?(): void;
   pokePane?(paneId: string): void;
+  /**
+   * The multiplexer's NEXT text write fails, once (M100 spec 03): `stall` is a call that gets no
+   * answer in time (a hung server, a full socket: what the adapter's own time budget turns into a
+   * time-out), `refuse` is the multiplexer answering no, and `closed` is a connection that closes
+   * after the request went out and before the answer (asked only of a world with {@link connection}).
+   * The write after it goes through as usual.
+   *
+   * Optional only for a world whose adapter declares no `typeText`: there is no text write to fail.
+   * Every other world owes it, and {@link aWriteTimeOutIsNotARefusal} fails one that has none.
+   */
+  failNextWrite?(how: MuxWriteFailure): void;
+  /**
+   * The multiplexer's NEXT key write fails, once, the same ways as {@link failNextWrite}. Optional
+   * only for a world whose adapter declares no `sendKeys`; {@link aKeyTimeOutIsNotARefusal} fails any
+   * other world that has none.
+   */
+  failNextKeys?(how: MuxWriteFailure): void;
+  /**
+   * True when the adapter sends each request over a connection to the multiplexer, which can close
+   * (or fail with a socket error, which the clients read the same way) after the request went out and
+   * before the answer. Such a world owes `closed` in
+   * {@link failNextWrite} and {@link failNextKeys}. A world whose adapter runs one process per call
+   * leaves it out: a process that exits answers, and a process that hangs is a time-out.
+   */
+  connection?: true;
   /** Tear the world down. Idempotent. */
   close(): Promise<void>;
 }
@@ -303,6 +329,11 @@ function capabilityCalls(adapter: MuxAdapter, targets: CallTargets): CapabilityC
       capability: "createSpace",
       writes: true,
       run: async () => refusalOf(await adapter.createSpace({ cwd: "/tmp" })),
+    },
+    {
+      capability: "splitPane",
+      writes: true,
+      run: async () => refusalOf(await adapter.splitPane({ paneId: targets.paneId, direction: "right" })),
     },
     {
       capability: "setFocus",
@@ -780,6 +811,64 @@ const declaredCapabilitiesWork: MuxWorldCheck = {
   },
 };
 
+/** What a `createSpace` answered, as far as a caller can tell it apart from another answer. */
+interface SpaceAnswer {
+  readonly outcome: string;
+  readonly valueKeys: readonly string[];
+  readonly cwd: string | null;
+  readonly spaceLabel: string | null;
+  readonly spacesAdded: number;
+}
+
+/** Ask one fresh world for one space, and write down everything about the answer that is not an id. */
+async function spaceAnswerIn(fixture: MuxConformanceFixture, request: MuxSpaceRequest): Promise<SpaceAnswer> {
+  const world = await fixture.create();
+  try {
+    const { adapter } = world;
+    const before = (await adapter.snapshot()).spaces.length;
+    const answer = await adapter.createSpace(request);
+    const after = (await adapter.snapshot()).spaces.length;
+    if (!answer.ok) {
+      return { outcome: `refused:${answer.reason}`, valueKeys: [], cwd: null, spaceLabel: null, spacesAdded: after - before };
+    }
+    return {
+      outcome: "ok",
+      valueKeys: Object.keys(answer.value).toSorted(),
+      cwd: answer.value.cwd,
+      spaceLabel: answer.value.spaceLabel,
+      spacesAdded: after - before,
+    };
+  } finally {
+    await world.close();
+  }
+}
+
+/**
+ * The contract's *A worktree space* rule: `MuxSpaceRequest.worktree` is a fact an adapter MAY use and
+ * MUST NOT be changed by. Run against every adapter, whether it claims `createSpace` or not: the
+ * answer with the fact equals the answer without it, in outcome (ok, or the same refusal reason), in
+ * the shape of the value, in the folder and label it reports, and in how many spaces it added.
+ * Two fresh worlds, so the first call cannot change the second.
+ */
+const aWorktreeFactChangesNothingTheCallerSees: MuxWorldCheck = {
+  name: "a space request that names a worktree is answered like one that does not",
+  async run(fixture) {
+    const plain: MuxSpaceRequest = { cwd: "/tmp/conformance-worktree", label: "conformance-worktree" };
+    const withFact: MuxSpaceRequest = { ...plain, worktree: { repoRoot: "/tmp/conformance-repo" } };
+    const [without, withIt] = [await spaceAnswerIn(fixture, plain), await spaceAnswerIn(fixture, withFact)];
+    const problems: string[] = [];
+    for (const field of ["outcome", "cwd", "spaceLabel", "spacesAdded"] as const) {
+      if (without[field] !== withIt[field]) {
+        problems.push(`${field} is ${String(without[field])} without the worktree fact and ${String(withIt[field])} with it`);
+      }
+    }
+    if (without.valueKeys.join() !== withIt.valueKeys.join()) {
+      problems.push(`the answer carries [${without.valueKeys.join(", ")}] without the fact and [${withIt.valueKeys.join(", ")}] with it`);
+    }
+    return problems;
+  },
+};
+
 const declaredPaneFactsArePopulated: MuxWorldCheck = {
   name: "a declared pane fact is actually populated",
   run(fixture) {
@@ -967,6 +1056,93 @@ const unsupportedKeysAreRefused: MuxWorldCheck = {
       if (key === null) return [...problems, "every key in the alphabet is declared unsupported"];
       const sent = await adapter.writeKeys(pane.paneId, [key]);
       if (!sent.ok) problems.push(`"${key}" is not declared unsupported but answered ${describeRefusal(sent)}`);
+      return problems;
+    });
+  },
+};
+
+/**
+ * How {@link MuxConformanceWorld.failNextWrite} and {@link MuxConformanceWorld.failNextKeys} make the next
+ * write fail: no answer in time, a no from the multiplexer, or a connection closed after the request went out.
+ */
+export type MuxWriteFailure = "stall" | "refuse" | "closed";
+
+/**
+ * The contract for a write or a key (M100 spec 03): a write or a key whose request went out and got no
+ * answer, by a time-out or by a closed connection, answers `unconfirmed`; a multiplexer that cannot be
+ * reached answers `unreachable`. The text may have reached the pane before the multiplexer stopped
+ * answering, and a refusal tells the Send Protocol that nothing was typed, so a person's Resend would
+ * type it twice. A write the multiplexer answered with a no stays a refusal, and is never
+ * `unconfirmed`: nothing landed, and a retry is safe.
+ *
+ * The closed connection applies to an adapter with a connection ({@link MuxConformanceWorld.connection}).
+ * The adapters that run one process per call (tmux, zellij, Tern) have no such case: the process
+ * exits with an answer or runs out of time, and the time-out is already checked here.
+ */
+const aWriteTimeOutIsNotARefusal: MuxWorldCheck = {
+  name: "a text write whose call times out or loses its connection answers `unconfirmed`; one the multiplexer refuses answers a refusal",
+  run(fixture) {
+    return inWorld(fixture, async (world) => {
+      const { adapter } = world;
+      if (!declares(adapter, "typeText")) return [];
+      const fail = world.failNextWrite?.bind(world);
+      if (fail === undefined) return ["the adapter declares typeText, and the fixture's world cannot make a write time out or be refused (failNextWrite)"];
+      const pane = livePanes(await adapter.snapshot()).at(0);
+      if (pane === undefined) return ["the fixture's world has no pane to write to"];
+      const problems: string[] = [];
+      fail("stall");
+      const stalled = await adapter.typeText(pane.paneId, "stalled");
+      if (stalled.ok) problems.push("a text write whose call timed out answered ok");
+      if (!stalled.ok && stalled.reason !== "unconfirmed") problems.push(`a text write whose call timed out answered ${describeRefusal(stalled)}, not \`unconfirmed\``);
+      fail("refuse");
+      const refused = await adapter.typeText(pane.paneId, "refused");
+      if (refused.ok) problems.push("a text write the multiplexer refused answered ok");
+      if (!refused.ok && refused.reason === "unconfirmed") problems.push("a text write the multiplexer refused answered `unconfirmed`, as if it may have landed");
+      if (world.connection === true) {
+        fail("closed");
+        const closed = await adapter.typeText(pane.paneId, "closed");
+        if (closed.ok) problems.push("a text write whose connection closed before the answer answered ok");
+        if (!closed.ok && closed.reason !== "unconfirmed") problems.push(`a text write whose connection closed before the answer answered ${describeRefusal(closed)}, not \`unconfirmed\``);
+      }
+      const after = await adapter.typeText(pane.paneId, "after");
+      if (!after.ok) problems.push(`the write after a failed one answered ${describeRefusal(after)}: the failure is one write's, not the pane's`);
+      return problems;
+    });
+  },
+};
+
+/**
+ * The same rule for keys (M100 spec 03): keys whose call timed out, or whose connection closed after
+ * the request went out, may still land, so the write answers `unconfirmed`. A submit key that answered a refusal here would end a send as "typed, not submitted"
+ * with a Resend offer, and the Resend would press it twice. Keys the multiplexer refused stay a refusal.
+ */
+const aKeyTimeOutIsNotARefusal: MuxWorldCheck = {
+  name: "a key write whose call times out or loses its connection answers `unconfirmed`; one the multiplexer refuses answers a refusal",
+  run(fixture) {
+    return inWorld(fixture, async (world) => {
+      const { adapter } = world;
+      if (!declares(adapter, "sendKeys")) return [];
+      const fail = world.failNextKeys?.bind(world);
+      if (fail === undefined) return ["the adapter declares sendKeys, and the fixture's world cannot make a key write time out or be refused (failNextKeys)"];
+      const pane = livePanes(await adapter.snapshot()).at(0);
+      if (pane === undefined) return ["the fixture's world has no pane to press keys in"];
+      const problems: string[] = [];
+      fail("stall");
+      const stalled = await adapter.writeKeys(pane.paneId, ["Enter"]);
+      if (stalled.ok) problems.push("a key write whose call timed out answered ok");
+      if (!stalled.ok && stalled.reason !== "unconfirmed") problems.push(`a key write whose call timed out answered ${describeRefusal(stalled)}, not \`unconfirmed\``);
+      fail("refuse");
+      const refused = await adapter.writeKeys(pane.paneId, ["Enter"]);
+      if (refused.ok) problems.push("a key write the multiplexer refused answered ok");
+      if (!refused.ok && refused.reason === "unconfirmed") problems.push("a key write the multiplexer refused answered `unconfirmed`, as if it may have landed");
+      if (world.connection === true) {
+        fail("closed");
+        const closed = await adapter.writeKeys(pane.paneId, ["Enter"]);
+        if (closed.ok) problems.push("a key write whose connection closed before the answer answered ok");
+        if (!closed.ok && closed.reason !== "unconfirmed") problems.push(`a key write whose connection closed before the answer answered ${describeRefusal(closed)}, not \`unconfirmed\``);
+      }
+      const after = await adapter.writeKeys(pane.paneId, ["Enter"]);
+      if (!after.ok) problems.push(`the key write after a failed one answered ${describeRefusal(after)}: the failure is one write's, not the pane's`);
       return problems;
     });
   },
@@ -1181,6 +1357,72 @@ const focusFollowsTheMultiplexer: MuxWorldCheck = {
   },
 };
 
+/** Which pane, tab and space the snapshot calls focused, as one comparable line. */
+function focusLine(snapshot: MuxSnapshot, ignore: string): string {
+  const panes = snapshot.panes.filter((pane) => pane.focused && pane.paneId !== ignore).map((pane) => pane.paneId);
+  const tabs = snapshot.tabs.filter((tab) => tab.focused).map((tab) => tab.tabId);
+  const spaces = snapshot.spaces.filter((space) => space.focused).map((space) => space.spaceId);
+  return `panes [${panes.toSorted().join(", ")}] tabs [${tabs.toSorted().join(", ")}] spaces [${spaces.toSorted().join(", ")}]`;
+}
+
+/**
+ * The contract's *A split never moves focus* rule and the meaning of `splitPane` (M110): the new pane is in
+ * the anchor's tab, its id is new and transport-safe, the anchor is still there, and no pane, tab or space
+ * changed its focus. Twice: with the anchor in the focused tab, and with the anchor in a background tab,
+ * because a multiplexer that brings the anchor's tab forward to split it passes the first and fails the
+ * second. An adapter that declares `splitPane` absent must refuse it, and must not have made a pane.
+ */
+const aSplitNeverMovesFocus: MuxWorldCheck = {
+  name: "a split puts a new pane in the anchor's tab and moves no focus, in the focused tab and in a background tab",
+  run(fixture) {
+    return inWorld(fixture, async (world) => {
+      const { adapter } = world;
+      const panes = livePanes(await adapter.snapshot());
+      const front = panes.at(0);
+      const back = panes.find((pane) => front !== undefined && pane.tabId !== front.tabId);
+      if (front === undefined) return ["the fixture's world has no pane to split"];
+      if (!declares(adapter, "splitPane")) {
+        const before = (await adapter.snapshot()).panes.length;
+        const split = await adapter.splitPane({ paneId: front.paneId, direction: "right" });
+        if (split.ok) return ["splitPane is declared absent but the call SUCCEEDED"];
+        const after = (await adapter.snapshot()).panes.length;
+        return after === before ? [] : [`splitPane is declared absent, answered ${describeRefusal(split)}, and the pane count moved from ${String(before)} to ${String(after)}`];
+      }
+      if (back === undefined) return ["the fixture's world has no two tabs to split in front of and behind"];
+      // The operator's screen shows the front pane's tab. A world with no terminal has no focus to put there,
+      // and then both anchors are "background" and the check still holds.
+      await world.focusOutOfBand?.(front.paneId);
+      const problems: string[] = [];
+      const cases = [
+        { where: "the focused tab", anchor: front, direction: "right" },
+        { where: "a background tab", anchor: back, direction: "down" },
+      ] as const;
+      for (const { where, anchor, direction } of cases) {
+        const before = await adapter.snapshot();
+        const split = await adapter.splitPane({ paneId: anchor.paneId, direction });
+        if (!split.ok) {
+          problems.push(`splitPane is declared but answered ${describeRefusal(split)} for an anchor in ${where}`);
+          continue;
+        }
+        const made = split.value.paneId;
+        const after = await adapter.snapshot();
+        if (before.panes.some((pane) => pane.paneId === made)) problems.push(`a split in ${where} answered the existing pane "${made}"`);
+        if (!isValidMuxId(made)) problems.push(`a split in ${where} minted the non-transport-safe id "${made}"`);
+        if (split.value.tabId !== anchor.tabId) problems.push(`a split in ${where} answered tab "${split.value.tabId}", not the anchor's "${anchor.tabId}"`);
+        const listed = after.panes.find((pane) => pane.paneId === made);
+        if (listed === undefined) problems.push(`a split in ${where} answered "${made}" and the snapshot does not list it`);
+        else if (listed.tabId !== anchor.tabId) problems.push(`the pane a split in ${where} made sits in tab "${listed.tabId}", not the anchor's "${anchor.tabId}"`);
+        if (listed?.focused === true) problems.push(`the pane a split in ${where} made took the focus`);
+        if (!after.panes.some((pane) => pane.paneId === anchor.paneId && pane.alive)) problems.push(`a split in ${where} lost its anchor "${anchor.paneId}"`);
+        const was = focusLine(before, made);
+        const is = focusLine(after, made);
+        if (was !== is) problems.push(`a split in ${where} moved the focus: ${was} before, ${is} after`);
+      }
+      return problems;
+    });
+  },
+};
+
 /**
  * Checks that WRITE. Fixture worlds only — never point these at a live multiplexer; they type into
  * panes, rename them, and kill them.
@@ -1188,6 +1430,7 @@ const focusFollowsTheMultiplexer: MuxWorldCheck = {
 export const MUX_WORLD_CHECKS: readonly MuxWorldCheck[] = [
   refreshSeesASilentChange,
   declaredCapabilitiesWork,
+  aWorktreeFactChangesNothingTheCallerSees,
   declaredPaneFactsArePopulated,
   aPrintedTitleIsNeverAnOperatorLabel,
   identitySurvivesPerturbation,
@@ -1195,8 +1438,11 @@ export const MUX_WORLD_CHECKS: readonly MuxWorldCheck[] = [
   sendsKeepTheirOrder,
   unsupportedKeysAreRefused,
   aGonePaneAnswersGone,
+  aWriteTimeOutIsNotARefusal,
+  aKeyTimeOutIsNotARefusal,
   revisionMovesWithContent,
   scrollbackReachesFurther,
   watchKeepsItsPromise,
   focusFollowsTheMultiplexer,
+  aSplitNeverMovesFocus,
 ];

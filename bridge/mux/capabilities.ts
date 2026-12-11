@@ -17,6 +17,7 @@
 //    It is host-local for every adapter because a mux adapter is host-local by rule (ADR 0011).
 
 import { formatMuxKey, parseMuxKey } from "./keys.ts";
+import { PANE_SIGNAL_KINDS, type PaneSignalKind } from "./pane-signals.ts";
 
 /**
  * Every capability an adapter may declare, in Collie's words.
@@ -36,6 +37,7 @@ export const MUX_CAPABILITIES = [
   "closePane",
   "setFocus",
   "createTab",
+  "splitPane",
   "renameTab",
   "renameSpace",
   "closeTab",
@@ -44,6 +46,7 @@ export const MUX_CAPABILITIES = [
   "pushTopologyEvents",
   "pushPaneEvents",
   "listSessions",
+  "sendTurn",
   "steerTurn",
   "abortTurn",
   "starters",
@@ -98,6 +101,8 @@ export const MUX_CAPABILITY_ROUTES = {
   setFocus:
     "POST /api/pane/:id/focus — the pane action sheet's \"Show in terminal\" row, the one act by which the phone moves the operator's own screen. Absent ⇒ the row is not there (hide the meaningless), and the phone can still SEE which pane the terminal shows, because `MuxPane.focused` is on the floor.",
   createTab: "POST /api/tab — a new tab in a space, opening a fresh shell.",
+  splitPane:
+    "POST /api/launch — a start as a new pane beside a pane. `place: { kind: \"pane\", anchorPaneId, direction }` (M110): the new pane takes half of the anchor pane's area, on its right or below it, in the anchor's tab, and the focus never moves. Exactly that and nothing more: a ratio, `left`, `up` or a split of the whole tab is a capability of its own when it comes. Absent ⇒ the start answers `launch.place_unsupported` before anything is touched.",
   renameTab:
     "POST /api/tab/:id/rename. A durable agent declares it from its own `caps.rename` (WIRE.md section 7.8); every other adapter declares it from its multiplexer's tab rename.",
   renameSpace:
@@ -112,6 +117,8 @@ export const MUX_CAPABILITY_ROUTES = {
     "bridge/event-poker.ts — one pane's content or status changing arrives as a push. Same fallback, same promise.",
   listSessions:
     "bridge/sessions.ts `SessionRegistry.refresh()`, the OTHER instances of this multiplexer on this machine, each with the endpoint to dial it, so one bridge can front them all. It fills the snapshot's `sessions` list and what `?session=<name>` can select. ABSENT IS THE DEFAULT AND IT IS THE HARMLESS DIRECTION: the registry pins to the primary, the phone sees the one session it saw before this capability existed, and nothing scans anything. Stated here rather than left implicit, because the absence of this key decides whether a filesystem or a process listing is walked at all (M22 counsel).",
+  sendTurn:
+    "POST /api/pane/:id/send and POST /api/send (ADR 0101): text from the phone for a durable agent. Only a durable agent can declare it, from its own `caps.send` (WIRE.md section 4); the phone draws the text box and its send button when it is declared. Absent ⇒ no text box, and with no other control to draw, no bottom block.",
   steerTurn:
     "POST /api/pane/:id/send with `steer: true` (ADR 0101): text for the turn that is running. Only a durable agent can declare it, from its own `caps.steer` (WIRE.md section 4); the phone draws the Steer button in the belt when it is declared. Absent ⇒ no Steer button.",
   abortTurn:
@@ -171,6 +178,14 @@ export interface MuxCapabilityDeclaration {
    * adapter never said.
    */
   readonly topologyLatency: MuxTopologyLatency;
+  /**
+   * Which pane signals this multiplexer's watch reports (bridge/mux/pane-signals.ts): a bell, a request
+   * for a notification, progress, listening ports, a copy to the clipboard. A FACT, declared like
+   * {@link spaces}: it answers "which of these can arrive", never "may the bridge do something", so it is
+   * no capability. Published per session under `mux` in `/api/config`; the phone draws a signal's setting
+   * only where it is declared. Empty by default, the harmless direction: a setting nobody can use stays hidden.
+   */
+  readonly paneSignals: readonly PaneSignalKind[];
 }
 
 /**
@@ -196,6 +211,8 @@ export interface MuxCapabilityInput {
   readonly spaces?: MuxSpaceCapacity;
   /** Required — see {@link MuxCapabilityDeclaration.topologyLatency} for why there is no default. */
   readonly topologyLatency: MuxTopologyLatency;
+  /** The pane signals the watch reports. Omitted reads as none. */
+  readonly paneSignals?: readonly PaneSignalKind[];
 }
 
 /**
@@ -221,6 +238,7 @@ export function declareCapabilities(input: MuxCapabilityInput): MuxCapabilityDec
     closePane: claimed.has("closePane"),
     setFocus: claimed.has("setFocus"),
     createTab: claimed.has("createTab"),
+    splitPane: claimed.has("splitPane"),
     renameTab: claimed.has("renameTab"),
     renameSpace: claimed.has("renameSpace"),
     closeTab: claimed.has("closeTab"),
@@ -229,6 +247,7 @@ export function declareCapabilities(input: MuxCapabilityInput): MuxCapabilityDec
     pushTopologyEvents: claimed.has("pushTopologyEvents"),
     pushPaneEvents: claimed.has("pushPaneEvents"),
     listSessions: claimed.has("listSessions"),
+    sendTurn: claimed.has("sendTurn"),
     steerTurn: claimed.has("steerTurn"),
     abortTurn: claimed.has("abortTurn"),
     starters: claimed.has("starters"),
@@ -242,6 +261,8 @@ export function declareCapabilities(input: MuxCapabilityInput): MuxCapabilityDec
     notes: input.notes ?? {},
     spaces: input.spaces ?? "many",
     topologyLatency: input.topologyLatency,
+    // In the list's own order, each kind once, so two declarations of the same set compare equal.
+    paneSignals: PANE_SIGNAL_KINDS.filter((kind) => input.paneSignals?.includes(kind) === true),
   };
 }
 

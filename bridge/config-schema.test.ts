@@ -38,9 +38,11 @@ const EXEMPT = {
   // The launcher's statement about this process, not the operator's about this Collie.
   COLLIE_PLUGIN_ROOT: "the checkout this binary runs from, injected by the launcher",
   COLLIE_SUPERVISOR: "which service manager is in front of this process",
+  COLLIE_PARTS_DIR: "the linked parts folder the service pins so the bridge reads the CLI's folder (cli/unit.ts, M99)",
   // Template tokens and test switches, never read from an environment at all.
   COLLIE_VERSION: "a token `collie docs` substitutes into a page",
   COLLIE_DOCS_TABLE: "a token `collie docs` substitutes into a page",
+  COLLIE_THEME_DOCS: "a token `collie theme skill` substitutes into its brief (cli/theme-skill.ts)",
   COLLIE_BIN: "a token `collie skill install` substitutes into the walky talky skill (cli/skill-install.ts)",
   COLLIE_REGEN_SOLO_BASELINE: "a switch that regenerates a test fixture",
   COLLIE_TEST_LOOPBACK: "a test switch: durable wire tests dial 127.0.0.1 instead of a Unix socket, as they must on Windows",
@@ -54,6 +56,10 @@ const EXEMPT = {
     "the Windows off switch for the access-list repair (bridge/owner-only.ts), documented in docs/security.md only, never a settings card",
   COLLIE_PACK_SECRET:
     "named only in the update runner's redaction list, so it is a name to scrub and not a value read",
+  COLLIE_API_TOKEN:
+    "the client token `collie api` sends (cli/api.ts), read from the caller's own environment; a token in a settings file would be a secret in a config file, so it is never a setting",
+  COLLIE_TOKEN:
+    "a developer script's own variable (scripts/capture-fixture.sh, scripts/crew-mux-probe.ts), named in the local key's refusal (bridge/error-codes.ts `local.no_text`); the bridge never reads it",
 } satisfies Record<string, string>;
 
 /** Just the names, so a lookup by a grepped string does not need an index signature. */
@@ -93,6 +99,13 @@ function scan(): Found[] {
     .toSorted((a, b) => a.env.localeCompare(b.env));
 }
 
+/**
+ * The first scan reads every source file under bridge/ and cli/. On Linux that takes well under a
+ * second. On the Windows VM, cold after a fresh checkout, it took 5 to 14 s (the stage/next run,
+ * 2026-11-20), and 0.04 to 0.4 s once the files were cached.
+ */
+const COLD_TREE_MS = 30_000;
+
 describe("the schema names every setting", () => {
   test("every COLLIE_* name in bridge/ and cli/ has a row or a named exemption", () => {
     const missing = scan()
@@ -104,7 +117,7 @@ describe("the schema names every setting", () => {
         ? ""
         : `add a row to bridge/config-schema.ts for: ${missing.join(", ")}`,
     ).toEqual([]);
-  });
+  }, COLD_TREE_MS);
 
   test("the exemption list is live — every entry is still a name the tree uses", () => {
     const found = new Set(scan().map((f) => f.env));

@@ -1,7 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useParams, useRevalidator } from "react-router";
 
 import { RouteHeader, SettingsGear } from "@/components/app-header";
+import { PaneActionsSheet } from "@/components/pane-actions-sheet";
+import { canReorder } from "@/lib/order-move";
+import { tabNestKey, treeMoveIds, treeSpaceMoveRows } from "@/lib/pane-tree";
+import { sendMove, sendParent } from "@/components/move-rows";
+import { useOrder } from "@/hooks/use-order";
 import { ReadOnlyBanner } from "@/components/read-only-banner";
 import { SpaceStrip } from "@/components/space-strip";
 import { SpaceView } from "@/components/space-view";
@@ -10,16 +15,21 @@ import { StatusArea } from "@/components/status-area";
 import { ToastViewport } from "@/components/ui/toast-viewport";
 import { BuildStamp } from "@/components/build-stamp";
 import { UpdateBanner } from "@/components/update-banner";
+import { besideOf, useNewTabOrSheet } from "@/hooks/use-new-tab-or-sheet";
 import { tabCreateKey, useSpaceActions } from "@/hooks/use-spaces";
 import { useNav } from "@/hooks/use-nav";
 import { usePaneOpen } from "@/hooks/use-pane-open";
 import { useScrollMemory } from "@/hooks/use-scroll-memory";
 import { prefetchFolders } from "@/lib/folders";
-import { homePath, newPath, spacePath } from "@/lib/nav";
-import { ambientHost } from "@/lib/hosts";
+import { homePath, newPath, panePath, spacePath } from "@/lib/nav";
+import { queueSidebarReveal } from "@/lib/new-over";
+import { useWidthClass } from "@/hooks/use-width-class";
+import { pickTabPane } from "@/lib/tab-pane-memory";
+import type { WorkspaceView } from "@/lib/types";
+import { ambientHost, paneScope } from "@/lib/hosts";
 import { scopeKey } from "@/lib/scope";
 import { setStatus } from "@/lib/status";
-import { isReadOnly } from "@/lib/types";
+import { isReadOnly, type AgentView } from "@/lib/types";
 import { usePairing } from "@/lib/pairing";
 import { useRootData } from "@/lib/route-data";
 
@@ -31,7 +41,10 @@ export function SpaceRoute() {
   const { spaceId = "" } = useParams();
   const nav = useNav();
   const revalidator = useRevalidator();
-  const { newTab, creatingTab, creatingSpace } = useSpaceActions();
+  const actions = useSpaceActions();
+  const { creatingTab, creatingSpace } = actions;
+  // The tab row's "+" offers the machine's agents in a sheet, or makes the shell it always made (M91).
+  const plus = useNewTabOrSheet(actions, data.scope);
   // The New page's Favourites and Recent, read once ahead of the tap so the page opens at its final
   // height (lib/folders.ts). Once per mount, for the machine this view shows.
   const folderHost = data.scope?.host;
@@ -41,6 +54,19 @@ export function SpaceRoute() {
   }, [folderHost, folderSession]);
   // Either write gate refusing locks the tab strip's rename/close the same way (see ReadOnlyBanner).
   const { refused: notPaired } = usePairing();
+  const readOnly = isReadOnly(data.device) || notPaired;
+  // Moving a pane in its tab (ADR 0202): where the front machine takes `POST /api/order` and this device may write.
+  const orderRoute = useOrder(undefined);
+  const canMoveRows = canReorder({ route: orderRoute, writable: !readOnly && data.stale !== true });
+  const [held, setHeld] = useState<AgentView | null>(null);
+  // Whether the held row can move (lib/order-move.ts `canReorder`), as the list that drew it answered: its Move
+  // entries follow the same answer its drag did.
+  const [heldMovable, setHeldMovable] = useState(false);
+  const holdRow = useCallback((pane: AgentView, movable: boolean) => {
+    setHeld(pane);
+    setHeldMovable(movable);
+  }, []);
+  const herd = useMemo(() => [...data.agents, ...data.shellPanes], [data.agents, data.shellPanes]);
 
   // Tab selection is ephemeral view state (no deep-link need). Reset it when the space changes:
   // navigating /space/a → /space/b does NOT remount this route (same element, new param), so without
@@ -51,6 +77,7 @@ export function SpaceRoute() {
   if (tabSpace !== spaceId) {
     setTabSpace(spaceId);
     setTab(null);
+    setHeld(null);
   }
 
   const selectedWs = data.workspaces.find((w) => w.workspaceId === spaceId);
@@ -97,6 +124,23 @@ export function SpaceRoute() {
     }
   }, [gone, data.bridge, data.error, data.scope, nav, spaceId]);
 
+  // ON A LARGE SCREEN THE SPACE HAS NO PAGE OF ITS OWN (ADR 0173): the Dashboard shows every
+  // Space as a column and the pane view shows a Space's tabs and panes. So `/space/:id` opens the pane view of the
+  // Space's open tab, at the pane that tab last showed, with the sidebar on that row (lib/new-over.ts); a Space
+  // with no pane has no column there either, and opens the Dashboard at its top. The phone, the tablet and Large-screen layout Off keep this page. The move
+  // is sideways (`side`), so Back goes where the space address would have gone back to.
+  const wide = useWidthClass() === "expanded";
+  const landing = wide && selectedWs !== undefined ? landingPane(selectedWs, [...data.agents, ...data.shellPanes], navHost) : undefined;
+  const redirect = !wide || selectedWs === undefined ? null : landing === undefined ? homePath(data.scope) : panePath(landing.paneId, data.scope);
+  const landingId = landing?.paneId;
+  useEffect(() => {
+    if (redirect === null) return;
+    if (landingId !== undefined) queueSidebarReveal(landingId);
+    nav.side(redirect);
+  }, [redirect, landingId, nav]);
+  // A Space that is not (or no longer) in the snapshot draws nothing either: the effect above takes it to the Dashboard.
+  if (wide) return null;
+
   return (
     <div className="mx-auto flex min-h-0 w-full max-w-screen-sm flex-1 flex-col">
       {/* The space header: same shell as the dashboard, minus the session switcher (you switch
@@ -140,7 +184,13 @@ export function SpaceRoute() {
               agents={data.agents}
               selected={tab}
               onSelect={switchTab}
-              onNewTab={newTab}
+              onNewTab={(workspaceId) =>
+                plus.request({
+                  workspaceId,
+                  label: selectedWs.label,
+                  beside: besideOf([...data.agents, ...data.shellPanes], workspaceId, navHost),
+                })
+              }
               onNewStarters={() => nav.down(newPath({ machine: data.scope.host, session: data.scope.session }))}
               creatingTab={creatingTab.has(tabCreateKey(selectedWs.workspaceId, data.scope))}
               scope={data.scope}
@@ -164,9 +214,17 @@ export function SpaceRoute() {
                 onOpen={paneOpen.open}
                 glideKeyOf={paneOpen.glideKeyOf}
                 onPress={paneOpen.press}
+                onHold={holdRow}
+              {...(!readOnly && data.stale !== true ? { onSeen: () => void revalidator.revalidate() } : {})}
+                {...(canMoveRows ? { onMove: (pane: AgentView, move) => sendMove(move, paneScope(data.scope, pane, data.servers, data.sessions), () => revalidator.revalidate()) } : {})}
+                {...(!readOnly && data.stale !== true ? { onParent: (pane: AgentView, parent: AgentView | null) => sendParent(pane.paneId, parent?.paneId ?? null, paneScope(data.scope, pane, data.servers, data.sessions), () => revalidator.revalidate()) } : {})}
                 host={navHost}
+                scope={data.scope}
+                servers={data.servers}
+                sessions={data.sessions}
               />
             </main>
+            {plus.sheet}
           </>
         )}
 
@@ -182,6 +240,36 @@ export function SpaceRoute() {
       <ToastViewport>
         <StatusArea />
       </ToastViewport>
+
+      <PaneActionsSheet
+        open={held !== null}
+        onClose={() => setHeld(null)}
+        pane={held}
+        scope={held === null ? data.scope : paneScope(data.scope, held, data.servers, data.sessions)}
+        readOnly={readOnly}
+        savedCopy={data.stale === true}
+        onRenamed={() => revalidator.revalidate()}
+        onClosed={() => revalidator.revalidate()}
+        herd={herd}
+        onSeenChange={() => revalidator.revalidate()}
+        // Put under another session, or out of its parent (ADR 0205): a space's list is always in place order.
+        parent={{ tabs: data.tabs }}
+        // Move up and down (ADR 0202): across the whole space when showing all tabs, or within the selected tab.
+        // A space's view nests by tab, so only roots take part, and a child drawn under its parent has none (ADR 0204).
+        {...(held !== null && heldMovable
+          ? tab === null
+            ? { move: { rows: treeSpaceMoveRows(herd, held, tabNestKey, data.tabs), axis: "y" as const } }
+            : { move: { ids: treeMoveIds(herd, held, tabNestKey), axis: "y" as const } }
+          : {})}
+      />
     </div>
   );
+}
+
+/** The pane `/space/:id` opens on a large screen: the open tab's last pane (lib/tab-pane-memory.ts), else the Space's first. */
+export function landingPane(space: WorkspaceView, panes: readonly AgentView[], host: string | undefined): AgentView | undefined {
+  const here = panes.filter((p) => p.workspaceId === space.workspaceId && (p.host ?? undefined) === host);
+  const tabId = space.activeTabId;
+  const inTab = here.filter((p) => p.tabId === tabId);
+  return pickTabPane(inTab.length > 0 ? inTab : here, { host, tabId });
 }

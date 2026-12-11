@@ -1,4 +1,5 @@
 import { emptyConfigLayer } from "../bridge/config-source.ts";
+import { CREW_JSON_MAX } from "../bridge/crew/guarded-body.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { get as httpGet } from "node:http";
@@ -7,10 +8,13 @@ import { dirname, join } from "node:path";
 import { createServer } from "node:net";
 
 import { HOST } from "../bridge/host.ts";
+import { EMPTY_CLIENT_TOKENS, mintClientToken, writeClientTokensFile } from "../bridge/client-tokens.ts";
+import { writeTricksFeature } from "../bridge/tricks/feature-switch.ts";
 import type { JsonValue } from "../bridge/json.ts";
 import { EXIT } from "../cli/io.ts";
 import { askSocket, cmdWalkySend, cmdWalkyStatus, type WalkyDeps } from "../cli/walky.ts";
-import { asJsonObject, asJsonString } from "../web/src/lib/json.ts";
+import { asJsonObject, asJsonString, parseJsonObject, type JsonObject } from "../web/src/lib/json.ts";
+import type { AskReply } from "../web/src/lib/surface/ask.ts";
 import { signMessage } from "../bridge/walky/canonical.ts";
 import { walkySocketPath } from "../bridge/walky/socket.ts";
 import { readReceiptsAnswer, readWalkyReport } from "../bridge/walky/parse.ts";
@@ -124,6 +128,23 @@ let root: string;
  * about them look identical. That is what let the beta.9 bug ship. `node:http` performs no content
  * decoding, so the assertion "encoding claimed ⟺ bytes gzipped" is actually decidable.
  */
+// The runner's PATH in `GET /api/tricks` (int/1.29.0, d4de087c0), through the running bridge: only the
+// host's own CLI (its local read credential) gets `path`; a paired phone's reply has no such key.
+describe("the tricks list: the runner's PATH for the local CLI only, through a real request", () => {
+  test("a phone-style request gets no `path`, and the local CLI request gets it", async () => {
+    // The bridge names the PATH only once its tricks folder exists (service.ts `folderExists`).
+    mkdirSync(join(lead.home, ".config", "collie", "tricks"), { recursive: true });
+    const local = async (): Promise<JsonObject | undefined> => parseJsonObject(await (await lead.localApi("/api/tricks?bound=1")).text());
+    await waitFor(async () => asJsonString((await local())?.path) !== undefined, 10_000, () => "the local CLI read never carried `path`");
+    expect((await local())?.path).toBe(process.env.PATH ?? "");
+    const phone = await fetch(`${lead.origin()}/api/tricks?bound=1`, { headers: await lead.pairingAuth() });
+    expect(phone.status).toBe(200);
+    const body = parseJsonObject(await phone.text());
+    expect(body).toBeDefined();
+    expect(body !== undefined && "path" in body).toBe(false);
+  });
+});
+
 async function rawGet(
   target: string,
   headers: Record<string, string>,
@@ -152,6 +173,14 @@ async function rawGet(
     req.on("error", reject);
   });
 }
+
+/**
+ * The one named space every fake Herdr workspace carries (M98). A walky talky message from an agent
+ * reaches only the panes of its own space, so the cases that send between machines need their panes in
+ * one space, and a named one: an unnamed space belongs to one machine and never joins another's. The
+ * border cases below sign a message from another space by hand.
+ */
+const SHARED_SPACE = "work";
 
 /** One end of the crew: a scratch state dir, a fake Herdr, and a child bridge we can respawn. */
 class Instance {
@@ -183,7 +212,7 @@ class Instance {
   startHerdr(): void {
     this.herdr = startFakeHerdr({
       socketPath: this.socketPath,
-      workspaceLabel: this.name,
+      workspaceLabel: SHARED_SPACE,
       panes: [{ paneId: this.paneId, tabId: "t1", workspaceId: "w1", label: this.name, text: this.paneText }],
     });
   }
@@ -315,11 +344,29 @@ class Instance {
     return { authorization: `Bearer ${this.pairedToken}`, origin: this.origin() };
   }
 
-  /** A GET or other READ of this instance's `/api/*`, carrying its local credential. */
+  /**
+   * A GET or other READ of this instance's `/api/*`, as a paired device: the pairing token, and no
+   * `Origin` unless the caller sets one. A paired device, not the local key, because the local key
+   * reads no screen or message (bridge/local-key.ts) and most of these reads are panes, the crew and
+   * the walky list.
+   */
   async api(path: string, init: RequestInit = {}): Promise<Response> {
+    const headers = new Headers(init.headers);
+    headers.set("authorization", await this.pairedBearer());
+    return fetch(`${this.origin()}${path}`, { ...init, headers });
+  }
+
+  /** A READ of this instance's `/api/*` with the host's local key, exactly as the CLI sends it. */
+  async localApi(path: string, init: RequestInit = {}): Promise<Response> {
     const headers = new Headers(init.headers);
     for (const [name, value] of Object.entries(await this.localAuth())) headers.set(name, value);
     return fetch(`${this.origin()}${path}`, { ...init, headers });
+  }
+
+  /** The `Authorization` value of {@link pairingAuth}, claiming the token first if need be. */
+  private async pairedBearer(): Promise<string> {
+    await this.pairingAuth();
+    return `Bearer ${this.pairedToken ?? ""}`;
   }
 
   /** A write to this instance's `/api/*`, carrying a real pairing token and a same-origin `Origin`. */
@@ -407,7 +454,7 @@ interface Captured {
 function depsFor(instance: Instance, captured: Captured): CrewDeps {
   const ctx: CliContext = {
     root: join(import.meta.dir, ".."),
-    instance: null,
+    instance: "collie",
     configDir: join(instance.home, "config"),
     home: instance.home,
     env: { COLLIE_POLL_MS: "300" },
@@ -510,11 +557,25 @@ describe("solo zero-tax, measured rather than inferred", () => {
     const packed = await fetch(`${base}${CREW_HELLO_PATH}`);
     expect(packed.status).toBe(unknown.status);
     expect(packed.headers.get("x-crew-protocol")).toBeNull();
-    // Today's codes, WITH the host's own read credential (ADR 0086): reads need the pairing token,
-    // and a drill that sends none would measure the gate and not the routes.
+    // Today's codes, WITH a credential (ADR 0086): reads need the pairing token, and a drill that
+    // sends none would measure the gate and not the routes. The host's local key reads the snapshot
+    // and the config, and no pane (bridge/local-key.ts); a paired device reads all three.
+    expect((await lead.localApi(`/api/snapshot`)).status).toBe(200);
+    expect((await lead.localApi(`/api/config`)).status).toBe(200);
+    const paneByKey = await lead.localApi(`/api/pane/${encodeURIComponent(lead.paneId)}`);
+    expect(paneByKey.status).toBe(403);
+    expect(asJsonString(parseJsonObject(await paneByKey.text())?.code)).toBe("local.no_text");
     expect((await lead.api(`/api/snapshot`)).status).toBe(200);
     expect((await lead.api(`/api/config`)).status).toBe(200);
     expect((await lead.api(`/api/pane/${encodeURIComponent(lead.paneId)}`)).status).toBe(200);
+  });
+
+  test("the host's local key gets a text-free snapshot: no title, no ask, no held send", async () => {
+    const byKey = parseJsonObject(await (await lead.localApi(`/api/snapshot`)).text());
+    const panes = Array.isArray(byKey?.agents) ? byKey.agents : [];
+    expect(panes.length).toBeGreaterThan(0);
+    const allowed = ["paneId", "kind", "agent", "hasSession", "status", "host", "session", "model", "workspaceLabel", "workspaceNumber", "lastActiveAt"];
+    for (const p of panes) for (const key of Object.keys(parseJsonObject(JSON.stringify(p)) ?? {})) expect(allowed).toContain(key);
   });
 
   test("with no credential every read is 403 but health, and a wrong one is no better", async () => {
@@ -577,6 +638,80 @@ describe("solo zero-tax, measured rather than inferred", () => {
 });
 
 // ── Enrollment over the real transport ───────────────────────────────────────
+
+// Agent views, lead addition 1 (review 9): who may switch a view and send from one, as REAL requests to a
+// running bridge. A send with a `view` field and the switch need a paired device's own token with write
+// access; the host's local credential and no credential are refused before any body is read. A request
+// that passes the gates reaches the view service, which answers with its own code: proof the gate let it
+// through and nothing else did. Nothing reaches the pane on any of them.
+describe("agent views: the write gate, through real requests (lead addition 1)", () => {
+  const session = "local/w1:p1";
+  const sendBody = JSON.stringify({ id: "view-gate-000001", pane: "w1:p1", text: "hello", view: { trick: "morph", session } });
+  const switchBody = JSON.stringify({ trick: "morph", session, on: true });
+  // Tricks as a whole are off by default, and the view service refuses `trick_off` before it looks for the trick. These tests
+  // prove the write gate for an UNKNOWN trick, so the switch is on for the block and back off after it.
+  beforeAll(() => {
+    writeTricksFeature(lead.stateDir, true);
+  });
+  afterAll(() => {
+    writeTricksFeature(lead.stateDir, false);
+  });
+  const post = (path: string, body: string, headers: Record<string, string>): Promise<Response> =>
+    fetch(`${lead.origin()}${path}`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body });
+
+  test("no credential and the host's local credential are refused 401 or 403 on the send and the switch, and nothing is typed", async () => {
+    const writes = lead.herdr!.writes.length;
+    for (const path of ["/api/send", "/api/trick-views/switch"]) {
+      const body = path === "/api/send" ? sendBody : switchBody;
+      const none = await post(path, body, { origin: lead.origin() });
+      expect([401, 403], `${path} with no credential`).toContain(none.status);
+      const local = await post(path, body, { ...(await lead.localAuth()), origin: lead.origin() });
+      expect(local.status, `${path} with the local credential`).toBe(403);
+    }
+    expect(lead.herdr!.writes.length).toBe(writes);
+  });
+
+  test("a paired device's token passes both gates and reaches the view service, which answers with its own code", async () => {
+    const writes = lead.herdr!.writes.length;
+    const auth = await lead.pairingAuth();
+    const sent = await post("/api/send", sendBody, auth);
+    expect(sent.status).toBe(409);
+    // No trick named `morph` is installed here: the service's gate answers, after both route gates.
+    expect(await sent.json()).toMatchObject({ view: true, code: "no_trick" });
+    const switched = await post("/api/trick-views/switch", switchBody, auth);
+    expect(switched.status).toBe(409);
+    expect(await switched.json()).toMatchObject({ view: true, code: "no_trick" });
+    expect(lead.herdr!.writes.length).toBe(writes);
+  });
+
+  test("rule 12 (review 9, the index.ts wiring): the view service's refusal reaches the bridge's audit.log with the trick, the reason and the address", async () => {
+    const auth = await lead.pairingAuth();
+    const before = readFileSync(join(lead.stateDir, "audit.log"), "utf8").split("\n").length;
+    expect((await post("/api/trick-views/switch", switchBody, auth)).status).toBe(409);
+    let line: JsonObject | undefined;
+    await waitFor(
+      () => {
+        const lines = readFileSync(join(lead.stateDir, "audit.log"), "utf8").split("\n").slice(before - 1).filter((raw) => raw.trim() !== "");
+        line = lines.map((raw) => parseJsonObject(raw)).find((parsed) => parsed?.action === "trick.view.refused");
+        return Promise.resolve(line !== undefined);
+      },
+      10_000,
+      "no trick.view.refused line in audit.log",
+    );
+    // The address is the pane's, with its instance token; the device is the paired one.
+    expect(line).toMatchObject({ action: "trick.view.refused", device: "drill", detail: { trick: "morph", reason: "no_trick", switch: true, address: expect.stringMatching(/^local\/w1:p1#[a-z0-9]+$/u) } });
+  });
+
+  test("the list and a picture take the read gate: no credential and the local key are refused, a paired device reads, and an unknown picture is 404", async () => {
+    expect([401, 403]).toContain((await fetch(`${lead.origin()}/api/trick-views`)).status);
+    expect((await lead.localApi("/api/trick-views")).status).toBe(403);
+    expect((await lead.api("/api/trick-views")).status).toBe(200);
+    const path = "/api/trick-views/media/vs_aaaaaaaaaaaaaaaa/vm_aaaaaaaaaaaaaaaa";
+    expect([401, 403]).toContain((await fetch(`${lead.origin()}${path}`)).status);
+    expect((await lead.localApi(path)).status).toBe(403);
+    expect((await lead.api(path)).status).toBe(404);
+  });
+});
 
 describe("invite → join, end to end", () => {
   let token = "";
@@ -784,6 +919,8 @@ describe("the lead speaks for the crew", () => {
   test("a proxied pane read is byte-identical and keeps its ETag and its 304", async () => {
     const peerId = peer.store()!.self.memberId;
     const path = `/api/pane/${encodeURIComponent(peer.paneId)}?host=${peerId}`;
+    // The lead's local key never reads a member's pane: the refusal comes before the forward.
+    expect((await lead.localApi(path)).status).toBe(403);
     const first = await lead.api(path);
     expect(first.status).toBe(200);
     const etag = first.headers.get("etag");
@@ -811,7 +948,8 @@ describe("the lead speaks for the crew", () => {
     // agree — which is what the original bug violated, and what is asserted below in both directions.
     const peerId = peer.store()!.self.memberId;
     const url = `${lead.origin()}/api/pane/${encodeURIComponent(peer.paneId)}?host=${peerId}`;
-    const auth = await lead.localAuth();
+    const { authorization } = await lead.pairingAuth();
+    const auth = { authorization: authorization ?? "" };
     // Read at the WIRE, via `node:http`: `fetch` inflates a gzip body for us and leaves the header
     // on, which is precisely the confusion that hid the original bug — under `fetch` a lying header
     // and an honest one are indistinguishable. `rawGet` decodes nothing.
@@ -858,6 +996,126 @@ describe("the lead speaks for the crew", () => {
     // had to materialise something under its own state dir.
     expect(readdirSync(lead.stateDir).toSorted()).not.toContain("uploads");
   });
+
+  // M56 spec 12: the hook hold card on a member's pane answers that member's ask. The lead forwards
+  // `POST /api/ask/<id>?host=` over the link and the member's own ask book answers it: it never minted
+  // this id, so it refuses it `ask_unknown` with no key, in its own receipt. Before the forward, the
+  // lead answered 400 ("does not cross a crew link yet") and nothing reached the member.
+  test("an ask answer to a member's pane is forwarded, and the member's own ask route answers it", async () => {
+    const peerId = peer.store()!.self.memberId;
+    const res = await lead.apiWrite(`/api/ask/ask-0123456789abcd?host=${peerId}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ pane: peer.paneId, hash: "0abc12", optionId: "1", origin: "person_tap", via: "hold-card" }),
+    });
+    expect(res.status).toBe(200);
+    // SAFETY: the member's `askRoute` answers an `AskReply` (web/src/lib/surface/ask.ts), read field by field below.
+    const reply = (await res.json()) as AskReply;
+    expect(reply.receipt).toMatchObject({ askId: "ask-0123456789abcd", paneId: peer.paneId, outcome: "refused", reason: "ask_unknown", keys: [] });
+    // Nothing was typed on the member: an id its book never minted sends no key.
+    expect(peer.herdr!.writes).toEqual([]);
+    // Two logs of one tap: the lead's line for the forward, and the member's own, stamped `via: crew`.
+    // Each bridge records its line before it answers, but the append is fire-and-forget (bridge/audit.ts,
+    // `AuditLog.record`): the answer can reach this test before the line reaches the disk. So each
+    // line is waited for, with a bound, and a line that never lands still fails the case (issue 871).
+    const askLines = (at: Instance): string[] => readFileSync(join(at.stateDir, "audit.log"), "utf8").split("\n").filter((line) => line.includes('"action":"ask"'));
+    const leadForward = (): boolean => askLines(lead).some((line) => line.includes(`"host":"${peerId}"`) && line.includes('"forwarded":"http 200"'));
+    const memberAnswer = (): boolean => askLines(peer).some((line) => line.includes('"via":"crew"') && line.includes('"reason":"ask_unknown"'));
+    await waitFor(() => Promise.resolve(leadForward()), 5_000, () => `no forwarded ask line on the lead: ${JSON.stringify(askLines(lead))}`);
+    await waitFor(() => Promise.resolve(memberAnswer()), 5_000, () => `no crew ask line on the member: ${JSON.stringify(askLines(peer))}`);
+  }, 15_000);
+});
+
+// M109 spec 04b: an owner token's write crosses the crew on the client path, on the lead's word (CREW_PROTOCOL §12).
+describe("an owner token across the crew", () => {
+  let owner = "";
+  let kept = 0;
+  const member = (): string => peer.store()!.self.memberId;
+  const keysOn = (pane: string): string => `/api/pane/${encodeURIComponent(pane)}/keys?host=${member()}`;
+  const asOwner = (path: string, body: JsonValue): Promise<Response> =>
+    fetch(`${lead.origin()}${path}`, { method: "POST", headers: { authorization: `Bearer ${owner}`, "content-type": "application/json", "collie-caller": "drill-tui" }, body: JSON.stringify(body) });
+  const lines = (at: Instance, action: string): JsonObject[] =>
+    readFileSync(join(at.stateDir, "audit.log"), "utf8").split("\n").map((l) => parseJsonObject(l)).filter((l): l is JsonObject => l?.action === action);
+  const codeOf = async (res: Response): Promise<string | undefined> => asJsonString(parseJsonObject(await res.text())?.code);
+
+  beforeAll(async () => {
+    const minted = mintClientToken(EMPTY_CLIENT_TOKENS, { name: "drill-tui", level: "read", owner: true, now: Date.now(), lifetimeMs: 3_600_000 });
+    if (!minted.ok) throw new Error(minted.reason);
+    writeClientTokensFile(lead.stateDir, minted.file);
+    owner = minted.token;
+    // Until the lead has swept the member and read its hello, the answer is the lead's own refusal (unreachable,
+    // or the old-member one), which acts on nothing. No keys is the member's own `400` before any key: the wait
+    // types nothing, and that answer proves the client path got through.
+    kept = peer.herdr!.writes.length;
+    let n = 0;
+    let last = "";
+    const answered = async (): Promise<boolean> => {
+      const res = await asOwner(keysOn(peer.paneId), { id: `owner-wait-${++n}`, keys: [] });
+      last = `${res.status} ${(await codeOf(res)) ?? ""}`;
+      return res.status < 500 && !last.endsWith("owner.member_too_old");
+    };
+    await waitFor(answered, 20_000, () => `the member never answered through the lead: ${last}`);
+    expect(peer.herdr!.writes.length).toBe(kept);
+  }, 30_000);
+  // The member's fake Herdr is shared with the cases below, which count its writes from none.
+  afterAll(() => void peer.herdr!.writes.splice(kept));
+
+  test("an owner token's send to a member's pane is forwarded and the member types it", async () => {
+    const before = peer.herdr!.writes.length;
+    const res = await asOwner(keysOn(peer.paneId), { id: "owner-crew-1", keys: ["Enter"] });
+    expect(res.status).toBe(200);
+    expect(peer.herdr!.writes.length).toBe(before + 1);
+    expect(JSON.stringify(peer.herdr!.writes.at(-1))).toContain(peer.paneId);
+  }, 15_000);
+
+  test("the lead's audit names the token and the member; the member's audit names the lead and the caller's label", async () => {
+    const leadId = lead.store()!.self.memberId;
+    const onLead = (): JsonObject | undefined => lines(lead, "keys").find((l) => l.host === member() && l.via === "token");
+    const onMember = (): JsonObject | undefined => lines(peer, "keys").find((l) => l.via === "crew" && l.from === leadId && l.client !== undefined);
+    await waitFor(() => Promise.resolve(onLead() !== undefined && onMember() !== undefined), 5_000, () => `lead ${JSON.stringify(lines(lead, "keys"))} member ${JSON.stringify(lines(peer, "keys"))}`);
+    expect(onLead()?.client).toMatchObject({ kind: "owner", name: "drill-tui", claims: "drill-tui" });
+    expect(onMember()?.client).toEqual({ ...asJsonObject(onLead()?.client), namedBy: "lead" });
+    expect(onMember()?.device).toBe("token:drill-tui");
+    // Never the token or its hash, on either machine.
+    for (const at of [lead, peer]) expect(readFileSync(join(at.stateDir, "audit.log"), "utf8")).not.toContain(owner.slice(12));
+  }, 15_000);
+
+  test("the same request id replays across the hop and acts once", async () => {
+    const before = peer.herdr!.writes.length;
+    const body = { id: "owner-crew-2", keys: ["Escape"] };
+    const first = await asOwner(keysOn(peer.paneId), body);
+    const again = await asOwner(keysOn(peer.paneId), body);
+    expect([first.status, again.status]).toEqual([200, 200]);
+    expect(peer.herdr!.writes.length).toBe(before + 1);
+    expect(await codeOf(await asOwner(keysOn(peer.paneId), { ...body, keys: ["Enter"] }))).toBe("owner.id_reused");
+    expect(peer.herdr!.writes.length).toBe(before + 1);
+  }, 15_000);
+
+  test("the answer to a member's dialog by an owner token is forwarded with id and hash", async () => {
+    const res = await asOwner(`/api/ask/ask-0123456789abce?host=${member()}`, { pane: peer.paneId, hash: "0abc12", optionId: "1", origin: "person_tap", via: "hold-card" });
+    expect(res.status).toBe(200);
+    // SAFETY: the member's `askRoute` answers an `AskReply` (web/src/lib/surface/ask.ts), read field by field below.
+    expect(((await res.json()) as AskReply).receipt).toMatchObject({ askId: "ask-0123456789abce", outcome: "refused", reason: "ask_unknown", keys: [] });
+    const answered = (): JsonObject | undefined => lines(peer, "ask").find((l) => l.via === "crew" && asJsonObject(l.client)?.namedBy === "lead");
+    await waitFor(() => Promise.resolve(answered() !== undefined), 5_000, () => JSON.stringify(lines(peer, "ask")));
+  }, 15_000);
+
+  test("a direct request to the member with the lead's mark and no crew link is refused", async () => {
+    const before = peer.herdr!.writes.length;
+    const init = { method: "POST", headers: { "content-type": "application/json", "x-collie-lead-client": "kind=owner; name=drill-tui; id=abcdefgh" }, body: JSON.stringify({ keys: ["Enter"] }) };
+    const path = `${CREW_PREFIX}client/pane/${encodeURIComponent(peer.paneId)}/keys`;
+    expect((await dialAsLead(path, init, "not-the-secret")).status).toBe(401);
+    await expect(crewFetch(`https://127.0.0.1:${peer.port}${path}`, { ...init, tls: { ca: [peer.store()!.self.certPem], checkServerIdentity: () => undefined } })).rejects.toThrow();
+    expect(peer.herdr!.writes.length).toBe(before);
+  }, 15_000);
+
+  test("a member's dial to another member on the client path is refused", async () => {
+    // Another member: the secret, its own cert. A listener pins its lead (and a deputy) only.
+    const other = mintIdentity({ commonName: "collie-other", sans: ["127.0.0.1"] });
+    const tls = { cert: other.certPem, key: other.keyPem, ca: [peer.store()!.self.certPem], checkServerIdentity: () => undefined };
+    const headers = { authorization: `Bearer ${peer.store()!.crew!.secret}`, "x-crew-protocol": "2", "x-collie-lead-client": "kind=owner; name=drill-tui; id=abcdefgh" };
+    await expect(crewFetch(`https://127.0.0.1:${peer.port}${CREW_PREFIX}client/pane/${encodeURIComponent(peer.paneId)}/keys`, { method: "POST", headers, body: `{"keys":["Enter"]}`, tls })).rejects.toThrow();
+  }, 15_000);
 });
 
 describe("walky talky across the crew (CREW_PROTOCOL §21)", () => {
@@ -887,7 +1145,15 @@ describe("walky talky across the crew (CREW_PROTOCOL §21)", () => {
       10_000,
       "the lead's who never listed the member's pane",
     );
-    expect(await walky(peer, { op: "who" })).toMatchObject({ ok: true, note: expect.stringContaining("run `collie walky who` on the lead (") });
+    // A member asks its lead (M98 spec 04): its own list holds the lead's pane too, and no note says to go elsewhere.
+    await waitFor(
+      async () => JSON.stringify(await walky(peer, { op: "who" })).includes(`"${leadId}/${lead.paneId}#`),
+      10_000,
+      "the member's who never listed the lead's pane",
+    );
+    const memberWho = await walky(peer, { op: "who" });
+    expect(memberWho).toMatchObject({ ok: true, targets: expect.arrayContaining([expect.objectContaining({ address: expect.stringContaining(`${peerId}/${peer.paneId}`) })]) });
+    expect(asJsonObject(memberWho)?.note).toBeUndefined();
 
     // The lead to the member: signed by the lead, so the member verifies the origin too.
     const down = await operatorSend(lead, { id: "wt_crewdown0001", to: `${peerId}/${peer.paneId}`, body: "from the lead" });
@@ -1132,7 +1398,7 @@ describe("a cold handshake priced above the budget", () => {
       expect((await client.snapshot(link)).ok).toBe(true);
       expect(proxy.state.accepts).toBe(2);
       expect((await client.snapshot(link)).ok).toBe(true);
-      expect((await client.proxy(link, "snapshot")).ok).toBe(true);
+      expect((await client.proxy(link, "snapshot", undefined, { bodyMax: CREW_JSON_MAX })).ok).toBe(true);
       expect(proxy.state.accepts).toBe(2);
     } finally {
       proxy.stop();
@@ -1798,6 +2064,18 @@ describe("the standby door and the takeover (RFC §6/§7/§9)", () => {
   const standby = (path: string, init: RequestInit = {}) =>
     fetch(`http://127.0.0.1:${standbyPort}${path}`, init);
   /**
+   * What a phone does before it taps: read the page and take the mark of the lists it showed off the
+   * button (`data-seen`). The tap sends it back in `x-collie-carried`, and the door refuses a missing
+   * or stale one with 409 (`CARRIED_CHANGED`).
+   */
+  async function shownMark(): Promise<string> {
+    const html = await (await standby("/standby")).text();
+    const button = html.match(/<button\b[^>]*\bid="go"[^>]*>/)?.[0] ?? "";
+    const mark = button.match(/\bdata-seen="([^"]*)"/)?.[1];
+    expect({ button, mark }).toEqual({ button: expect.stringContaining('id="go"'), mark: expect.any(String) });
+    return mark!;
+  }
+  /**
    * `GET /crew/v1/hello` at a peer, dialled as the LEAD does it — the exact bytes the lead's own
    * `crew status` reads its answers off. Two factors: the lead's certificate at the handshake and the
    * crew secret in the header.
@@ -2117,7 +2395,9 @@ describe("the standby door and the takeover (RFC §6/§7/§9)", () => {
     const html = await (await standby("/standby")).text();
     expect(html).toContain("Take over");
     expect(html).toContain(`has not called this machine for`);
-    expect(html).toContain(`<button id="go" type="button">Take over</button>`);
+    // The button, by its id and its words: the attribute list is not pinned, because the page adds
+    // marks to it (the `data-seen` mark of the lists shown, which the tap must send back).
+    expect(html).toMatch(/<button\b[^>]*\bid="go"[^>]*>Take over<\/button>/);
     // One witness exists, so the page says who will be asked rather than the two-machine warning.
     expect(html).toContain("ask 1 other machine whether it has called");
   }, 60_000);
@@ -2145,12 +2425,32 @@ describe("the standby door and the takeover (RFC §6/§7/§9)", () => {
     expect(witness.store()!.lead!.memberId).toBe(idOf(hq));
   }, 30_000);
 
+  test("a tap with a stale or missing mark is refused with 409, and nothing is taken over", async () => {
+    const shown = await shownMark();
+    for (const stale of [`${shown}-stale`, "t:-;h:999999", null]) {
+      const headers = new Headers({ authorization: `Bearer ${TOKEN}` });
+      if (stale !== null) headers.set("x-collie-carried", stale);
+      const res = await standby("/standby/takeover", { method: "POST", headers });
+      expect({ status: res.status, answer: await res.json() }).toEqual({
+        status: 409,
+        answer: { ok: false, message: "The list changed. Read it again.", changed: true },
+      });
+    }
+    // Still a deputy: it follows the old lead, holds no crown, and its process did not restart.
+    const kept = aide.store()!;
+    expect(kept.lead?.memberId).toBe(idOf(hq));
+    expect(kept.warrant).not.toBeNull();
+    expect(aide.proc!.exitCode).toBeNull();
+    expect(witness.store()!.lead!.memberId).toBe(idOf(hq));
+  }, 30_000);
+
   test("the takeover: the witness re-pins, and the deputy commits LAST", async () => {
     const aideId = idOf(aide);
     const hqId = idOf(hq);
+    // As a phone does: the mark the page showed rides the tap.
     const res = await standby("/standby/takeover", {
       method: "POST",
-      headers: { authorization: `Bearer ${TOKEN}` },
+      headers: { authorization: `Bearer ${TOKEN}`, "x-collie-carried": await shownMark() },
     });
     // Asserted WITH the body: every refusal here is a sentence, and a bare status would hide the one
     // fact a failure needs (which of RFC §7's steps said no).
@@ -2265,7 +2565,7 @@ describe("walky talky in a crew of four, on the real wire", () => {
 
   /**
    * A Claude Code screen drawn from what Herdr was told to write into the pane, the way
-   * `bridge/surface/protocol.test.ts` draws one: a rule, the box (`❯`, the dim placeholder while it is
+   * `bridge/surface/protocol.rig.ts` draws one: a rule, the box (`❯`, the dim placeholder while it is
    * empty), a rule, the status row. `fake-herdr.ts` answers every `pane.read` with a fixed text, and the
    * Send Protocol will not type a message into a screen it cannot read (`inbox-only: unconfirmed`, no
    * write) nor trust a screen that never reacts to its probe character (`probe failed`). So the pane's
@@ -2303,7 +2603,9 @@ describe("walky talky in a crew of four, on the real wire", () => {
   function startLiveHerdr(at: Instance, label = at.name): void {
     at.herdr = startFakeHerdr({
       socketPath: at.socketPath,
-      workspaceLabel: at.name,
+      // The old member predates walky talky: it keeps a space of its own, so `here` never lists it and the
+      // cases about it stay about the lead's `older member` refusal.
+      workspaceLabel: at === wo ? at.name : SHARED_SPACE,
       panes: [
         {
           paneId: at.paneId,
@@ -2353,8 +2655,10 @@ describe("walky talky in a crew of four, on the real wire", () => {
   ];
 
   /** An agent's send from `from`'s pane over `from`'s own walky socket, the way `collie walky send` does it. */
-  const agentSend = (from: Instance, id: string, to: string, body: string): Promise<JsonValue> =>
-    walky(from, { op: "send", id, to, body, replyTo: null, markers: markersOf(from) });
+  const agentSend = (from: Instance, id: string, to: string, body: string, outside = false): Promise<JsonValue> => {
+    const request = { op: "send", id, to, body, replyTo: null, markers: markersOf(from) };
+    return walky(from, outside ? { ...request, outside } : request);
+  };
 
   /** Every line the bridge typed into `at`'s pane, whole, in order. */
   const typedLines = (at: Instance): string[] =>
@@ -2397,7 +2701,7 @@ describe("walky talky in a crew of four, on the real wire", () => {
   let lastStamp = 0;
   async function postAsMember(
     member: Instance,
-    fields: { id: string; to: string; body: string; at: number; address?: string },
+    fields: { id: string; to: string; body: string; at: number; address?: string; outside?: boolean; space?: string },
   ): Promise<{ status: number; body: JsonValue }> {
     const store = member.store()!;
     const memberId = store.self.memberId;
@@ -2408,7 +2712,8 @@ describe("walky talky in a crew of four, on the real wire", () => {
       v: 1,
       id: fields.id,
       kind: "agent",
-      from: { memberId, address: fields.address ?? self ?? `${memberId}/${member.paneId}`, harness: "claude", label: "drill" },
+      // An agent's message names its space (M98): the shared one the panes sit in, unless a case signs another.
+      from: { memberId, address: fields.address ?? self ?? `${memberId}/${member.paneId}`, harness: "claude", label: "drill", space: { key: fields.space ?? SHARED_SPACE, named: true, label: fields.space ?? SHARED_SPACE } },
       to: fields.to,
       replyTo: null,
       at: fields.at,
@@ -2416,7 +2721,8 @@ describe("walky talky in a crew of four, on the real wire", () => {
       signer: null,
       signature: null,
     };
-    const payload = JSON.stringify(signMessage(unsigned, store.self.keyPem, memberId));
+    const message: WalkyMessage = fields.outside === true ? { ...unsigned, outside: true } : unsigned;
+    const payload = JSON.stringify(signMessage(message, store.self.keyPem, memberId));
     // Strictly increasing, so the request-signature monotonicity rule (§8.6) cannot refuse two probes in one millisecond.
     lastStamp = Math.max(Date.now(), lastStamp + 1);
     const res = await fetch(`${wl.origin()}${CREW_WALKY_PATH}`, {
@@ -2471,7 +2777,8 @@ describe("walky talky in a crew of four, on the real wire", () => {
       v: 1,
       id,
       kind: "agent",
-      from: { memberId, address: paneOf(from), harness: "claude", label: "drill" },
+      // An agent's message names its space (M98): the shared one its pane sits in.
+      from: { memberId, address: paneOf(from), harness: "claude", label: "drill", space: { key: SHARED_SPACE, named: true, label: SHARED_SPACE } },
       to,
       replyTo: null,
       at: Date.now(),
@@ -2524,10 +2831,18 @@ describe("walky talky in a crew of four, on the real wire", () => {
     const listed = JSON.stringify(await walky(wl, { op: "who" }));
     // Each one with its pane's instance token: the members send it on their snapshots.
     for (const m of [wl, wa, wb, wo]) expect(listed).toMatch(new RegExp(`"address":"${paneOf(m)}#[a-z0-9]{4}"`, "u"));
-    // A member lists its own pane only: the roster is the lead's, and the note says which command reaches it.
+    // A member asks its lead for the crew's panes (M98 spec 04): it lists all four, its own first and as it
+    // is now, and the note that sent it to the lead is gone.
     for (const m of [wa, wb]) {
-      const own = await walky(m, { op: "who" });
-      expect(own).toMatchObject({ ok: true, targets: [{ address: tokened(m) }], note: expect.stringContaining(`run \`collie walky who\` on the lead (${idOf(wl)})`) });
+      const crew = await walky(m, { op: "who", markers: markersOf(m) });
+      const rows = asJsonObject(crew)?.targets;
+      const addresses = (Array.isArray(rows) ? rows : []).map((row) => asJsonString(asJsonObject(row)?.address));
+      expect(addresses[0]).toMatch(new RegExp(`^${paneOf(m)}#[a-z0-9]{4}$`, "u"));
+      for (const other of [wl, wa, wb, wo]) expect(addresses.some((address) => address?.startsWith(`${paneOf(other)}#`))).toBe(true);
+      expect(addresses).toHaveLength(4);
+      expect(asJsonObject(crew)?.note).toBeUndefined();
+      // Asked from its pane, the bridge adds the asking pane's own space for the CLI; every row carries its space.
+      expect(crew).toMatchObject({ ownSpace: { key: SHARED_SPACE, named: true }, targets: expect.arrayContaining([expect.objectContaining({ space: expect.objectContaining({ key: SHARED_SPACE }) })]) });
     }
   }, 60_000);
 
@@ -2560,7 +2875,7 @@ describe("walky talky in a crew of four, on the real wire", () => {
     const lines = typedFor(wb, id);
     expect(lines).toHaveLength(1);
     const line = lines[0];
-    expect(line).toMatch(new RegExp(`\\[walky-talky ${id}\\] from agent ${paneOf(wa)}#[a-z0-9]{4} \\(claude, `, "u"));
+    expect(line).toMatch(new RegExp(`\\[walky-talky ${id}\\] from agent ${paneOf(wa)}#[a-z0-9]{4} on claude in "`, "u"));
     expect(line).toContain(NUDGE_MARK);
     expect(line).toContain(`collie walky inbox ${id}`);
     expect(line).not.toContain(body);
@@ -2596,8 +2911,8 @@ describe("walky talky in a crew of four, on the real wire", () => {
     expect(lines).toHaveLength(1);
     const line = lines[0];
     // Hardening A: ONE line, the header and the nudge. The body reaches the agent as `collie walky inbox <id>`.
-    expect(line).toMatch(new RegExp(`\\[walky-talky ${id}\\] from agent ${paneOf(wl)}#[a-z0-9]{4} \\(claude, `, "u"));
-    expect(line).toContain(`${NUDGE_MARK} Read it: collie walky inbox ${id}. Reply: collie walky reply ${id} "<text>"`);
+    expect(line).toMatch(new RegExp(`\\[walky-talky ${id}\\] from agent ${paneOf(wl)}#[a-z0-9]{4} on claude in "`, "u"));
+    expect(line.endsWith(`${NUDGE_MARK} Read it: collie walky inbox ${id}`)).toBe(true);
     expect(line).not.toContain(body);
     expect(line).not.toContain("\n");
     expect(JSON.stringify(wa.herdr!.writes)).not.toContain(body);
@@ -2651,7 +2966,18 @@ describe("walky talky in a crew of four, on the real wire", () => {
     // B types it, B's next snapshot answer reports it, and the lead pushes it back to A, all inside
     // the 15 s `send` waits on a local message.
     expect(await cmdWalkySend(cli, [paneOf(wb), "from member a, told how it ended"])).toBe(EXIT.OK);
-    expect(captured.out).toEqual([id, `to ${paneOf(wb)}`, "typed into the pane"]);
+    // Five lines since `send` names its recipient and what it leaves unanswered (commit d5c219d): the id, the
+    // pane, `to: NAME · SPACE · MACHINE` of B's row as the bridge lists it (the fake Herdr labels B's pane with
+    // its name, every pane sits in SHARED_SPACE, the machine is B's), the state, and last the `note:`. The note
+    // is right here: an earlier case of this describe block had the lead's agent send `wt_l2apane00001` to A's
+    // pane, A's agent never replied to it, it is under 10 minutes old and not from B, the recipient of this send.
+    expect(captured.out).toEqual([
+      id,
+      `to ${paneOf(wb)}`,
+      `to: ${wb.name} · ${SHARED_SPACE} · ${wb.name}`,
+      "typed into the pane",
+      expect.stringMatching(new RegExp(`^note: wt_l2apane00001 from ${paneOf(wl)}#[a-z0-9]{4} is not answered\\. To answer it: collie walky reply wt_l2apane00001 "<text>"$`, "u")),
+    ]);
     expect(captured.err).toEqual([]);
     // A's own log holds B's receipt, as B wrote it, and nothing is left "on the lead".
     expect(await walky(wa, { op: "status", id })).toMatchObject({ ok: true, receipts: [{ id, target: paneOf(wb), state: "delivered", by: idOf(wb), verified: "origin" }], elsewhere: [] });
@@ -2663,7 +2989,7 @@ describe("walky talky in a crew of four, on the real wire", () => {
 
   test("a scope send (M75) from a member's pane reaches the lead's pane in that folder and comes back `delivered`, and `here` from the lead reaches the member", async () => {
     // The lead's pane and A's share the folder label `scope-ws#main` (beforeAll); B's and the old member's do
-    // not. It runs before the phone-reply case, which stops A mid-send and leaves a draft in A's box.
+    // not, and a folder scope reaches only the sender's own space. It runs before the phone-reply case, which stops A mid-send and leaves a draft in A's box.
     await waitFor(
       async () => {
         const listed = JSON.stringify(await walky(wl, { op: "who" }));
@@ -2695,11 +3021,20 @@ describe("walky talky in a crew of four, on the real wire", () => {
     expect(typedFor(wa, up)).toEqual([]);
     expect(typedFor(wb, up)).toEqual([]);
 
-    // Lead to member: `here` from the lead's pane is its folder without itself, so A's pane, checked by A.
+    // Lead to member: `here` from the lead's pane is its space on every machine without itself (M98), so A's
+    // pane and B's, each checked by its own bridge. The old member sits in a space of its own.
     const down = "wt_scopedown001";
-    const back = await agentSend(wl, down, "here", "to my siblings in scope-ws");
-    expect(back).toMatchObject({ ok: true, receipts: [{ id: down, target: paneOf(wa), by: idOf(wa), verified: "origin" }] });
+    const back = await agentSend(wl, down, "here", "to my siblings in the space");
+    expect(readReceiptsAnswer(back)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: down, target: paneOf(wa), by: idOf(wa), verified: "origin" }),
+        expect.objectContaining({ id: down, target: paneOf(wb), by: idOf(wb), verified: "origin" }),
+      ]),
+    );
+    expect(readReceiptsAnswer(back)).toHaveLength(2);
     await settled(wa, down);
+    await settled(wb, down);
+    expect(typedFor(wb, down)).toHaveLength(1);
     expect(await walky(wa, { op: "status", id: down })).toMatchObject({ ok: true, receipts: [{ target: paneOf(wa), state: "delivered" }], message: { to: "here" } });
     // A's report carries the outcome to the lead's parent.
     await waitFor(
@@ -2716,7 +3051,8 @@ describe("walky talky in a crew of four, on the real wire", () => {
     // lane older than M75, which answered the bare `bad request` before it looked at the markers. Here a
     // stand-in for it is asked first, A's bridge (not B's pane) second, B's own bridge third. B sends: the
     // A-lead pair is spent by the cases around this one (6 per 10 minutes, either direction), so B's pane
-    // joins the folder for this case only, on another branch: `here` is the folder on any branch.
+    // joins the folder for this case only, on another branch. Since M98 `here` is the sender's space, so the label
+    // no longer decides who is reached; the case keeps it to prove that it does not.
     paneLabels.set(wb, "scope-ws#side");
     const listsB = async (label: string): Promise<boolean> => JSON.stringify(await walky(wl, { op: "who" })).includes(`"label":"${label}"`);
     await waitFor(() => listsB("scope-ws#side"), 20_000, async () => `the lead's who never listed B in the scope: ${JSON.stringify(await walky(wl, { op: "who" }))}`);
@@ -2744,7 +3080,7 @@ describe("walky talky in a crew of four, on the real wire", () => {
       expect(await cmdWalkySend(cli, ["here", "to my siblings in scope-ws, from member b"])).toBe(EXIT.OK);
       expect(captured.err).toEqual([]);
       expect(captured.out.slice(0, 2)).toEqual([id, "to here"]);
-      // The lead resolved `here` from B's label: its own pane and A's, never B's.
+      // The lead resolved `here` as B's space (M98): its own pane and A's, never B's, and not the old member's.
       const onLead = async () => walky(wl, { op: "status", id });
       await waitFor(
         async () => readReceiptsAnswer(await onLead()).filter((r) => r.state === "delivered").length === 2,
@@ -2900,19 +3236,54 @@ describe("walky talky in a crew of four, on the real wire", () => {
     expect(typedFor(wl, idLead)).toHaveLength(1);
   }, 60_000);
 
-  test("an agent may not broadcast and may not message its own pane, at its own bridge and at the lead", async () => {
+  test("an agent may not broadcast without the outside flag and may not message its own pane, at its own bridge and at the lead", async () => {
     // At the sender's bridge, over its socket.
-    expect(await agentSend(wa, "wt_broadcast001", "all", "to everyone")).toMatchObject({ ok: true, receipts: [{ state: "refused", reason: "only the operator may broadcast" }] });
-    expect(await agentSend(wa, "wt_broadcast002", `${idOf(wb)}/all`, "to one machine")).toMatchObject({ ok: true, receipts: [{ state: "refused", reason: "only the operator may broadcast" }] });
+    expect(await agentSend(wa, "wt_broadcast001", "all", "to everyone")).toMatchObject({ ok: true, receipts: [{ state: "refused", reason: "outside your space" }] });
+    expect(await agentSend(wa, "wt_broadcast002", `${idOf(wb)}/all`, "to one machine")).toMatchObject({ ok: true, receipts: [{ state: "refused", reason: "outside your space" }] });
     expect(await agentSend(wa, "wt_ownpane00001", paneOf(wa), "to myself")).toMatchObject({ ok: true, receipts: [{ state: "refused", reason: "that is your own pane" }] });
     // At the lead, for a sender that skipped its own checks: the refusal does not depend on the sender's honesty.
     const wire = await postAsMember(wa, { id: "wt_broadcast003", to: "all", body: "to everyone, by hand", at: Date.now() });
-    expect(wire).toMatchObject({ status: 200, body: { receipts: [{ id: "wt_broadcast003", state: "refused", reason: "only the operator may broadcast", by: idOf(wl), verified: "origin" }] } });
+    expect(wire).toMatchObject({ status: 200, body: { receipts: [{ id: "wt_broadcast003", state: "refused", reason: "outside your space", by: idOf(wl), verified: "origin" }] } });
     const own = await postAsMember(wa, { id: "wt_ownpane00002", to: paneOf(wa), body: "to myself, by hand", at: Date.now() });
     expect(own).toMatchObject({ status: 200, body: { receipts: [{ id: "wt_ownpane00002", state: "refused", reason: "that is your own pane", by: idOf(wl) }] } });
     for (const id of ["wt_broadcast001", "wt_broadcast002", "wt_broadcast003", "wt_ownpane00001", "wt_ownpane00002"]) {
       for (const at of [wl, wa, wb, wo]) expect(typedFor(at, id)).toEqual([]);
     }
+  }, 60_000);
+
+  test("an agent's broadcast with the outside flag is delivered across the crew; panes of its own space pass as `in`, so no nudge says outside (M98)", async () => {
+    const id = "wt_outsideall01";
+    const sent = await agentSend(wa, id, "all", "to everyone, on purpose", true);
+    // The sender's own bridge hands it to the lead, whose legs answer: the lead's pane and B's, and the
+    // old member refused by the lead (it predates walky talky). The sender and the two panes share the one space, so the
+    // border checks the space before the flag and every leg passes as `in`, not `outside`.
+    expect(readReceiptsAnswer(sent)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ target: paneOf(wl), state: "accepted", via: "in" }),
+        expect.objectContaining({ target: paneOf(wb), state: "accepted", via: "in" }),
+        expect.objectContaining({ target: `${idOf(wo)}/all`, state: "refused", reason: "older member" }),
+      ]),
+    );
+    await settled(wl, id);
+    await settled(wb, id);
+    // The receivers are of the sender's space, so the nudge carries no outside word.
+    for (const at of [wl, wb]) {
+      expect(typedFor(at, id)[0]).toContain(`"${NUDGE_MARK}`);
+      expect(typedFor(at, id)[0]).not.toContain(`" outside`);
+    }
+    // Not the sender's own pane.
+    expect(typedFor(wa, id)).toEqual([]);
+  }, 60_000);
+
+  test("a direct message from another space is refused by the pane's own bridge, and passes with the outside flag (M98)", async () => {
+    // Signed by hand as a member whose pane is in a space the target is not in: the receiving bridge decides, not the sender.
+    const refused = await postAsMember(wa, { id: "wt_borderdeny01", to: paneOf(wb), body: "from another space", at: Date.now(), space: "elsewhere" });
+    expect(refused).toMatchObject({ status: 200, body: { receipts: [{ id: "wt_borderdeny01", target: paneOf(wb), state: "refused", reason: "outside your space", by: idOf(wb) }] } });
+    expect(typedFor(wb, "wt_borderdeny01")).toEqual([]);
+    const passed = await postAsMember(wa, { id: "wt_borderpass01", to: paneOf(wb), body: "from another space, said outside", at: Date.now(), space: "elsewhere", outside: true });
+    expect(passed).toMatchObject({ status: 200, body: { receipts: [{ id: "wt_borderpass01", target: paneOf(wb), state: "accepted", by: idOf(wb) }] } });
+    await settled(wb, "wt_borderpass01");
+    expect(typedFor(wb, "wt_borderpass01")[0]).toContain(`" outside${NUDGE_MARK}`);
   }, 60_000);
 
   test("the phone reads a member pane's list through the lead, from the member's own log, and replies to a message in it", async () => {
@@ -2959,7 +3330,7 @@ describe("walky talky in a crew of four, on the real wire", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ receipt: { id, target: paneOf(wa), by: idOf(wa), verified: "origin" } });
     await waitFor(async () => typedFor(wa, id).length > 0, 15_000, async () => `A's pane never got the reply; writes: ${JSON.stringify(wa.herdr!.writes)}`);
-    expect(typedFor(wa, id)[0]).toContain(`[walky-talky ${id}] from operator (drill) reply to wt_a2bpane00001`);
+    expect(typedFor(wa, id)[0]).toContain(`[walky-talky ${id}] from operator "drill" reply to wt_a2bpane00001`);
     // …and the member's list, read through the lead again, holds the reply where A's log put it.
     expect(await rowsOf(await listOn(wa))).toEqual(expect.arrayContaining([expect.objectContaining({ id, replyTo: "wt_a2bpane00001" })]));
 
@@ -3027,4 +3398,100 @@ describe("walky talky in a crew of four, on the real wire", () => {
       async () => `B still reports ${JSON.stringify(await reportOf())}`,
     );
   }, 90_000);
+});
+
+// ── Issue 785: a member's second Herdr session, browsed through the lead ─────
+// A member that runs two Herdr sessions with different spaces. The lead's sweep body holds both
+// sessions' panes but the primary's spaces and tabs only, so the lead fetches the named session's own
+// lists. Asserted through the real lead's `/api/snapshot`, the request the phone makes.
+
+describe("a member's second Herdr session shows its own spaces through the lead (issue 785)", () => {
+  let ml: Instance;
+  let mm: Instance;
+  let personal: FakeHerdr | undefined;
+
+  beforeAll(async () => {
+    ml = new Instance("slead", "w1:p1", "");
+    // Multi-session on, for this member only: every other block here pins it off.
+    mm = new Instance("twosess", "w1:p2", "", { COLLIE_MULTI_SESSION: "1" });
+    ml.startHerdr();
+    mm.herdr = startFakeHerdr({
+      socketPath: mm.socketPath,
+      workspaceLabel: "Work",
+      panes: [{ paneId: "w1:p2", tabId: "t1", workspaceId: "w1", label: "work pane", text: "" }],
+    });
+    // Herdr's layout for a named session: `<configRoot>/sessions/<name>/herdr.sock`. Ids collide
+    // with the default session's on purpose, as they do in Herdr.
+    const personalSocket = join(mm.configRoot, "sessions", "personal", "herdr.sock");
+    mkdirSync(dirname(personalSocket), { recursive: true });
+    personal = startFakeHerdr({
+      socketPath: personalSocket,
+      workspaceLabel: "Personal",
+      panes: [{ paneId: "w1:p2", tabId: "t1", workspaceId: "w1", label: "personal pane", text: "" }],
+    });
+    await Promise.all([ml.start(), mm.start()]);
+    const invited = await verb(ml, (d) => cmdCrewInvite(d, ["--label", mm.name]));
+    expect(invited.code).toBe(EXIT.OK);
+    const token = invited.out.split("\n")[0]!.trim();
+    const joined = await verb(mm, (d) =>
+      cmdJoin(d, [`http://127.0.0.1:${ml.port}`, token, "--insecure", "--address", `127.0.0.1:${mm.port}`]),
+    );
+    expect(joined.code).toBe(EXIT.OK);
+    // Nothing restarts the LEAD after an enrollment lands (§8.2's note): the operator's step, here the harness's.
+    await ml.restart();
+  }, 120_000);
+
+  afterAll(async () => {
+    if (process.env.COLLIE_HARNESS_DEBUG === "1") {
+      for (const i of [ml, mm]) console.log(`\n──── ${i?.name} ────\n${i?.log}`);
+    }
+    await Promise.all([ml?.stop(), mm?.stop()]);
+    ml?.herdr?.stop();
+    mm?.herdr?.stop();
+    personal?.stop();
+  });
+
+  interface Topology {
+    sessions?: Array<{ name: string; host?: string }>;
+    workspaces?: Array<{ label?: string; host?: string }>;
+    agents?: Array<{ workspaceLabel?: string; host?: string }>;
+  }
+
+  /** The member's spaces and its panes' space labels, as the lead serves them for one session. */
+  async function memberView(session: string): Promise<{ spaces: string[]; panes: string[] }> {
+    const memberId = mm.store()!.self.memberId;
+    const res = await ml.api(`/api/snapshot?host=${encodeURIComponent(memberId)}&session=${encodeURIComponent(session)}`);
+    // SAFETY: the handler emits its body `satisfies SnapshotResponse` (server.ts); `Topology` is a
+    // structural subset of it with every field optional.
+    const body = (await res.json()) as Topology;
+    return {
+      spaces: (body.workspaces ?? []).filter((w) => w.host === memberId).map((w) => w.label ?? ""),
+      panes: (body.agents ?? []).filter((p) => p.host === memberId).map((p) => p.workspaceLabel ?? ""),
+    };
+  }
+
+  test("the primary session shows its spaces, and the second session shows its own", async () => {
+    const memberId = () => mm.store()!.self.memberId;
+    await waitFor(
+      async () => {
+        const res = await ml.api("/api/snapshot");
+        // SAFETY: as in memberView.
+        const body = (await res.json()) as Topology;
+        return (body.sessions ?? []).some((s) => s.host === memberId() && s.name === "personal");
+      },
+      30_000,
+      async () => `the lead never listed the member's second session:\n${mm.log}`,
+    );
+    expect(await memberView("default")).toEqual({ spaces: ["Work"], panes: ["Work"] });
+    // The phone keeps polling the session it switched to; the sweep after its first poll brings the
+    // session's own lists, and the pane list was right from the start.
+    await waitFor(
+      async () => (await memberView("personal")).spaces.join() === "Personal",
+      15_000,
+      async () => `the lead kept serving ${JSON.stringify(await memberView("personal"))}`,
+    );
+    expect(await memberView("personal")).toEqual({ spaces: ["Personal"], panes: ["Personal"] });
+    // And the primary is still the primary's.
+    expect(await memberView("default")).toEqual({ spaces: ["Work"], panes: ["Work"] });
+  }, 60_000);
 });

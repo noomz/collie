@@ -34,6 +34,20 @@ export interface NotifyPrefs {
    *  ON, unlike `cache`: a rule is the opt-in, set per machine, so this switch only silences rules the
    *  operator already asked for. Not an agent status; the machine watch reads it directly. */
   machines: boolean;
+  /** No longer read for any decision: no ask and no card sends a notification (ADR 0179 addendum). The field stays,
+   *  still parsed and written back, so a notify-prefs file round-trips between this build and an older one. */
+  decisions: boolean;
+  /** Let a needs-you push say what the agent waits on, in its own words: its question, or the command
+   *  it wants to run, masked and cut (`waiting-words.ts`, ADR 0186). Default ON. Not an agent status;
+   *  the coordinator reads it live when an alert fires. `[bridge] push_words = false` in the config
+   *  turns the words off for the whole bridge whatever this says: an off anywhere is off. */
+  words: boolean;
+  /**
+   * A push when a program in a pane asks for one (OSC 9 or OSC 777, ADR 0206, bridge/pane-notify.ts). Default
+   * OFF, and a stored file without the key reads as off: a program chooses these words, so a person turns
+   * them on. Only a multiplexer that declares `notification` (`MuxConfig.paneSignals`) can send one.
+   */
+  program: boolean;
 }
 
 export const DEFAULT_NOTIFY_PREFS: NotifyPrefs = {
@@ -43,6 +57,9 @@ export const DEFAULT_NOTIFY_PREFS: NotifyPrefs = {
   updates: true,
   cache: false,
   machines: true,
+  decisions: true,
+  words: true,
+  program: false,
 };
 
 /**
@@ -59,6 +76,9 @@ export function coerceNotifyPrefs(raw: JsonValue | undefined): NotifyPrefs {
     updates: typeof o.updates === "boolean" ? o.updates : DEFAULT_NOTIFY_PREFS.updates,
     cache: typeof o.cache === "boolean" ? o.cache : DEFAULT_NOTIFY_PREFS.cache,
     machines: typeof o.machines === "boolean" ? o.machines : DEFAULT_NOTIFY_PREFS.machines,
+    decisions: typeof o.decisions === "boolean" ? o.decisions : DEFAULT_NOTIFY_PREFS.decisions,
+    words: typeof o.words === "boolean" ? o.words : DEFAULT_NOTIFY_PREFS.words,
+    program: typeof o.program === "boolean" ? o.program : DEFAULT_NOTIFY_PREFS.program,
   };
 }
 
@@ -102,6 +122,9 @@ export class NotifyPrefsStore {
     if (patch.updates !== undefined) this.prefs.updates = patch.updates;
     if (patch.cache !== undefined) this.prefs.cache = patch.cache;
     if (patch.machines !== undefined) this.prefs.machines = patch.machines;
+    if (patch.decisions !== undefined) this.prefs.decisions = patch.decisions;
+    if (patch.words !== undefined) this.prefs.words = patch.words;
+    if (patch.program !== undefined) this.prefs.program = patch.program;
     await this.save();
     return this.current();
   }

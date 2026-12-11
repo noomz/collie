@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import { CloudOff, WifiOff } from "lucide-react";
 
+import { shortcutTarget } from "@/lib/shortcuts/target";
 import { cn } from "@/lib/utils";
 import { savedAtLabel } from "@/lib/format";
-import { CollieMark } from "@/components/collie-mark";
+import { BrandMark } from "@/components/brand-mark";
+import { ORBIT_TURN_MS, type MarkHandle, type MarkState } from "@/components/mark-contract";
 import { t } from "@/lib/i18n";
 import { useStatus } from "@/lib/status";
 import { useOperatorBusy } from "@/lib/busy";
 import { useLocale } from "@/hooks/use-locale";
+import { Icon } from "@/components/icons/icon";
 
 interface CollieHomeProps {
-  /** Return to the dashboard. */
-  onHome?: () => void;
+  /** The tap, with where it goes: the place the mark's signal is about, or home. */
+  onHome?: (target: MarkTarget) => void;
   /** The connection has been not-live for a sustained beat (useConnectionTrouble, ≥4s) — bloom the
    *  mark. Below that (healthy, or a single slow poll) it stays still: the 4s delay is the flicker
    *  fix, so a normal polling hiccup never sets the orbit turning. */
@@ -20,6 +22,22 @@ interface CollieHomeProps {
    *  the mark goes still again, muted — a mark that blooms forever reads as "still trying" when
    *  we've in fact given up; muted says "not connected" at a glance, matching the boot splash. */
   lost?: boolean;
+  /** A new app build is being applied on this phone: downloading, or waiting to reload onto
+   *  (`lib/bundle-apply.ts`). The orbit turns at the calm pace (20 s a turn, smooth, on the compositor, so a
+   *  long wait costs the main thread nothing) and every bead draws in the update
+   *  colour, which is the band's old download row moved onto the mark (2026-11-06). Outranks the
+   *  bloom, a round and busy work; `lost` outranks it. */
+  applying?: boolean;
+  /** The link just came back after a bar the operator saw (`lib/reconnected.ts`). For exactly one
+   *  turn of the orbit at the loading rate, every bead draws in the done colour, which is the band's
+   *  old green "Connected" strip moved onto the mark (2026-11-07). `lost` and `applying` outrank it;
+   *  it outranks the bloom, a round and busy work. */
+  reconnected?: boolean;
+  /** The phone started an agent and the bridge has not read its first screen yet
+   *  (`hooks/use-startup-readiness.ts`). The orbit turns at the loading pace and three beads in
+   *  four draw in the info colour, the fourth keeping the mark's own. Below `lost` and `applying`,
+   *  above the link coming back, the bloom, a round and busy work. */
+  starting?: boolean;
   /** `navigator.onLine`, read by the host (the mark never calls the hook). Only picks which icon the
    *  lost badge wears, the same two the connection strip uses so the two agree: false is the phone's
    *  own fact (WifiOff), anything else is a bridge that does not answer (CloudOff). */
@@ -38,13 +56,10 @@ interface CollieHomeProps {
 }
 
 // The single, shared Collie mark: brand + home button + connection loader in one, so the top-left of
-// every screen means the same thing. ONE element in all three states — <CollieMark/>, which is a
-// still drawing while live, starts turning (the "bloom") once the connection has been not-live for a
-// sustained beat (`trouble`), and goes still again, muted, once the outage escalates (`lost`). That
-// is why this no longer swaps a sprite for a still image: the old sprite had no rest frame (frame 0
-// is a full-stretch mid-stride pose that reads as frozen mid-run), so rest had to be a different
-// picture. This mark rests by not animating at all, so nothing is ever swapped and nothing can
-// resize as the connection settles.
+// every screen means the same thing. ONE element for every connection state: it drifts at rest, turns
+// (the "bloom") once the connection has been not-live for a sustained beat (`trouble`), and goes still
+// again, dimmed, once the outage escalates (`lost`). Nothing is ever swapped, so nothing can resize as
+// the connection settles.
 // The mark is now the app's ONLY animal: the boot splash and the idle cover bloom this same mark, so
 // "Collie is fetching" looks the same wherever it appears. The old gallop sprite and its component
 // were removed in 1.20.0.
@@ -56,12 +71,11 @@ interface CollieHomeProps {
 // the mark with one of them trapped in here. See app-header.tsx, which now owns both lines. What is
 // left is exactly the 44px tap box DESIGN.md §6 asks for, and every header renders THIS component —
 // the consistency is structural, not a convention two files have to keep agreeing on.
-// One full round of the orbit at the mark's LOADING rate, in milliseconds. <CollieMark/> owns that
-// rate (`TURN.live`, collie-mark.tsx) and does not export it, so this number is a copy and has to
-// stay in step with it: shorter cuts the round off part way, longer starts a second one. The rate
-// is set in the collie-brand repo (`SPRINT` in src/geometry.ts) — a change there has to be walked
-// over to here by hand, and this is the only thing on this side that knows the number.
-const ORBIT_TURN_MS = 1800;
+// The header says WHAT through the mark contract (`mark-contract.ts`): ONE `state` computed below, and
+// a `MarkHandle` for the spin round. It never names a part of a mark. One full round of the orbit is
+// `ORBIT_TURN_MS`, the contract's number, so the round and the reconnection's turn mean the same on
+// every mark; it is re-exported because the connection banner times its strip by it.
+export { ORBIT_TURN_MS };
 
 /**
  * The round's SHAPE, as a multiplier on the mark's own live rate: a raised cosine on a WARPED clock.
@@ -130,10 +144,62 @@ export function spinRate(elapsedMs: number, totalMs = ORBIT_TURN_MS): number {
   return (1 - Math.cos(2 * Math.PI * u)) * du;
 }
 
+/**
+ * Where a tap on the mark goes. `home` is the route's own tap (the dashboard, or up one level).
+ * `update-line` is the dashboard's update line, brought into view: the one place that says what a
+ * bundle being applied is doing (the download, or "tap to update"), so it is where the orange mark
+ * points (`components/update-banner.tsx`, decided 2026-11-06).
+ */
+export type MarkTarget = "home" | "update-line";
+
+/**
+ * The beads of an agent that is starting, in bead order, repeated: one bead in the mark's own colour,
+ * then three in the info colour, so six of the Collie mark's eight are blue (Altan, 2026-11-10: half
+ * was not blue enough). `initial` is the contract's way to say "the mark's own colour" here: a custom property set
+ * to `initial` is the guaranteed-invalid value, so `beadFill`'s `var(--mark-bead-<i>, var(--mark-bead,
+ * own))` falls through to the bead's own fill, which is exactly what `loading` draws. It is first, so
+ * `--mark-bead` (the list's first entry) is invalid too and a bead on the blue entry is the only one
+ * that reads a colour. No contract change: the entry is plain CSS, and every mark reads it the same.
+ */
+export const STARTING_BEADS = ["initial", "var(--status-info)", "var(--status-info)", "var(--status-info)"] as const;
+
+/** What the mark shows and where its tap goes, decided together. */
+export interface MarkReading {
+  state: MarkState;
+  target: MarkTarget;
+  /** The bead colours the host forces over the state's own, or null for the state's. */
+  beads: readonly string[] | null;
+}
+
+/**
+ * THE MARK'S ONE READING: its state, its beads and its tap, from the same inputs in one pass, so the
+ * look and the tap cannot disagree. By precedence: a dead link outranks everything (dimmed, held),
+ * then the app updating, then an agent starting (the loading pace, three beads in four in the info
+ * colour), then the link coming back, then any loading input, else rest. Only a state that is ABOUT
+ * a place points there; the link coming back, loading, starting and a dead link keep the ordinary
+ * tap, and the mark carries no machine or crew health of its own.
+ */
+export function markReading(input: {
+  lost: boolean;
+  applying: boolean;
+  starting: boolean;
+  reconnected: boolean;
+  loading: boolean;
+}): MarkReading {
+  if (input.lost) return { state: "idle", target: "home", beads: null };
+  if (input.applying) return { state: "applying", target: "update-line", beads: null };
+  if (input.starting) return { state: "loading", target: "home", beads: STARTING_BEADS };
+  if (input.reconnected) return { state: "reconnected", target: "home", beads: null };
+  return { state: input.loading ? "loading" : "rest", target: "home", beads: null };
+}
+
 export function CollieHome({
   onHome,
   trouble,
   lost = false,
+  applying = false,
+  reconnected = false,
+  starting = false,
   online = true,
   lastSeenAt,
   paper = "var(--band-ground)",
@@ -142,7 +208,15 @@ export function CollieHome({
 }: CollieHomeProps) {
   useLocale();
   const bloom = trouble && !lost;
-  const LostIcon = online ? CloudOff : WifiOff;
+  // A dead link must not look like an update in flight, so `lost` outranks this as it outranks
+  // everything else the mark can say.
+  const applies = applying && !lost;
+  // The green turn, below both. The strip already declines to fire it while the app updates, and this
+  // guard covers an update that starts inside the turn: the update colour takes over at once.
+  const greets = reconnected && !lost && !applies;
+  // An agent starting, below a dead link and an update like the green turn is, and above it.
+  const starts = starting && !lost && !applies;
+  const lostIcon = online ? "bridge-unreachable" : "offline";
 
   // ONE FULL ROUND OF THE ORBIT whenever the app publishes a status — a send landing, an agent
   // finishing somewhere in the herd, a refusal, the pane closing under you.
@@ -163,19 +237,15 @@ export function CollieHome({
   // So the rule is the simple one, and `lib/status.ts` is its whole definition: if it was worth a
   // notice, it is worth a round. That also keeps the two from ever disagreeing about what happened.
   //
-  // It is the ORBIT that turns, not the mark. The whole SVG was rotated first and that was wrong:
-  // the head span round with it, which is not a thing the drawing does. So this uses the mark's own
-  // `loading` input instead — the same beads on the same path, at 27x the resting drift. The mark
-  // carries the phase across the rate change by hand (collie-mark.tsx says how), so the round joins
-  // the drift where it left it and rejoins it where it lands. Nothing jumps at either end.
+  // It is the ORBIT that turns, not the whole SVG (the head would span round with it). The round
+  // sets `state="loading"`: the same beads on the same path, at the live pace. A round is exactly one
+  // turn, so it starts from the pose the drift is in and lands back on it, and the drift goes on from
+  // there (the contract's `useMark`: rest drifts while the page is in use and holds once it is left alone, issue 748). Every state differs from `rest` by colour too, so under
+  // `prefers-reduced-motion`, when the turning stops, the colour still says something happened.
   //
-  // The accents come up to full chroma for the round as well. That is the mark's own coupling, not
-  // an extra: under `prefers-reduced-motion` the turning stops and the colour is the only thing
-  // left saying anything happened.
-  //
-  // It never fights the connection state. `bloom` is already the loading input and outranks this —
-  // a round would tell the reader nothing there — and while `lost` the mark stays still and muted,
-  // which is a state a passing event must not overwrite.
+  // It never fights the connection state. `bloom` is already `loading` and outranks this, since a
+  // round would tell the reader nothing there, and while `lost` the mark stays dimmed, which is a
+  // state a passing event must not overwrite.
   //
   // ONE round per burst, not one per status. A single action often publishes more than one, and a
   // herd finishing together publishes several within a poll; each one restarting the timer would run
@@ -198,10 +268,25 @@ export function CollieHome({
   // and a send the operator fires into a dead link must not make it look like the app is trying
   // again. Same guard the round already carries, for the same reason.
   //
-  // No debounce, and none is wanted: <CollieMark/> carries the orbit's phase across the rate change
-  // by hand (collie-mark.tsx), so a 200ms spin joins the drift where it left it and rejoins it where
-  // it lands. Short work reads as a brief accelerate/decelerate, never as a flicker — which is what
-  // lets the spin last exactly as long as the work and not one frame more.
+  // No debounce, and none is wanted: the mark carries its phase across every state change (the
+  // contract's `useMark`), so a 200ms spin reads as a short speed-up of the drift, never as a jump or a
+  // flicker. The live state lasts exactly as long as the work.
+  //
+  // ── THE FOURTH: THE APP ITSELF BEING UPDATED (2026-11-06) ────────────────────────────────────
+  //
+  // `applying` is a state, like the bloom, and it outranks the other three: while a new app build
+  // downloads or waits to load, the mark turns at the calm pace and every bead takes the update
+  // colour (`state="applying"`). Not the round's curve, a steady turn, for the bloom's reason. It
+  // does not outrank `lost`.
+  //
+  // ── THE FIFTH: THE LINK COMING BACK (2026-11-07) ─────────────────────────────────────────────
+  //
+  // `reconnected` is an EVENT with a fixed length, one turn, and it is drawn as a steady turn rather
+  // than the round's thrown wheel: the operator asked for exactly one full turn at the loading speed.
+  // A turn at that rate for ORBIT_TURN_MS brings every bead back to where it started, so the mark
+  // comes to rest in its rest pose. The word "Reconnected" is a status publish, which would start a round
+  // of its own over the same time; `steady` below keeps that round from ramping, so the two are one
+  // turn. Under reduced motion nothing turns and the colour alone holds for the same time.
   const busy = useOperatorBusy();
 
   const status = useStatus();
@@ -211,81 +296,51 @@ export function CollieHome({
 
   // ── THE THROW: the round's rate is ramped, not switched ──────────────────────
   //
-  // Everything above decides WHETHER the orbit turns. This decides HOW. `spinRate` is the curve and
-  // states why it is that curve; this is the machinery that applies it, and there are three reasons
-  // it is done HERE, in JavaScript, rather than as an easing in the stylesheet.
-  //
-  //  1. **The stylesheet is not ours to edit.** components/collie-mark.tsx is GENERATED and
-  //     hash-sealed — a test recomputes the digest and fails on any hand-edit; changes belong in the
-  //     collie-brand repo's scripts/logo-ship.ts. The `linear` on the bead animations is emitted
-  //     there.
-  //  2. **An `animation-timing-function` would tear the mark in two.** Each bead runs TWO animations
-  //     off one clock: `cm-tN` moves it, and `cm-nN`/`cm-fN` are `step-end` switches that swap it
-  //     between the near group (drawn over the head, with a knockout) and the far group. Easing the
-  //     first and not the second makes the bead cross in front of the head at the wrong angle. They
-  //     have to stay on ONE timeline, which is exactly what a playback rate is and a timing function
-  //     is not.
-  //  3. **It would fight the phase carry.** collie-mark.tsx hand-corrects every animation's
-  //     `currentTime` across a rate change, because a running CSS animation keeps its elapsed time
-  //     and not its progress. That correction preserves the FRACTION, and under a non-linear timing
-  //     function the fraction and the rendered position stop being the same thing — so the round
-  //     would begin and end with the beads jumping up to ~35°, which is the exact glitch that code
-  //     exists to prevent. `updatePlaybackRate` has no such problem: it is specified to hold the
-  //     current time and change only the rate from here on, so progress and time stay identified and
-  //     the `step-end` switches keep landing where the beads actually are.
-  //
-  // It costs one `requestAnimationFrame` loop for 1.8 seconds per round and nothing at all between
-  // rounds. That is not the "never per frame" the mark's own phase-carry comment rules out — that
-  // rule is about the RESTING mark, where a per-frame cost would be permanent.
+  // Everything above decides WHETHER the orbit turns. This decides HOW: `spinRate` is the curve, and
+  // the mark's handle applies it, `setRate(r)`, a playback rate on top of the turn. It is a rate and
+  // not a timing function or a per-frame `turn`, for three reasons that belong to the contract:
+  // the beads' animations must stay on ONE timeline (an easing would tear the near and far groups
+  // apart), a rate keeps the phase by definition (so it cannot fight the phase carry), and a `turn`
+  // changed every frame would recompute style every frame. It costs one `requestAnimationFrame`
+  // loop for 1.8 seconds per round and nothing between rounds.
   //
   // ONLY THE ROUND IS RAMPED, never the bloom. `bloom` is a sustained connection state and must turn
   // steadily; a wheel-throw there would read as an event that keeps happening. So the ramp is
-  // declined whenever the bloom is what is driving the mark, and the round below still runs — it is
-  // simply invisible under a bloom that is already turning, which was already true.
-  const mark = useRef<HTMLSpanElement>(null);
+  // declined whenever a state is already turning the mark, and the round below still runs, simply
+  // invisible under a bloom that is already turning.
+  const markHandle = useRef<MarkHandle>(null);
   const frame = useRef<number | null>(null);
   const ramp = useRef<((rate: number) => void) | null>(null);
+  // Whether a STATE is turning the mark right now, read by the ramp at the round's first frame. A ref
+  // and not a dependency, because the round's effect must not re-run when it changes.
+  const steady = useRef(false);
+  steady.current = bloom || applies || starts || greets;
 
-  // Every `cm-*` CSS animation under the mark, or null where the ramp cannot run: no element yet, no
-  // `getAnimations` (jsdom under test, older engines), or reduced motion — where the stylesheet has
-  // already switched every animation off and there is nothing to rate. In each case the round falls
-  // back to exactly the square wave it has always been, which is why none of them is an error.
-  function collect(): Animation[] | null {
-    const el = mark.current;
-    // `in`, not a `typeof` probe: the question is whether this DOM implementation HAS the method at
-    // all — jsdom under test does not, and neither do older engines — which is a fact about the
-    // object, not about the shape of a value we were handed.
-    if (el === null || !("getAnimations" in el)) return null;
+  // The handle to ramp, or null where the ramp must not run. A state already turns the mark steadily
+  // (the bloom, the app updating, an agent starting, the link coming back): a wheel-throw over it would read as an event
+  // that keeps happening, and the round runs on, unseen. Under reduced motion nothing turns, so there
+  // is nothing to rate. In each case the round is simply the state change it always was.
+  function rampTarget(): MarkHandle | null {
+    if (steady.current) return null;
     if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true) return null;
-    return el.getAnimations({ subtree: true }).filter((a) => {
-      // SAFETY: `getAnimations` returns transitions as well as animations, and only a CSSAnimation
-      // carries `animationName`. The `in` check IS the discriminator — anything without the property
-      // is filtered out before the cast is read, so the cast can only ever see a CSSAnimation. The
-      // name prefix then keeps this to the mark's own animations, never a caller's `className`.
-      const named = "animationName" in a ? (a as CSSAnimation).animationName : "";
-      return named.startsWith("cm-");
-    });
+    return markHandle.current;
   }
 
   useEffect(() => {
     if (roundId === 0 || timer.current !== null) return;
     setRound(true);
-    // Started in the NEXT frame, not this one: `loading` has only just flipped, so the mark has not
-    // yet re-rendered with its sprint rate and collie-mark.tsx's phase-carry effect has not yet run.
-    // Collecting now would rate a set of animations that is about to be re-timed underneath us.
+    // Started in the NEXT frame, not this one: `state` has only just flipped, so the mark has not yet
+    // re-rendered at its live pace and its phase carry has not yet run. Rating now would rate
+    // animations that are about to be re-timed underneath us.
     const started = performance.now();
     let collected = false;
     const step = () => {
-      // Collected ONCE, on the first frame, and never re-attempted — `collected` flips whether or not
-      // there was anything to collect. Retrying would walk the subtree 108 times a round on exactly
-      // the environments that already told us they cannot answer (no `getAnimations`, reduced
-      // motion), which are the ones least able to afford it.
+      // Decided ONCE, on the first frame, and never re-attempted: retrying would ask again 108 times
+      // a round on exactly the environments that already declined (reduced motion).
       if (!collected) {
         collected = true;
-        const anims = collect();
-        ramp.current = anims === null ? () => {} : (rate) => {
-          for (const a of anims) a.updatePlaybackRate(rate);
-        };
+        const handle = rampTarget();
+        ramp.current = handle === null ? () => {} : (rate) => handle.setRate(rate);
       }
       const elapsed = performance.now() - started;
       ramp.current?.(spinRate(elapsed, ORBIT_TURN_MS));
@@ -295,10 +350,9 @@ export function CollieHome({
     timer.current = setTimeout(() => {
       timer.current = null;
       // Rate restored BEFORE the state flips, and in this order deliberately. Dropping `round`
-      // re-renders the mark with `loading` false, which runs its phase carry — and that correction
-      // is written for animations playing at rate 1. Handing it a set still playing at the curve's
-      // final rate (0) would leave the orbit stopped on the resting drift. The loop is cancelled
-      // first so it cannot write a rate back after this.
+      // re-renders the mark at `rest`, which eases to a hold once the page is left alone at rate 1, and a rate
+      // other than 1 left behind would keep the mark running instead (the contract's `setRate`). The loop
+      // is cancelled first so it cannot write a rate back after this.
       if (frame.current !== null) cancelAnimationFrame(frame.current);
       frame.current = null;
       ramp.current?.(1);
@@ -318,21 +372,21 @@ export function CollieHome({
     },
     [],
   );
+  const { state, target, beads } = markReading({
+    lost,
+    applying: applies,
+    starting: starts,
+    reconnected: greets,
+    loading: bloom || round || busy,
+  });
   return (
     <button
       type="button"
-      onClick={onHome}
+      onClick={() => onHome?.(target)}
+      {...shortcutTarget("open_dashboard", { corner: "top-left", icon: true })}
       // The bloom conveys connection state visually; fold it into the button's accessible name too,
       // so screen-reader users get it (inside a pane there's no other cue).
-      aria-label={
-        !trouble
-          ? t("nav.home.aria.default")
-          : !lost
-            ? t("nav.home.aria.reconnecting")
-            : lastSeenAt === undefined
-              ? t("nav.home.aria.lost")
-              : t("nav.home.aria.lostAt", { time: savedAtLabel(lastSeenAt) })
-      }
+      aria-label={homeLabel({ trouble, lost, applying: applies, starting: starts, reconnected: greets, lastSeenAt })}
       className={cn(
         "-mx-1 flex items-center rounded px-1 transition-opacity active:opacity-70",
         className,
@@ -359,20 +413,17 @@ export function CollieHome({
 
           Muted while lost — grayscale + dimmed, to read asleep/inactive — and the orbit stops
           turning again. Mirrors the boot splash's not-connected state. */}
-      {/* The ramp's scope, and the reason this wrapper carries a ref at all: `getAnimations` is
-          collected from HERE and not from the button, so the button's own `transition-opacity` — and
-          anything a caller's `className` animates — is never handed a playback rate. */}
-      {/* `data-slot` is a HANDLE FOR MEASUREMENT, and it is here rather than on the mark because
-          collie-mark.tsx is generated upstream and copied in whole (a sha256 in its own first line
-          guards it against exactly that edit). The agent-start handoff flies a second mark out of
+      {/* `data-slot` is a HANDLE FOR MEASUREMENT. The agent-start handoff flies a second mark out of
           this one, so it needs this box on screen; it reads the `<svg>` inside for the true size. */}
-      <span ref={mark} data-slot="collie-mark" className="relative grid size-11 shrink-0 place-items-center">
-        <CollieMark
+      <span data-slot="collie-mark" className="relative grid size-11 shrink-0 place-items-center">
+        <BrandMark
           size={markSize}
           weight="header"
-          loading={bloom || ((round || busy) && !lost)}
+          ref={markHandle}
+          state={state}
+          {...(beads === null ? {} : { beads })}
           paper={paper}
-          className={cn("transition-opacity", lost && "opacity-40 grayscale")}
+          className="transition-opacity"
         />
         {/* THE LOST BADGE. The strip under the header says the connection is gone, and the operator can
             hide it; this is what stays after that, so the state is never only a dimmed dog. It sits in
@@ -381,12 +432,12 @@ export function CollieHome({
             cut of that ground, like the one the status dot in agent-chat wears, which keeps
             it legible over the orbit. The same two icons as the strip, picked by the host's `online`
             flag. Decorative: the button's own label already says "not connected". `text-status-blocked`
-            is the danger token the red strip uses. It is outside the ramped subtree's animation set
-            (`getAnimations` filters on the mark's `cm-` names), so it never takes a playback rate. */}
+            is the danger token the red strip uses. It is a sibling of the mark, so the
+            ramp never touches it. */}
         {lost ? (
-          <LostIcon
+          <Icon
+            name={lostIcon}
             data-slot="collie-lost-badge"
-            data-icon={online ? "cloud-off" : "wifi-off"}
             aria-hidden
             className="absolute bottom-0.5 right-0.5 size-3.5 rounded-full bg-band-ground p-px text-status-blocked ring-2 ring-band-ground"
           />
@@ -394,4 +445,37 @@ export function CollieHome({
       </span>
     </button>
   );
+}
+
+/**
+ * The button's accessible name: what the mark is showing, folded into the name, because inside a pane
+ * there is no other cue for a screen reader. `lost` first, then the app updating, then an agent
+ * starting, then the link coming back, then the bloom.
+ */
+function homeLabel({
+  trouble,
+  lost,
+  applying,
+  starting,
+  reconnected,
+  lastSeenAt,
+}: {
+  trouble: boolean;
+  lost: boolean;
+  applying: boolean;
+  starting: boolean;
+  reconnected: boolean;
+  lastSeenAt: number | undefined;
+}): string {
+  // `trouble` as well, exactly as before: the lost names were only ever reached through it.
+  if (trouble && lost) {
+    return lastSeenAt === undefined
+      ? t("nav.home.aria.lost")
+      : t("nav.home.aria.lostAt", { time: savedAtLabel(lastSeenAt) });
+  }
+  if (applying) return t("nav.home.aria.updating");
+  if (starting) return t("newPage.starting");
+  if (reconnected) return t("nav.home.aria.reconnected");
+  if (trouble) return t("nav.home.aria.reconnecting");
+  return t("nav.home.aria.default");
 }

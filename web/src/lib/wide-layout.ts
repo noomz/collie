@@ -40,20 +40,50 @@ export const WIDE_MIN_HEIGHT_PX = 480;
 export const MEDIUM_QUERY = `(min-width: ${MEDIUM_MIN_PX}px) and (min-height: ${WIDE_MIN_HEIGHT_PX}px)`;
 export const EXPANDED_QUERY = `(min-width: ${EXPANDED_MIN_PX}px) and (min-height: ${WIDE_MIN_HEIGHT_PX}px)`;
 
+/** The same two cuts by width alone, with no height test. Read while a field that types has focus
+ *  (see {@link heldWidthClass}). */
+export const MEDIUM_WIDTH_QUERY = `(min-width: ${MEDIUM_MIN_PX}px)`;
+export const EXPANDED_WIDTH_QUERY = `(min-width: ${EXPANDED_MIN_PX}px)`;
+
+/** Android closes the keyboard in about 300 ms. One second is far past it, and the only cost is a late drop to compact in a short window with no keyboard, which is rare. */
+export const KEYBOARD_CLOSE_LINGER_MS = 1000;
+
+/**
+ * The width class to draw, given what the window says now and what was drawn last. The soft keyboard
+ * shrinks the page height (`interactive-widget=resizes-content`), and under 480px tall the window
+ * reads compact. A drop to compact would unmount the focused field and close the keyboard, then the
+ * height returns and the layout flips back, so the person cannot type (issue 751). So while a typing
+ * field has focus, a class that was wide stays as wide as the WIDTH alone allows. It never raises a
+ * compact class: a phone held sideways starts compact and stays compact when its composer takes focus.
+ */
+export function heldWidthClass(fromWindow: WidthClass, last: WidthClass, typing: boolean, byWidth: WidthClass): WidthClass {
+  if (fromWindow !== "compact") return fromWindow;
+  if (!typing || last === "compact" || byWidth === "compact") return "compact";
+  return byWidth;
+}
+
 export function widthClassOf(px: number): WidthClass {
   if (px >= EXPANDED_MIN_PX) return "expanded";
   if (px >= MEDIUM_MIN_PX) return "medium";
   return "compact";
 }
 
-/** The sidebar's width by width class, and the rail it collapses to. Compact has neither. */
-export const SIDEBAR_WIDTH = { medium: 280, expanded: 320 } as const satisfies Record<Exclude<WidthClass, "compact">, number>;
+/** The sidebar's width by width class, and the rail it collapses to. Compact has neither.
+ *  MEDIUM IS 264, down from 280: on a 705px two-screen phone 280 was 40% of the screen. 264 is the
+ *  floor where the summary line's commonest English word still fits ("12 unseen", 77px of an 83px
+ *  slot); at 256 it fell back to a dot and a number. "1 needs you" wants 88px and drops its word
+ *  below 269 (status-counts.tsx's ladder: the dot and the number stay, nothing is cut). */
+export const SIDEBAR_WIDTH = { medium: 264, expanded: 320 } as const satisfies Record<Exclude<WidthClass, "compact">, number>;
 export const RAIL_WIDTH = 56;
 
 // ── Column widths ───────────────────────────────────────────────────────────────────────────────
 
-/** A pane is never narrower than this many CSS px. */
-export const MIN_PANE_WIDTH = 360;
+/** A pane is never narrower than this many CSS px. It is 440, not the 360 of the first cut: at 360
+ *  wide mode began at a 720px strip, so a lone column stood at 1/2 beside an empty add column on a
+ *  1114 or 1180px tablet in landscape (392 and 425px of chat), and closing the sidebar on an 820px
+ *  tablet in portrait made the chat NARROWER, 535 to 377px. From 440 wide mode begins at an 880px
+ *  strip, and those three screens draw one full column (ADR 0120, addendum 2026-11-07). */
+export const MIN_PANE_WIDTH = 440;
 
 /** A column's width as a share of the strip, in wide mode only. Niri's preset column widths. */
 export type Preset = "half" | "fourfifths" | "full";
@@ -235,6 +265,19 @@ export function cycleWidth(strip: SpaceStrip, key: string, allowed: readonly Pre
 }
 
 /**
+ * One step along the allowed widths, narrower (`by` -1) or wider (+1), for the keyboard. Unlike the
+ * button it does not wrap: it stops at the narrowest and at Full, and gives back the same strip there.
+ */
+export function stepWidth(strip: SpaceStrip, key: string, allowed: readonly Preset[], by: -1 | 1): SpaceStrip {
+  const ladder = PRESETS.filter((p) => allowed.includes(p));
+  const column = strip.cols.find((c) => c.key === key);
+  if (column === undefined) return strip;
+  const next = ladder[ladder.indexOf(shownPreset(column.preset, allowed)) + by];
+  if (next === undefined) return strip;
+  return { ...strip, cols: strip.cols.map((c) => (c.key === key ? { ...c, preset: next } : c)) };
+}
+
+/**
  * "Remove from view": the column leaves this device's layout and the agent keeps running. The last
  * column stays. A removed focused column hands the focus to its right neighbour, or its left one
  * at the end, and the caller navigates there.
@@ -286,6 +329,123 @@ export function wholeColumnStart(lefts: readonly number[], scrollLeft: number): 
     if (best === null || Math.abs(left - scrollLeft) < Math.abs(best - scrollLeft)) best = left;
   }
   return best === null || Math.abs(best - scrollLeft) <= 0.5 ? null : best;
+}
+
+/**
+ * Where the strip scrolls after its columns changed, given the boxes as they now are: to the focused
+ * column when it is not whole in view ({@link scrollTargetFor}), else to the nearest column start when
+ * the left edge cuts one and the focused column stays whole from there ({@link wholeColumnStart}), else
+ * to the focused column's start. Null: the strip stays where it is.
+ */
+export function followTarget(focusAt: number, lefts: readonly number[], widths: readonly number[], scrollLeft: number, viewport: number, contentWidth: number): number | null {
+  const to = scrollTargetFor(focusAt, lefts, widths, scrollLeft, viewport, contentWidth);
+  if (to !== null) return to;
+  const whole = wholeColumnStart(lefts, scrollLeft);
+  const left = lefts[focusAt];
+  const width = widths[focusAt];
+  if (whole === null || left === undefined || width === undefined) return whole;
+  const keepsFocus = left >= whole - 0.5 && left + width <= whole + viewport + 0.5;
+  return keepsFocus ? whole : left;
+}
+
+/** The boxes of a flat strip in scroll coordinates: each column's start and width, the add column's
+ *  width, and the scrolled content's width. */
+export interface StripGeometry {
+  readonly lefts: readonly number[];
+  readonly widths: readonly number[];
+  readonly addWidth: number;
+  readonly contentWidth: number;
+}
+
+/**
+ * The flat strip's geometry as the layout draws it, from the columns' fractions alone: a column is its
+ * fraction of the strip, never under `minPane` in wide mode (its `min-width`), and the add column ends
+ * the strip, at least a pane wide and as wide as the room the last column leaves.
+ */
+export function stripGeometry(fractions: readonly number[], stripWidth: number, wide: boolean, minPane: number = MIN_PANE_WIDTH): StripGeometry {
+  const widths = fractions.map((f) => (wide ? Math.max(f * stripWidth, minPane) : f * stripWidth));
+  const lefts: number[] = [];
+  let at = 0;
+  for (const w of widths) {
+    lefts.push(at);
+    at += w;
+  }
+  const addWidth = Math.max(minPane, (1 - (fractions.at(-1) ?? 1)) * stripWidth);
+  return { lefts, widths, addWidth, contentWidth: at + addWidth };
+}
+
+/**
+ * Where the strip comes to rest after a width change, with no glide: the browser first clamps the old
+ * scroll position to the new scroll range, then the focus scroll ({@link followTarget}) runs, and
+ * `scrollTo` clamps its target to the range. A glide travels to exactly this place.
+ */
+export function restingScroll(geometry: StripGeometry, focusAt: number, scrollLeft: number, viewport: number): number {
+  const end = Math.max(0, geometry.contentWidth - viewport);
+  const clamped = Math.min(Math.max(scrollLeft, 0), end);
+  const to = followTarget(focusAt, geometry.lefts, geometry.widths, clamped, viewport, geometry.contentWidth);
+  return to === null ? clamped : Math.min(Math.max(to, 0), end);
+}
+
+// ── The view's spring ───────────────────────────────────────────────────────────────────────────
+//
+// The strip moves the way niri moves its view and resizes its windows: a critically damped spring.
+// niri's defaults for `window-resize` and `horizontal-view-movement` are
+// `spring damping-ratio=1.0 stiffness=800 epsilon=0.0001` (niri wiki, "Configuration: Animations";
+// `src/animation/spring.rs` fixes the mass at 1 and stops once the value is within `epsilon` of its end,
+// in the value's own units). With mass 1 and damping ratio 1 the motion has one rate, ω = √stiffness:
+//   x(t) = to + (A + B·t)·e^(−ω·t),  A = x0 − to,  B = v0 + ω·A.
+// From rest it never passes its end; started with a velocity toward the end it may pass it a little.
+
+/** niri's stiffness for a resize and a view movement. */
+export const VIEW_STIFFNESS = 800;
+
+/** A spring's place and speed (units per second) at a moment. */
+export interface SpringState {
+  readonly x: number;
+  readonly v: number;
+}
+
+/** Where a critically damped spring of mass 1 stands `t` seconds after it left `x0` at speed `v0`. */
+export function springAt(x0: number, to: number, v0: number, t: number, stiffness: number = VIEW_STIFFNESS): SpringState {
+  const w = Math.sqrt(stiffness);
+  const a = x0 - to;
+  const b = v0 + w * a;
+  const e = Math.exp(-w * t);
+  return { x: to + (a + b * t) * e, v: (b - w * (a + b * t)) * e };
+}
+
+/** Half a CSS pixel: a spring this close to its end draws its end. */
+export const REST_PX = 0.5;
+/** Slower than this (CSS px a second) a spring moves under half a pixel in a 60 Hz frame. */
+export const REST_SPEED = REST_PX * 60;
+
+/**
+ * The stop rule: niri's epsilon, read in CSS pixels. A spring rests once it is within half a pixel of its
+ * end AND so slow that the next frame would not move it half a pixel; `unit` is a pixel's worth of the
+ * value (1 for px, the strip's width for a fraction of it).
+ */
+export function springRests(state: SpringState, to: number, unit: number = 1): boolean {
+  return Math.abs(state.x - to) * unit <= REST_PX && Math.abs(state.v) * unit < REST_SPEED;
+}
+
+/** How long a spring from rest over `distance` px takes to rest, in ms, by the rule above. */
+export function springRestMs(distance: number, stiffness: number = VIEW_STIFFNESS): number {
+  for (let ms = 0; ms <= 3000; ms += 1) if (springRests(springAt(distance, 0, 0, ms / 1000, stiffness), 0)) return ms;
+  return 3000;
+}
+
+/**
+ * A CSS `linear()` easing that draws the spring from rest over `durationMs`, sampled `steps` times: for
+ * a CSS transition that must read like the spring (the position strip). The last point is exactly 1.
+ */
+export function springEasing(durationMs: number, steps: number = 24, stiffness: number = VIEW_STIFFNESS): string {
+  const points: string[] = [];
+  for (let i = 0; i <= steps; i += 1) {
+    const t = (durationMs / 1000) * (i / steps);
+    const p = i === steps ? 1 : 1 - springAt(1, 0, 0, t, stiffness).x;
+    points.push(String(Math.round(p * 10000) / 10000));
+  }
+  return `linear(${points.join(", ")})`;
 }
 
 /** Where a dragged row at `x` would land: the insert index (0 = before the first column, n = after

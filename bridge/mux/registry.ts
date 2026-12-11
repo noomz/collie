@@ -23,6 +23,7 @@ import type { HostCandidate, HostProbe } from "./host-candidates.ts";
 import { durableMuxFactory } from "./durable/adapter.ts";
 import { herdrMuxFactory } from "./herdr/adapter.ts";
 import { herdrCoreMuxFactory } from "./herdr-core/adapter.ts";
+import { rexMuxFactory } from "./rex/adapter.ts";
 import { ternMuxFactory } from "./tern/adapter.ts";
 import { tmuxMuxFactory } from "./tmux/adapter.ts";
 import { tuiosMuxFactory } from "./tuios/adapter.ts";
@@ -77,6 +78,20 @@ export interface MuxAdapterFactory {
    */
   beaconMatcher?(target: MuxTarget): BeaconMatcher;
   /**
+   * How long the adapter's `foregroundProcesses` may trail the process that took a pane, in ms, when it
+   * answers from its last snapshot rather than a live read. The hook edges (bridge/surface/edges.ts) hold
+   * an edge whose pid that read does not name yet for this long, instead of dropping it. Absent: the read
+   * is live (Herdr's `pane.process_info`), and such an edge is dropped at once.
+   */
+  readonly foregroundLagMs?: number;
+  /**
+   * The adapter's `foregroundProcesses` is a LIVE read of the whole foreground group (Herdr's
+   * `pane.process_info`), never a snapshot. Opt in: only an adapter that proves this sets it. It lets a
+   * shell in the foreground lift the blind road's refusal of a dead agent's box (bridge/surface/protocol.ts,
+   * {@link readsForegroundLive}). Absent: not live, whatever `foregroundLagMs` says.
+   */
+  readonly foregroundLive?: true;
+  /**
    * How this adapter names the multiplexer an endpoint addresses, in ITS own words — a tmux server,
    * a zellij session, a Herdr socket. One short phrase, for {@link describeMux}.
    *
@@ -111,7 +126,7 @@ export interface MuxAdapterFactory {
  * Deliberately a list of factories and not a map — the map is derived below, so a key can never
  * drift from the factory it points at.
  */
-export const MUX_ADAPTERS: readonly MuxAdapterFactory[] = [herdrMuxFactory, ternMuxFactory, tmuxMuxFactory, zellijMuxFactory, tuiosMuxFactory, durableMuxFactory, herdrCoreMuxFactory];
+export const MUX_ADAPTERS: readonly MuxAdapterFactory[] = [herdrMuxFactory, ternMuxFactory, tmuxMuxFactory, zellijMuxFactory, tuiosMuxFactory, durableMuxFactory, herdrCoreMuxFactory, rexMuxFactory];
 
 /** One provider's answer, tagged with the multiplexer it came from — the row's source. */
 export interface MuxHostCandidates {
@@ -174,6 +189,16 @@ export function buildMuxRegistry(
   factories: readonly MuxAdapterFactory[] = MUX_ADAPTERS,
 ): Record<string, MuxAdapterFactory> {
   return Object.fromEntries(factories.map((factory) => [factory.mux, factory]));
+}
+
+/**
+ * Whether the multiplexer `mux` reads a pane's foreground live: only a factory that opts in with
+ * `foregroundLive: true` (Herdr). Only a live read may prove a shell for the blind road's Enter
+ * (bridge/surface/protocol.ts); a factory added later is not live until it says so. A name nothing is
+ * registered under reads as not live. Whether the multiplexer has a read at all is the adapter's.
+ */
+export function readsForegroundLive(registry: Record<string, MuxAdapterFactory>, mux: string | undefined): boolean {
+  return factoryFor(registry, mux)?.foregroundLive === true;
 }
 
 /**

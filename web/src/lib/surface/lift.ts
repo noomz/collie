@@ -14,11 +14,27 @@ import type { Block, StyledLine } from "../blocks";
 import { buildBlocks } from "../harness/index";
 import { adapterFor } from "../harness/registry";
 import { blockOwnsKeyboard, dialogModelOf, DIALOG_CONTRACT, type DialogKind } from "../harness/dialog-contract";
+import type { PromptModel } from "../harness/prompt-model";
 import { shortHash, type Ask, type AskKind, type AskOption } from "./surface";
 
 /** The blocks the phone would build for this screen: the agent's adapter, or one raw block. */
 export function readerBlocks(rows: StyledLine[], agent: string | undefined): Block[] {
   return buildBlocks(rows, { agent });
+}
+
+/**
+ * The answer the newest closed dialog echoes at the tail of the screen, by the agent's adapter
+ * (`HarnessAdapter.answerEcho`): `""` for an echo of no answer, null when the adapter reads none, has
+ * no reader, or throws.
+ */
+export function answerEchoOf(rows: StyledLine[], agent: string | undefined): string | null {
+  const read = adapterFor(agent)?.answerEcho;
+  if (read === undefined) return null;
+  try {
+    return read(rows);
+  } catch {
+    return null;
+  }
 }
 
 function options(labels: readonly string[]): AskOption[] {
@@ -60,6 +76,21 @@ interface Lifted {
   readonly hashText: string;
 }
 
+/**
+ * What a prompt's ask binds to and hashes. The dialog block alone (`askRegion`, a countdown inside it
+ * held still) where the grammar found its edge AND the rows under the edge hold what the dialog asks
+ * about (`bindRegion` set, PromptModel). With an edge but no subject under it (a plan approval paints
+ * its plan above the rule), the binding keeps the lookback that holds the subject: a revised dialog
+ * with the same rows under the rule is another ask, never the same id. With no edge the region is null
+ * and the bridge refuses a tap. A grammar whose signature starts at the dialog binds its region.
+ */
+function promptBinding(m: PromptModel, region: string, signature: string): Pick<Lifted, "region" | "hashText"> {
+  if (m.askRegion === undefined) return { region, hashText: signature };
+  if (m.askRegion !== null && m.bindRegion !== undefined) return { region: m.askRegion, hashText: m.askRegion };
+  if (m.askRegion === null) return { region: null, hashText: signature };
+  return { region: signature, hashText: signature };
+}
+
 function lifted(block: Block): Lifted | null {
   switch (block.kind) {
     case "prompt-select": {
@@ -70,9 +101,7 @@ function lifted(block: Block): Lifted | null {
         blockKind: "prompt-select",
         labels: m.options.map((o) => o.label),
         signature: c.signature(m),
-        // The dialog block alone, where the grammar's region reads above it (PromptModel.askRegion).
-        region: m.askRegion === undefined ? c.region(m) : m.askRegion,
-        hashText: m.askRegion ?? c.signature(m),
+        ...promptBinding(m, c.region(m), c.signature(m)),
       };
     }
     case "wizard": {
@@ -100,21 +129,41 @@ function lifted(block: Block): Lifted | null {
   }
 }
 
+/**
+ * THE HASH IS TAKEN OVER THE ROWS THE PHONE SHOWS. A bridge masks secrets in a pane's text before a phone
+ * reads it (bridge/redact.ts, on by default), and a menu card's tap carries the hash of the dialog the
+ * phone lifted from those masked rows (lib/dialog-ask.ts `cardHashOf`). A hash the bridge took over the
+ * unmasked rows never matched it on a dialog that showed a secret (`PGPASSWORD=…` in a tool call, live
+ * 2026-12-09), and every tap was refused as a changed dialog. So a bridge that masks reads the labels and
+ * the bound text through the same mask before it hashes them (`hashDialogsAs`, set once at its start).
+ * The mask keeps the length and is a fixed point on its own output, so the phone, which holds the masked
+ * rows already, hashes them as they are. The binding itself (region, styled rows) stays the screen's own.
+ */
+let hashView: (text: string) => string = (text) => text;
+
+/** Read every dialog's labels and bound text through `view` before it is hashed; null restores the text as it is. */
+export function hashDialogsAs(view: ((text: string) => string) | null): void {
+  hashView = view ?? ((text) => text);
+}
+
 /** The first dialog a block that owns the keyboard lifted, or null. The unread-dialog card is not one. */
 export function liftDialog(blocks: readonly Block[]): LiftedDialog | null {
   for (const block of blocks) {
     if (!blockOwnsKeyboard(block)) continue;
     const found = lifted(block);
     if (found === null) continue;
-    const hash = shortHash([found.kind, ...found.labels, found.hashText].join("\n"));
+    const hash = shortHash([found.kind, ...found.labels.map(hashView), hashView(found.hashText)].join("\n"));
     return { ...found, hash, block };
   }
   return null;
 }
 
-/** The ask of a lifted dialog under a given id: the options are its labels in order, ids from 1. */
+/** The ask of a lifted dialog under a given id: the options are its labels in order, ids from 1, and
+ *  `edge: "missing"` when the dialog has no region. */
 export function askOfLift(dialog: LiftedDialog, id: string): Ask {
-  return { id, kind: dialog.kind, options: options(dialog.labels), channel: "keys", hash: dialog.hash };
+  const ask: Ask = { id, kind: dialog.kind, options: options(dialog.labels), channel: "keys", hash: dialog.hash };
+  // No edge, no answer (the bridge's gate, ADR 0183): the ask says so before any tap, so the phone offers none.
+  return dialog.region === null ? { ...ask, edge: "missing" } : ask;
 }
 
 /**

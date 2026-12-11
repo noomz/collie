@@ -61,6 +61,8 @@ interface FakeWindow {
   active: boolean;
   autoNamed: boolean;
   name: string;
+  /** Whether the window shows one pane zoomed (`resize-pane -Z`). Set by {@link FakeTmux.zoomWindow}. */
+  zoomed: boolean;
 }
 
 /** One pane in the fake server, screen included. */
@@ -123,6 +125,13 @@ function said(stdout: string): TmuxRunResult {
  * the real one, unmodified.
  */
 export class FakeTmux implements TmuxExec {
+  /** The next text write fails once (M100 spec 03): `stall` gets no answer in time, `refuse` is told no. */
+  nextWrite: "stall" | "refuse" | null = null;
+  /** The next key write fails once, the same two ways (M100 spec 03). */
+  nextKeys: "stall" | "refuse" | null = null;
+  /** Whether `move-window` knows `-a` and `-b`; false is a tmux older than them, which answers `unknown flag`. */
+  moveWindowFlags = true;
+
   private sessions: FakeSession[] = [];
   private windows: FakeWindow[] = [];
   private panes: FakePane[] = [];
@@ -162,6 +171,22 @@ export class FakeTmux implements TmuxExec {
   /** The operator's global `window-size`, as this server would report it. */
   setWindowSize(value: string): void {
     this.windowSize = value;
+  }
+
+  /** Zoom the window a pane is in, as `resize-pane -Z -t <pane>` would; the pane becomes the active one. */
+  zoomWindow(paneId: string): void {
+    const pane = this.panes.find((candidate) => candidate.id === paneId);
+    const window = this.windows.find((candidate) => candidate.id === pane?.windowId);
+    if (pane === undefined || window === undefined) throw new Error(`no pane ${paneId}`);
+    for (const candidate of this.panes) {
+      if (candidate.windowId === window.id) candidate.active = candidate.id === paneId;
+    }
+    window.zoomed = true;
+  }
+
+  /** Whether the window with this id is zoomed. Read by the unit tests. */
+  windowZoomed(windowId: string): boolean {
+    return this.windows.find((window) => window.id === windowId)?.zoomed === true;
   }
 
   /** Which tmux this fake claims to be. `3.6b` unless a test says otherwise. */
@@ -349,6 +374,19 @@ export class FakeTmux implements TmuxExec {
     await Promise.resolve();
     if (!this.connected) return { code: 1, stdout: "", stderr: "error connecting to /fake/tmux-socket\n" };
     if (this.crashed) return { code: 1, stdout: "", stderr: "server exited unexpectedly\n" };
+    const keysFailing = this.nextKeys;
+    if (keysFailing !== null && args.includes("send-keys")) {
+      this.nextKeys = null;
+      if (keysFailing === "stall") return { code: 143, stdout: "", stderr: "timed out after 5000ms" };
+      return { code: 1, stdout: "", stderr: "unknown key: Enter\n" };
+    }
+    const failing = this.nextWrite;
+    if (failing !== null && args.includes("paste-buffer")) {
+      this.nextWrite = null;
+      // A stall is what SpawnTmuxExec reports when it kills a tmux on its budget; a refusal is tmux's own no.
+      if (failing === "stall") return { code: 143, stdout: "", stderr: "timed out after 5000ms" };
+      return { code: 1, stdout: "", stderr: "no space for new buffer\n" };
+    }
     let stdout = "";
     for (const group of splitCommands(args)) {
       this.ran.push([...group]);
@@ -390,8 +428,10 @@ export class FakeTmux implements TmuxExec {
     if (verb === "switch-client") return this.switchClient(group);
     if (verb === "kill-pane") return this.killPane(group);
     if (verb === "new-window") return this.newWindow(group);
+    if (verb === "split-window") return this.splitWindow(group);
     if (verb === "rename-window") return this.renameWindow(group);
     if (verb === "kill-window") return this.killWindow(group);
+    if (verb === "move-window") return this.moveWindow(group);
     if (verb === "new-session") return this.newSession(group);
     if (verb === "display-message") return this.displayMessage(group);
     if (verb === "show-options") return this.showOptions(group);
@@ -562,6 +602,29 @@ export class FakeTmux implements TmuxExec {
     return said(`${render(flagValue(group, "-F") ?? "", this.paneVars(pane))}\n`);
   }
 
+  /**
+   * `split-window -d -h|-v -t <pane> -P -F <format> [-c cwd]` (M110): a new pane in the target's window, the
+   * target's folder when no `-c` names one. `-d` leaves the active pane where it was, as probed on tmux 3.7c;
+   * the fake has no geometry, so it never answers tmux's "no space for a new pane". Zoom as probed on tmux 3.7c
+   * (M110 round 2): without `-Z` a split unzooms a zoomed window, and with `-Z` the window is zoomed after
+   * the split, whether it was before or not, on its active pane.
+   */
+  private splitWindow(group: readonly string[]): TmuxRunResult {
+    const paneId = flagValue(group, "-t") ?? "";
+    const target = this.panes.find((candidate) => candidate.id === paneId);
+    if (target === undefined) return missing("pane", paneId);
+    const window = this.windows.find((candidate) => candidate.id === target.windowId);
+    if (window === undefined) return missing("pane", paneId);
+    const pane = this.newPaneIn(window, flagValue(group, "-c") ?? target.cwd);
+    window.zoomed = group.includes("-Z");
+    if (!group.includes("-d")) {
+      for (const candidate of this.panes) {
+        if (candidate.windowId === window.id) candidate.active = candidate.id === pane.id;
+      }
+    }
+    return said(`${render(flagValue(group, "-F") ?? "", this.paneVars(pane))}\n`);
+  }
+
   private renameWindow(group: readonly string[]): TmuxRunResult {
     const windowId = flagValue(group, "-t") ?? "";
     const window = this.windows.find((candidate) => candidate.id === windowId);
@@ -569,6 +632,33 @@ export class FakeTmux implements TmuxExec {
     const end = group.indexOf("--");
     window.name = (end < 0 ? group.at(-1) : group.at(end + 1)) ?? window.name;
     window.autoNamed = false;
+    return said("");
+  }
+
+  /**
+   * `move-window -d -b|-a -s <window> -t <window>` (ADR 0202): the source window goes in front of (`-b`) or
+   * right after (`-a`) the target, in the target's session; the session's indexes follow the new order, and
+   * `-d` leaves the current window as it was. A tmux older than the flags answers `unknown flag`
+   * ({@link moveWindowFlags}).
+   */
+  private moveWindow(group: readonly string[]): TmuxRunResult {
+    const flag = group.includes("-b") ? "-b" : group.includes("-a") ? "-a" : null;
+    if (flag === null || !this.moveWindowFlags) return { code: 1, stdout: "", stderr: `unknown flag ${flag ?? "-b"}\n` };
+    const sourceId = flagValue(group, "-s") ?? "";
+    const targetId = flagValue(group, "-t") ?? "";
+    const source = this.windows.find((candidate) => candidate.id === sourceId);
+    const target = this.windows.find((candidate) => candidate.id === targetId);
+    if (source === undefined) return missing("window", sourceId);
+    if (target === undefined) return missing("window", targetId);
+    const inSession = this.windows.filter((window) => window.sessionId === target.sessionId && window !== source);
+    const at = inSession.indexOf(target) + (flag === "-a" ? 1 : 0);
+    const moved = inSession.toSpliced(at, 0, source);
+    for (const [index, window] of moved.entries()) {
+      window.index = index;
+      window.sessionId = target.sessionId;
+    }
+    const others = this.windows.filter((window) => window.sessionId !== target.sessionId);
+    this.windows = [...others, ...moved];
     return said("");
   }
 
@@ -604,6 +694,15 @@ export class FakeTmux implements TmuxExec {
    */
   private displayMessage(group: readonly string[]): TmuxRunResult {
     if (!group.includes("-p")) return said("");
+    // With `-t <pane>` the format is about that pane and its window (the split's zoom read, M110 round 2).
+    const paneId = flagValue(group, "-t");
+    if (paneId !== undefined) {
+      const pane = this.panes.find((candidate) => candidate.id === paneId);
+      if (pane === undefined) return missing("pane", paneId);
+      const vars = new Map(this.paneVars(pane));
+      vars.set("window_zoomed_flag", this.windowZoomed(pane.windowId) ? "1" : "0");
+      return said(`${render(flagValue(group, "-F") ?? "", vars)}\n`);
+    }
     const vars = new Map([
       ["socket_path", FAKE_TMUX_SOCKET],
       ["version", this.version],
@@ -698,6 +797,7 @@ export class FakeTmux implements TmuxExec {
       active: index === 0,
       autoNamed,
       name,
+      zoomed: false,
     };
     this.windows.push(window);
     return window;
@@ -801,6 +901,12 @@ export function tmuxWorld(fake: FakeTmux): MuxConformanceWorld {
   return {
     adapter,
     writes: () => fake.writes(),
+    failNextWrite: (how: "stall" | "refuse") => {
+      fake.nextWrite = how;
+    },
+    failNextKeys: (how: "stall" | "refuse") => {
+      fake.nextKeys = how;
+    },
     reconnect: () => fake.reconnect(),
     restartMux: () => fake.restartMux(),
     renameOutOfBand: (paneId, label) => fake.renameOutOfBand(paneId, label),

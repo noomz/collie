@@ -71,11 +71,49 @@ export const ERROR_CODES = {
   /** The pre-write re-read of the pane did not happen at all (502), so nothing could be verified. */
   "prompt.read_failed": "{mux} read failed: {detail}",
 
+  // ── Reading a pane's screen: GET /api/pane/:id ─────────────────────────────────────
+  /**
+   * The pane has no terminal screen to read (409): a durable agent's conversation, whose adapter has
+   * no `paneGrid`. Nothing failed. The request asks for a thing this pane does not have, so a client
+   * reads the conversation with `GET /api/pane/:id/chat` instead. `detail.capability` names what is
+   * missing.
+   */
+  "pane.no_screen": "this pane has no terminal screen",
+
   // ── Pane structure: POST /api/pane/:id/{close,rename,focus} → ActionResponse ───────
   "pane.close_failed": "{reason}",
   "pane.rename_failed": "{reason}",
   /** The multiplexer would not put this pane on the operator's screen (gone, or it cannot). */
   "pane.focus_failed": "{reason}",
+  /**
+   * A start in a new pane beside a pane (M110): the multiplexer refused the split or did not answer. Nothing
+   * was made. `{reason}` is the multiplexer's own sentence ("no space for a new pane").
+   */
+  "pane.create_failed": "{reason}",
+
+  // ── The seen mark: POST /api/pane/:id/seen (ADR 0201) ───────────────────────────────
+  /** The body is not JSON, or its `seen` is not true or false (400). Nothing changed. */
+  "seen.bad_body": "the body must be JSON with `seen` set to true or false",
+  /** No agent pane has this id on this machine (404). Refresh the pane list. */
+  "seen.not_found": "no agent session has this pane id",
+  /** The pane is a shell or a trick's page (409): only an agent session has a seen mark. Do not offer the mark there. */
+  "seen.not_agent": "this pane is a shell or a trick's page; only an agent session has a seen mark",
+  /** The agent is not done or idle (409), so it has no finished turn to mark seen or unseen. */
+  "seen.not_settled": "the agent has not finished a turn yet; only a done or idle session can be marked",
+
+  // ── The order of the rows: POST /api/order (ADR 0202) ──────────────────────────────
+  /** The body is not JSON, or a field is missing or of the wrong kind (400). Nothing moved. */
+  "order.bad_body": "the body must be JSON with `requestId`, `level` (group, space, tab or pane), `id` and `before` (an id or null)",
+  /** The row or the row it goes in front of is not in that list now (404). Read the list again. */
+  "order.unknown_row": "that row is not in the list any more; read the list again",
+  /** The same request id came with another request in the last ten minutes (409). */
+  "order.id_reused": "this request id was used with another move in the last ten minutes; a new move takes a new id",
+  /** The multiplexer refused the move (502). Nothing moved; `reason` is its own sentence. */
+  "order.mux_failed": "{reason}",
+  /** This machine keeps no order, so it has no order route (404). It announces no `order` either. */
+  "order.unavailable": "this machine keeps no order of its rows, so it cannot move them",
+  /** A crew member runs an older Collie that has no order route (409). */
+  "order.member_too_old": "this crew member runs an older Collie that cannot move rows; update Collie on it",
 
   // ── Tab & space structure: POST /api/tab[/:id/…] , /api/workspace → CreateResponse ─
   "tab.create_failed": "{reason}",
@@ -111,6 +149,25 @@ export const ERROR_CODES = {
   "launch.bad_folder": "the folder cannot be used: no .. and no control characters",
   /** A launch's folder is not a directory on the machine that runs it. Nothing was created. */
   "launch.folder_missing": "there is no folder {folder} on this machine",
+  /**
+   * The `place` object of a launch (M110, bridge/launch-place.ts) is not one this build reads: an unknown
+   * key, kind or direction, a missing or a doubled anchor, a value that is not a string, or `place` beside
+   * the legacy `paneId`. `{problem}` is a token (`unknown_key`, `no_anchor`, ...). Also a `tab` placement
+   * in a space this machine does not have (`space_unknown`, 404). Nothing was created.
+   */
+  "launch.bad_place": "the place for this start cannot be used: {problem}",
+  /**
+   * The placement needs something this machine cannot do (409): a split with no `splitPane` on its
+   * multiplexer (`detail.capability`), or a `tab` or `pane` placement for a start with no terminal
+   * (`detail.reason: "no_terminal"`). Nothing was created.
+   */
+  "launch.place_unsupported": "this start cannot open in that place on this machine",
+  /**
+   * A launch with `place` toward a crew member that does not announce the placement version the body
+   * needs (409, `detail.needs` and `detail.has`). The lead refuses it before it dials, so an older member
+   * never turns a wanted split into a new tab or a new space. Nothing was created.
+   */
+  "launch.member_too_old": "that machine runs an older Collie that cannot place a start; update it and try again",
 
   // ── One-off runs and their history: POST /api/launch `{ run }`, /api/launch/recent/* (ADR 0095) ──
   /** A one-off run came with no paired device to attribute it to. Nothing ran. */
@@ -237,24 +294,14 @@ export const ERROR_CODES = {
   "stt.whistle_download_failed": "the Whistle model could not be downloaded: {reason}",
 
   // ── The host's speech provider: PUT /api/stt/host (bridge/stt/host-http.ts, ADR 0097) ──────────
-  /** Codex was asked for without the id of the consent text the app showed, or with another id (400). Nothing ran. */
-  "stt.consent_required": "turning on Codex needs the consent shown in Settings, accepted with I accept",
-  /** Another change of the provider is still running, a Codex probe say (409). Nothing changed. */
+  /** The removed Codex provider was asked for (400, ADR 0192). Nothing ran and nothing was written. */
+  "stt.codex_removed": "the ChatGPT (Codex) speech provider was removed; choose Whistle or Off",
+  /** Another change of the provider is still running (409). Nothing changed. */
   "stt.host_busy": "the speech provider is already being changed; try again in a moment",
   /** The provider was set up in a terminal, by the environment, or `stt.json` cannot be read (409). Nothing changed. */
   "stt.host_provider_locked": "this speech provider was set up on the host; change it there with `collie stt`",
   /** `stt.json` or the environment changed while the switch was checking (409). Nothing was written. */
   "stt.host_changed": "the speech settings on this collie changed while this was checked; nothing was written",
-  /** No `codex` binary on the host (409). */
-  "stt.codex_missing": "no `codex` binary was found on this collie",
-  /** `codex login status` says it is not signed in (409). */
-  "stt.codex_signed_out": "Codex is not signed in on this collie; run `codex login` there",
-  /** Signed in, but not with ChatGPT, which this endpoint needs (409). */
-  "stt.codex_other_login": "Codex on this collie is not signed in with ChatGPT; run `codex login` there and pick ChatGPT",
-  /** The sign-in could not be checked: a timeout, or an answer Collie does not understand (409). */
-  "stt.codex_unknown": "Collie could not check the Codex sign-in on this collie",
-  /** The honest-first identity probe failed (502). `detail.reason` is Collie's own sentence. Nothing was written. */
-  "stt.codex_probe_failed": "the Codex endpoint did not accept the probe: {reason}",
 
   // ── Device pairing: POST /api/pair, POST /api/devices/revoke ───────────────────────
   //
@@ -285,7 +332,7 @@ export const ERROR_CODES = {
   "cache.no_session": "this pane's agent names no session",
 
   // ── Addressing: the `(host, session)` a request named does not exist ───────────────
-  "session.unknown": "unknown session: {session}",
+  "session.unknown": "unknown group: {session}",
   "host.unknown": "unknown host: {host}",
 
   // ── The crew overview: GET /api/crew ───────────────────────────────────────────────
@@ -323,6 +370,18 @@ export const ERROR_CODES = {
    * only in the client, whose disabled button this file's own contract calls a courtesy.
    */
   "update.packaged": "updates come from this machine's package manager — Collie does not replace its files",
+  /**
+   * The lead runs a development build (`<version>-dev+<sha>`). Such a build states no release, so no
+   * member would ever take a turn from it (`crew/follow.ts`); refused before a leg is queued.
+   */
+  "update.dev_lead": "this machine runs a development build, so it cannot lead an update; deploy it from its checkout",
+  /**
+   * The bridge runs as its systemd unit and the user manager did not answer, twice. The only way out
+   * of the unit's cgroup is a `systemd-run` handoff, and a runner left inside it would be stopped
+   * with the service by its own restart (`updateLaunchRefusal`). Nothing was started or written.
+   */
+  "update.manager_unreachable":
+    "the update could not start: the service manager did not answer; run `collie update` in a shell on this machine",
   /** The handoff itself failed — nothing was staged and nothing restarted. */
   "update.start_failed": "the update could not be started: {reason}",
   /**
@@ -352,6 +411,66 @@ export const ERROR_CODES = {
    * body without one could not be told from a second, different tap.
    */
   "telemetry.request_id_required": "this action needs a request id; nothing was changed",
+
+  // ── Accounts: GET /api/accounts, POST /api/accounts[/remove], an `account` on a launch (M101) ───
+  /** This machine offers no accounts: Windows, or no agent here that takes one. */
+  "accounts.unavailable": "this machine offers no profiles",
+  /** Another account of the same agent already has this label. */
+  "accounts.label_taken": "another profile of this agent already has that name",
+  /** The label is empty, too long, or holds a character that is not allowed. */
+  "accounts.bad_label": "the name must be 1 to 24 characters, with letters or digits",
+  /** The folder is not one an account may use. `reason` names the rule it failed. */
+  "accounts.bad_folder": "that folder cannot hold a profile: {reason}",
+  /** Another account, or the agent's default, already uses this folder. */
+  "accounts.folder_taken": "another profile already uses that folder",
+  /** The agent does not take this kind of account on this machine. */
+  "accounts.kind_unsupported": "this agent cannot take that kind of profile here",
+  /** The machine already keeps the most accounts it may. */
+  "accounts.limit": "this machine already has {max} profiles; remove one first",
+  /** The new folder or its links could not be made. Nothing was saved. */
+  "accounts.link_failed": "the profile folder could not be set up: {reason}",
+  /** The Default account cannot be removed. */
+  "accounts.default": "the default profile cannot be removed",
+  /** The account the request names is not one of this machine's, or not of that agent. */
+  "accounts.unknown": "this machine has no such profile for that agent; nothing was started",
+  /** The account list on disk is not one this build can write; nothing was changed. */
+  "accounts.store_unreadable": "the profile list cannot be read; nothing was changed",
+
+  // ── The bridge's local key: `<stateDir>/local-secret` on the loopback port (bridge/local-key.ts) ──
+  /**
+   * The local key reached a route not in `LOCAL_KEY_ROUTES`: every route that returns a screen or a
+   * message, and every route nobody has marked yet. Only a caller holding the key gets this; a phone
+   * never holds it.
+   */
+  "local.no_text": "the bridge's local key reads no screen or message text; read this as a paired device (a script sends COLLIE_TOKEN)",
+
+  // ── The local API: `<stateDir>/api/sock`, one JSON line per request (M105 spec 03, bridge/api/) ──
+  /** The request names no operation this bridge offers. */
+  "api.unknown_op": "the local API has no such operation here; send hello to see the operations it offers",
+  /** The operation needs a level the caller's grant does not hold. The local tier grants `read`, which holds `see`. */
+  "api.denied": "the local API does not grant the right this operation needs; send hello to see the operations it offers",
+  /** The connection named no live run token in `hello`: no token, an unknown one, or one whose run ended (M105 spec 05). */
+  "api.no_run_token": "the local API answers a trick's own run in this release; send hello first, with the run token from the trick's facts",
+  /** The line is not a request the socket reads; `reason` is one of the socket's own fixed phrases. */
+  "api.bad_request": "the request cannot be read ({reason}); send one JSON object per line, as {\"op\": \"hello\"}",
+  /** The session id is malformed, of another machine, or names no pane here now. */
+  "api.session_unknown": "no session on this machine has that id; send sessions for the ids of now",
+  /** The pane the id named now holds another session (its id was reused). */
+  "api.session_replaced": "that session has ended and its pane now holds another one; send sessions for the ids of now",
+  /** Too many `events` waits are open, on this connection or in all. */
+  "api.too_many_waits": "too many waits are open (at most {perConnection} on one connection and {total} in all); let one end, or ask without wait",
+  /** Too many requests are in flight on one connection, waits included. */
+  "api.too_many_requests": "too many requests are in flight on this connection (at most {max}); wait for an answer before you send more",
+  /** Too many screen reads are in progress on the whole socket; `retryMs` is how long to wait first. */
+  "api.busy": "too many screens are being read now (at most {max} at once on this machine); try again in {retryMs} ms",
+  /** Too many programs hold a connection to the local API. */
+  "api.too_many_connections": "too many programs are connected to the local API (at most {max}); close one and connect again",
+  /** One answer would be larger than the cap. */
+  "api.answer_too_large": "the answer is larger than {maxBytes} bytes; ask for less",
+  /** The socket is going away: the last trick was switched off, or the bridge stops. */
+  "api.closing": "the local API is closing: it is on only while a trick is switched on; switch one on and connect again",
+  /** The operation failed inside the bridge. */
+  "api.failed": "the operation failed inside the bridge; try again, and read the bridge log if it fails again",
 } as const;
 
 /** Every code the bridge can send. The client mirror restates this union verbatim. */
@@ -367,6 +486,103 @@ export const ERROR_CODE_LIST: readonly ErrorCode[] = Object.keys(ERROR_CODES).fi
   // no assertion is needed to say so — the predicate is checked, not asserted.
   (key): key is ErrorCode => key in ERROR_CODES,
 );
+
+/**
+ * THE STATUS OF A START'S REFUSAL (M110, ADR 0193). One table, one status per code: `launch()`, its checks, the
+ * answer of a create and the crew lead's refusals before a dial all read it, and no call site writes one of
+ * these statuses by hand. 400 is "fix the request", 404 "refresh the pane list", 409 "this machine cannot do
+ * it", 504 "the outcome is unknown; read the list before you act". `pane.create_failed` is a 409, not the 200
+ * its siblings `tab.create_failed` and `workspace.create_failed` keep: the code is new, the API is
+ * experimental, and a program must never read a split that did not happen as a success.
+ * `write_outcome_unknown` is the crew link's own code (bridge/crew/forward.ts), not one of this catalogue.
+ */
+export const LAUNCH_STATUS = {
+  "launch.bad_place": 400,
+  "launch.pane_unknown": 404,
+  "launch.place_unsupported": 409,
+  "launch.member_too_old": 409,
+  "pane.create_failed": 409,
+  write_outcome_unknown: 504,
+} as const satisfies Partial<Record<ErrorCode | "write_outcome_unknown", number>>;
+
+export type LaunchStatusCode = keyof typeof LAUNCH_STATUS;
+
+/** The HTTP status of one start refusal in {@link LAUNCH_STATUS}. */
+export function launchStatus(code: LaunchStatusCode): number {
+  return LAUNCH_STATUS[code];
+}
+
+/** The status {@link LAUNCH_STATUS} gives a code, or `undefined` for a code it does not hold. */
+export function launchStatusOf(code: string | undefined): number | undefined {
+  if (code === undefined || !Object.hasOwn(LAUNCH_STATUS, code)) return undefined;
+  return new Map<string, number>(Object.entries(LAUNCH_STATUS)).get(code);
+}
+
+/**
+ * THE STATUS OF THE SEEN ROUTE'S REFUSAL (ADR 0201, X2 of the 1.32 set): one status per code, read by
+ * `seenPane` and by nothing that writes a status by hand. 400 is "fix the request", 404 "refresh the pane
+ * list", 409 "this row cannot take the mark now" (no finished turn) or ever (a shell, a trick's page). The body is `{ ok: false, code, error }`.
+ */
+export const SEEN_STATUS = {
+  "seen.bad_body": 400,
+  "seen.not_found": 404,
+  "seen.not_agent": 409,
+  "seen.not_settled": 409,
+} as const satisfies Partial<Record<ErrorCode, number>>;
+
+export type SeenStatusCode = keyof typeof SEEN_STATUS;
+
+/**
+ * THE STATUS OF A MOVE'S REFUSAL (ADR 0202, X2 of the 1.32 set), read by `orderRoute` and the crew lead. 400 is
+ * "fix the request", 404 "read the list again", 409 "this id or this machine cannot", 502 "the multiplexer
+ * said no; nothing moved". The body is `{ ok: false, code, error }`.
+ */
+export const ORDER_STATUS = {
+  "order.bad_body": 400,
+  "order.unknown_row": 404,
+  "order.id_reused": 409,
+  "order.member_too_old": 409,
+  "order.unavailable": 404,
+  "order.mux_failed": 502,
+} as const satisfies Partial<Record<ErrorCode, number>>;
+
+export type OrderStatusCode = keyof typeof ORDER_STATUS;
+
+/**
+ * THE REFUSALS OF A PERSON'S PARENT CHOICE: `POST /api/pane/<id>/parent` (ADR 0205). One family, `relation.*`, each
+ * with its status and its sentence, read by bridge/pane-parent-route.ts and the crew lead. 400 is "fix the
+ * request", 404 "read the list again", 409 "this row, this parent, this id or this machine cannot". The body is
+ * `{ ok: false, code, error }`.
+ *
+ * NOT IN {@link ERROR_CODES} YET, ON PURPOSE: a code there must be in the web mirror (`api-error-codes.ts`), and the
+ * web mirror needs a translated sentence for each code in every app catalog. This family ships before the app's
+ * side, so the app shows these English sentences as they are (`describeApiError` falls back to `error`), and the
+ * change that adds the app's own words moves this family into the catalogue. The wire does not change then.
+ */
+export const RELATION_REFUSALS = {
+  /** The body is not JSON, or `requestId` or `parent` is missing or of the wrong kind (400). Nothing changed. */
+  "relation.bad_body": { status: 400, error: "the body must be JSON with `requestId` and `parent` (a pane id, or null for no parent)" },
+  /** The pane is not in this session now (404). Read the list again. */
+  "relation.unknown_row": { status: 404, error: "that session is not in the list any more; read the list again" },
+  /** The parent pane is not in this session now (404). Read the list again. */
+  "relation.unknown_parent": { status: 404, error: "the session to put it under is not in the list any more; read the list again" },
+  /** The parent is the pane itself (409). */
+  "relation.self": { status: 409, error: "a session cannot go under itself" },
+  /** The parent stands under the pane already (409): the move would make a loop. */
+  "relation.cycle": { status: 409, error: "that session already sits under this one; move it out first" },
+  /** The multiplexer recorded the pane's parent, or keeps the pane in its parent's tab (409). Its record stands. */
+  "relation.recorded": { status: 409, error: "the terminal program started this session under its parent; Collie cannot move it" },
+  /** The parent is in another space, session or machine (409). A session goes only under one of its own space. */
+  "relation.other_space": { status: 409, error: "a session goes only under a session of the same space" },
+  /** The same request id came with another request in the last ten minutes (409). */
+  "relation.id_reused": { status: 409, error: "this request id was used with another request in the last ten minutes; a new request takes a new id" },
+  /** This machine keeps no parents, so it has no route (404); it announces `paneRelation` below 2. Also a choice this machine could not keep (a store failure, a throw in the write). */
+  "relation.unavailable": { status: 404, error: "this machine cannot keep a session under another one" },
+  /** A crew member runs an older Collie that has no route (409). */
+  "relation.member_too_old": { status: 409, error: "this crew member runs an older Collie that cannot put a session under another one; update Collie on it" },
+} as const satisfies Record<string, { readonly status: number; readonly error: string }>;
+
+export type RelationRefusalCode = keyof typeof RELATION_REFUSALS;
 
 /**
  * The error half of a response body: today's sentence, its stable code, and the named values the

@@ -101,7 +101,7 @@ describe("stripChrome — trims the input box off the tail", () => {
     const lines = fixtureLines("claude--fresh-idle.txt");
     const kept = joined(stripChrome(lines));
     expect(stripChrome(lines).length).toBeLessThan(lines.length);
-    expect(kept).toContain("Welcome back Altan!"); // real content above survives
+    expect(kept).toContain("Welcome back Robin!"); // real content above survives
     expect(kept).not.toContain("← for agents"); // hint line gone
     expect(kept).not.toMatch(/\/fixture-sandbox\s*$/); // statusline gone
   });
@@ -180,7 +180,7 @@ describe("stripChrome — conservative: leaves non-chrome untouched", () => {
     const lines = fixtureLines("claude--draft-wrapped.txt");
     const kept = joined(stripChrome(lines));
     expect(stripChrome(lines).length).toBeLessThan(lines.length);
-    expect(kept).toContain("Welcome back altan!"); // real content above survives
+    expect(kept).toContain("Welcome back robin!"); // real content above survives
     expect(kept).not.toContain("soft-wraps"); // the wrapped-draft continuation is gone
     expect(kept).not.toContain("used to stay"); // ...and its last line too
     expect(kept).not.toContain("manual mode on"); // statusline/hint gone with the box
@@ -244,7 +244,7 @@ describe("extractStatusLines — recovers the stripped statusline run", () => {
   it("a real 3-row statusline surfaces every row, in TUI order", () => {
     const REAL_ROWS = [
       "  CTX:20% CACHE:100% LIMITS 5h:22%/1h:20m 7d:26%/5d:03h",
-      "  [Opus·medium] ~/projects/workspace-sprqvntrs/argo-sprqvntrs on main*",
+      "  [Opus·medium] ~/projects/workspace-example/argo-example on main*",
       "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 4 agents",
     ];
     // U+00A0 after the marker, as Claude renders it — never a plain space.
@@ -339,6 +339,19 @@ describe("extractAgentsFooter — the background-agents block under the statusli
   it("is empty when there is no input box at the tail", () => {
     expect(extractAgentsFooter(splitLines(parseAnsi("hello\nworld")))).toEqual([]);
   });
+
+  it("extracts the macOS ⏺ main header on idle and focused captures", () => {
+    expect(footerText(fixtureLines("claude--v2322-macos-agents-panel-idle--w80.txt"))).toEqual([
+      "⏺ main",
+      "◯ general-purpose  audit layout metrics across narrow vie… 4s · ↓ 307 tokens",
+      "◯ general-purpose  verify build types                      3s · ↓ 284 tokens",
+    ]);
+    expect(footerText(fixtureLines("claude--v2322-macos-agents-panel-focused--w80.txt"))).toEqual([
+      "❯ ⏺ main",
+      "◯ general-purpose  audit responsive layout metrics and ove… 2s · ↓ 29 tokens",
+      "◯ general-purpose  verify build types                       1s · ↓ 31 tokens",
+    ]);
+  });
 });
 
 describe("extractInputDraft — recovers a stranded prompt-line draft", () => {
@@ -357,6 +370,15 @@ describe("extractInputDraft — recovers a stranded prompt-line draft", () => {
 
   it("returns null for the queued-messages placeholder line", () => {
     expect(extractInputDraft(boxBuffer("❯ Press up to edit queued messages"))).toBeNull();
+  });
+
+  // Claude Code 2.1.328 after a failed turn (API error). Faint on a styled read; herdr-core reads
+  // plain text, so the profile's known placeholder text (`idle.placeholders.texts`) is the only tell.
+  it("returns null for the resend hint on an unstyled read, and keeps other words and longer text as a draft", () => {
+    expect(extractInputDraft(boxBuffer("❯\u00A0Resend your message to try again"))).toBeNull();
+    expect(extractInputDraft(boxBuffer("❯ Resend your message to try again"))).toBeNull();
+    expect(extractInputDraft(boxBuffer("❯\u00A0Resend your note to try again"))).toBe("Resend your note to try again");
+    expect(extractInputDraft(boxBuffer("❯\u00A0Resend your message to try again now please"))).toBe("Resend your message to try again now please");
   });
 
   it("returns null when there's no input box at the tail", () => {
@@ -770,6 +792,15 @@ describe("dialogs are refused by the border and blank checks — not by the row 
     "claude--wizard-submit.txt",
     "claude--v2302-wizard-review-long-q--w140.txt",
     "claude--v2302-wizard-review-barred--w140.txt",
+    "claude--v2336-wizard-review--w139.txt",
+    "claude--v2336-wizard-review-unanswered--w139.txt",
+    "claude--v2336-multiselect-review--w139.txt",
+    "claude--v2-1-339-select-multi-open--w120.txt",
+    "claude--v2-1-339-select-multi-toggled--w120.txt",
+    "claude--v2-1-339-select-multi-pointer-field--w120.txt",
+    "claude--v2-1-339-select-multi-pointer-submit--w120.txt",
+    "claude--v2-1-339-select-one--w120.txt",
+    "claude--v2-1-339-core-select-one--w200.txt",
   ];
 
   it.each(DIALOG_FIXTURES)("%s surfaces no box, so no chrome is stripped from it", (name) => {
@@ -1059,6 +1090,25 @@ describe("real corpus — pinned so any change to the walk shows up as a diff", 
     { fixture: "v2-1-310-working-echo-bullets--w120", statusRows: 3, draft: null, stripped: 7 },
     { fixture: "v2-1-310-working-echo-numbered--w120", statusRows: 3, draft: null, stripped: 7 },
     { fixture: "v2-1-310-working-echo-one-line--w120", statusRows: 3, draft: null, stripped: 7 },
+    { fixture: "v2-1-325-agents-panel-statusline-gap--w165", statusRows: 1, draft: null, stripped: 12 },
+    { fixture: "v2-1-333-agent-view--w120", statusRows: 1, draft: null, stripped: 10 },
+    { fixture: "v2-1-333-agent-view--w82", statusRows: 1, draft: null, stripped: 9 },
+    { fixture: "v2-1-333-agent-view-escape--w82", statusRows: 0, draft: null, stripped: 1 },
+    { fixture: "v2-1-333-agent-view-main-focused--w82", statusRows: 0, draft: null, stripped: 1 },
+    { fixture: "v2-1-333-agents-panel-agent-picked--w120", statusRows: 0, draft: null, stripped: 1 },
+    { fixture: "v2-1-333-agents-panel-focused--w120", statusRows: 1, draft: null, stripped: 10 },
+    { fixture: "v2-1-333-agents-panel-no-statusline--w120", statusRows: 1, draft: null, stripped: 10 },
+    { fixture: "v2-1-333-agents-panel-no-statusline--w82", statusRows: 1, draft: null, stripped: 10 },
+    { fixture: "v2-1-333-agents-panel-slow-statusline--w120", statusRows: 2, draft: null, stripped: 11 },
+    { fixture: "v2-1-333-agents-panel-slow-statusline--w82", statusRows: 2, draft: null, stripped: 11 },
+    { fixture: "v2-1-333-agents-panel-statusline-gap--w120", statusRows: 1, draft: null, stripped: 11 },
+    { fixture: "v2-1-333-agents-panel-statusline-gap--w40", statusRows: 1, draft: null, stripped: 11 },
+    { fixture: "v2-1-333-agents-panel-statusline-gap--w82", statusRows: 1, draft: null, stripped: 11 },
+    { fixture: "v2-1-333-agents-panel-statusline-gap-agent-picked--w120", statusRows: 0, draft: null, stripped: 1 },
+    { fixture: "v2-1-333-agents-panel-statusline-gap-focused--w120", statusRows: 0, draft: null, stripped: 1 },
+    { fixture: "v2-1-333-agents-panel-statusline-gap-tick--w120", statusRows: 1, draft: null, stripped: 11 },
+    { fixture: "v2-1-333-statusline-not-drawn--w120", statusRows: 0, draft: null, stripped: 6 },
+    { fixture: "v2-1-333-tasks-sheet--w82", statusRows: 0, draft: null, stripped: 1 },
     { fixture: "v2301-queued-taken--w100", statusRows: 3, draft: null, stripped: 7 },
     { fixture: "v2301-spinner-no-timer--w100", statusRows: 2, draft: null, stripped: 6 },
     // The /cost and /usage panel drawn over a live box (M56 spec 15 review): the box and its footer stay.
@@ -1096,6 +1146,9 @@ describe("real corpus — pinned so any change to the walk shows up as a diff", 
     { fixture: "v2302-wizard-long-question--w54", statusRows: 0, draft: null, stripped: 0 },
     { fixture: "v2302-wizard-review-barred--w140", statusRows: 0, draft: null, stripped: 0 },
     { fixture: "v2302-wizard-review-long-q--w140", statusRows: 0, draft: null, stripped: 0 },
+    { fixture: "v2336-multiselect-review--w139", statusRows: 0, draft: null, stripped: 0 },
+    { fixture: "v2336-wizard-review--w139", statusRows: 0, draft: null, stripped: 0 },
+    { fixture: "v2336-wizard-review-unanswered--w139", statusRows: 0, draft: null, stripped: 0 },
     { fixture: "v2302-working-agents-panel--w119", statusRows: 3, draft: null, stripped: 11 },
     { fixture: "v2302-working-list-echo--w119", statusRows: 3, draft: null, stripped: 7 },
     { fixture: "v2303-menu-resume-picker--w119-first", statusRows: 0, draft: null, stripped: 0 },
@@ -1140,6 +1193,26 @@ describe("real corpus — pinned so any change to the walk shows up as a diff", 
     { fixture: "v2317-next-steps-suggestions-dismissed--w100", statusRows: 1, draft: null, stripped: 5 },
     { fixture: "v2304-select-preview-cjk", statusRows: 0, draft: null, stripped: 0 },
     { fixture: "v2304-select-preview-cjk-moved", statusRows: 0, draft: null, stripped: 0 },
+    // Remote Control on (2.1.319): `/rc` is the fourth statusline row, stripped with the rest.
+    { fixture: "v2319-rc-footer-idle--w100", statusRows: 4, draft: null, stripped: 9 },
+    // Remote Control on, 2.1.323 (lab 2026-11-13): the pill `/rc active` shares the mode row (one statusline row)
+    // or takes a row of its own under a full-width notice (three), and is stripped with the rest. Dialogs draw
+    // no footer, so no status row. The slash list's `/` is the draft; the same idle box with Remote Control off.
+    { fixture: "v2323-rc-off-ask-single--w100", statusRows: 0, draft: null, stripped: 20 },
+    { fixture: "v2323-rc-off-idle--w100", statusRows: 1, draft: null, stripped: 5 },
+    { fixture: "v2323-rc-off-permission-bash--w100", statusRows: 0, draft: null, stripped: 8 },
+    { fixture: "v2323-rc-on-ask-single--w100", statusRows: 0, draft: null, stripped: 2 },
+    { fixture: "v2323-rc-on-draft--w100", statusRows: 3, draft: "hello there", stripped: 30 },
+    // A draft taller than the box (2.1.331): the `↑ 5 more` edge, no `❯` row. The visible tail is no
+    // whole draft, so no draft is read (wholeDraft), as before the box was read at all.
+    { fixture: "v2331-draft-scrolled-up--w59", statusRows: 0, draft: null, stripped: 8 },
+    { fixture: "v2323-rc-on-idle-joined--w100", statusRows: 1, draft: null, stripped: 14 },
+    { fixture: "v2323-rc-on-idle-notice--w100", statusRows: 3, draft: null, stripped: 30 },
+    { fixture: "v2323-rc-on-idle-usage--w100", statusRows: 3, draft: null, stripped: 30 },
+    { fixture: "v2323-rc-on-permission-bash--w100", statusRows: 0, draft: null, stripped: 5 },
+    { fixture: "v2323-rc-on-rewind--w100", statusRows: 0, draft: null, stripped: 6 },
+    { fixture: "v2323-rc-on-running--w100", statusRows: 2, draft: null, stripped: 26 },
+    { fixture: "v2323-rc-on-slash-list--w100", statusRows: 0, draft: "/", stripped: 26 },
     { fixture: "wizard-multiselect-checked", statusRows: 0, draft: null, stripped: 0 },
     { fixture: "wizard-multiselect-final", statusRows: 0, draft: null, stripped: 0 },
     { fixture: "wizard-multiselect-pointer-next", statusRows: 0, draft: null, stripped: 0 },
@@ -1166,10 +1239,79 @@ describe("real corpus — pinned so any change to the walk shows up as a diff", 
     { fixture: "v21314-core-idle--w120", statusRows: 1, draft: null, stripped: 5 },
     { fixture: "v21314-core-idle--w60", statusRows: 1, draft: null, stripped: 5 },
     { fixture: "v21314-core-menu-model--w120", statusRows: 0, draft: null, stripped: 0 },
+    // Claude Code 2.1.318: the weekly-limit notice fills the /model picker's top edge, one trailing `▔` (2026-11-06).
+    { fixture: "v2318-model-picker-usage-notice-edge--w120", statusRows: 0, draft: null, stripped: 0 },
+    { fixture: "v2322-permission-bash-cut-top--w160", statusRows: 0, draft: null, stripped: 0 },
+    // Stock Claude Code 2.1.322 on macOS: `⏺ main` (U+23FA) over two `◯` rows, captured in an 80 x 45 tmux pane (2026-11-11).
+    { fixture: "v2322-macos-agents-panel-focused--w80", statusRows: 1, draft: null, stripped: 25 },
+    { fixture: "v2322-macos-agents-panel-idle--w80", statusRows: 2, draft: null, stripped: 27 },
+    { fixture: "v2322-macos-agents-panel-working--w80", statusRows: 2, draft: null, stripped: 27 },
+    // Claude Code 2.1.325 `/login` (2026-11-15). The sign-in field reads as a box from the panel's rule to the
+    // end: its draft is the field's masked text, never the code.
+    { fixture: "v2325-login-bad-code--w61", statusRows: 0, draft: null, stripped: 23 },
+    { fixture: "v2325-login-console-methods--w61", statusRows: 0, draft: null, stripped: 21 },
+    { fixture: "v2325-login-console-url--w61", statusRows: 0, draft: null, stripped: 35 },
+    { fixture: "v2325-login-console-url-pasted--w61", statusRows: 0, draft: "***************************…", stripped: 35 },
+    { fixture: "v2325-login-methods--w61", statusRows: 0, draft: null, stripped: 13 },
+    { fixture: "v2325-login-url--w61", statusRows: 0, draft: null, stripped: 35 },
+    // `/login` opened inside a running conversation at 220 columns (2026-11-16): the same box under the transcript.
+    { fixture: "v2325-login-url-in-session--w220", statusRows: 0, draft: null, stripped: 49 },
+    { fixture: "v2325-login-url-typed--w120", statusRows: 0, draft: "***************ESTATE", stripped: 35 },
+    { fixture: "v2325-login-url-typed--w61", statusRows: 0, draft: "***************ESTATE", stripped: 35 },
+    // `/theme` in an onboarded session (2.1.325, 2026-11-15): the theme list under the prompt, no box.
+    { fixture: "v2325-theme-command--w40", statusRows: 0, draft: null, stripped: 2 },
+    { fixture: "v2325-theme-command--w61", statusRows: 0, draft: null, stripped: 5 },
+    // Claude Code 2.1.325's first run, an empty config folder (2026-11-15). The sign-in field reads as a box
+    // from the welcome art's last row (or the welcome row) to the end; its draft is the masked text, wrapped.
+    { fixture: "v2325-first-run-console-methods--w61", statusRows: 0, draft: null, stripped: 16 },
+    { fixture: "v2325-first-run-console-url--w61", statusRows: 0, draft: null, stripped: 26 },
+    { fixture: "v2325-first-run-methods--w120", statusRows: 0, draft: null, stripped: 17 },
+    { fixture: "v2325-first-run-methods--w40", statusRows: 0, draft: null, stripped: 26 },
+    { fixture: "v2325-first-run-methods--w61", statusRows: 0, draft: null, stripped: 14 },
+    { fixture: "v2325-first-run-methods-moved2--w61", statusRows: 0, draft: null, stripped: 14 },
+    { fixture: "v2325-first-run-methods-moved3--w61", statusRows: 0, draft: null, stripped: 14 },
+    { fixture: "v2325-first-run-theme--w40", statusRows: 0, draft: null, stripped: 15 },
+    { fixture: "v2325-first-run-theme--w61", statusRows: 0, draft: null, stripped: 4 },
+    { fixture: "v2325-first-run-login-ok--w219", statusRows: 0, draft: null, stripped: 1 },
+    { fixture: "v2325-first-run-security-notes--w219", statusRows: 0, draft: null, stripped: 1 },
+    { fixture: "v2325-first-run-trust--w219", statusRows: 0, draft: null, stripped: 1 },
+    { fixture: "v2325-first-run-theme-moved--w61", statusRows: 0, draft: null, stripped: 4 },
+    { fixture: "v2325-first-run-thirdparty-methods--w61", statusRows: 0, draft: null, stripped: 16 },
+    { fixture: "v2325-first-run-url--w120", statusRows: 0, draft: null, stripped: 26 },
+    { fixture: "v2325-first-run-url--w40", statusRows: 0, draft: null, stripped: 41 },
+    { fixture: "v2325-first-run-url--w61", statusRows: 0, draft: null, stripped: 26 },
+    { fixture: "v2325-first-run-url-fullscreen--w61", statusRows: 0, draft: null, stripped: 36 },
+    { fixture: "v2325-first-run-url-fullscreen--w80", statusRows: 0, draft: null, stripped: 36 },
+    { fixture: "v2325-first-run-url-fullscreen--w120", statusRows: 0, draft: null, stripped: 36 },
+    { fixture: "v2325-first-run-url-fullscreen--w200", statusRows: 0, draft: null, stripped: 36 },
+    { fixture: "v2325-first-run-url-fullscreen--w219", statusRows: 0, draft: null, stripped: 36 },
+    { fixture: "v2325-first-run-url-pasted--w120", statusRows: 0, draft: "**************************************************************************************** **************************************#state", stripped: 26 },
+    { fixture: "v2325-first-run-url-pasted--w61", statusRows: 0, draft: "***************************** ***************************** ***************************** ******ateEND", stripped: 26 },
+    { fixture: "v2325-first-run-url-typed--w40", statusRows: 0, draft: "******** ******** STATE", stripped: 41 },
+    { fixture: "v2325-first-run-url-typed--w61", statusRows: 0, draft: "***************ESTATE", stripped: 26 },
     { fixture: "v21314-core-permission--w120", statusRows: 0, draft: null, stripped: 0 },
     { fixture: "v21314-core-permission--w60", statusRows: 0, draft: null, stripped: 0 },
     { fixture: "v21314-core-slash-list--w120", statusRows: 0, draft: "/", stripped: 24 },
     { fixture: "v21314-core-working--w120", statusRows: 1, draft: null, stripped: 5 },
+    // Claude Code 2.1.336, the file mention proofs (ADR 0208): one row under the box, the @ list or the mode row.
+    { fixture: "v2-1-336-at-ends-on-form--w120", statusRows: 1, draft: "please read @README.md", stripped: 37 },
+    { fixture: "v2-1-336-at-ends-on-form-spaced--w120", statusRows: 1, draft: 'please read @"my notes.md"', stripped: 37 },
+    { fixture: "v2-1-336-at-ends-on-form-spaced-space--w120", statusRows: 1, draft: 'please read @"my notes.md"', stripped: 37 },
+    { fixture: "v2-1-336-at-ends-on-form-space--w120", statusRows: 1, draft: "please read @README.md", stripped: 37 },
+    { fixture: "v2-1-336-at-picked--w120", statusRows: 1, draft: "please read @README.md", stripped: 37 },
+    { fixture: "v2-1-336-at-picked-spaced--w120", statusRows: 1, draft: 'please read @"my notes.md"', stripped: 37 },
+    { fixture: "v2-1-336-at-popup--w120", statusRows: 1, draft: "please read @READ", stripped: 37 },
+    { fixture: "v2-1-336-at-popup--w60", statusRows: 1, draft: "please read @READ", stripped: 34 },
+    { fixture: "v2-1-336-at-start--w120", statusRows: 1, draft: "@README.md", stripped: 37 },
+    { fixture: "v2-1-336-at-start-space--w120", statusRows: 1, draft: "@README.md", stripped: 37 },
+    // Claude Code 2.1.339, the ask form of a pick-many question: a dialog, no box under it.
+    { fixture: "v2-1-339-select-multi-open--w120", statusRows: 0, draft: null, stripped: 0 },
+    { fixture: "v2-1-339-select-multi-toggled--w120", statusRows: 0, draft: null, stripped: 0 },
+    { fixture: "v2-1-339-select-multi-pointer-field--w120", statusRows: 0, draft: null, stripped: 0 },
+    { fixture: "v2-1-339-select-multi-pointer-submit--w120", statusRows: 0, draft: null, stripped: 0 },
+    // The ask form of a pick-one question, on Herdr and on herdr-core's plain 200-column screen.
+    { fixture: "v2-1-339-select-one--w120", statusRows: 0, draft: null, stripped: 0 },
+    { fixture: "v2-1-339-core-select-one--w200", statusRows: 0, draft: null, stripped: 0 },
   ];
 
   it("pins every claude fixture on disk, so a new capture can't slip past this table", () => {

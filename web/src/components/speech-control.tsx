@@ -1,24 +1,9 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
-import {
-  AudioLines,
-  ChevronDown,
-  ChevronRight,
-  Download,
-  Info,
-  ListChecks,
-  Loader2,
-  Mic,
-  RefreshCw,
-  Server,
-  SlidersHorizontal,
-  Smartphone,
-  Trash2,
-  TriangleAlert,
-  Wrench,
-} from "lucide-react";
+import { Icon } from "@/components/icons/icon";
+import type { IconKey } from "@/components/icons/keys";
 
 import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
+import { Button, FOCUS_RING_INSET, HOVER_FILL } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Collapse } from "@/components/ui/collapse";
 import { Notice } from "@/components/ui/notice";
@@ -51,6 +36,7 @@ import {
   type StepView,
 } from "@/components/voice-parts";
 import { VoiceEmpty } from "@/components/voice-empty";
+import { useBoundedHold } from "@/hooks/use-bounded-hold";
 import { useStoredModel } from "@/hooks/use-stored-model";
 import { useLocale } from "@/hooks/use-locale";
 import { useNav } from "@/hooks/use-nav";
@@ -81,7 +67,6 @@ import {
   type PhoneEngineBlock,
   type SttEngineChoice,
 } from "@/lib/stt";
-import { CODEX_CONSENT_ID, CODEX_CONSENT_KEYS, CODEX_TRANSCRIBE_URL } from "@/lib/stt-consent";
 import { downloadModel, removeModel, SttModelError, type StoredModel } from "@/lib/stt-model";
 import { leadHost } from "@/lib/hosts";
 import { isReadOnly, type ServerSummary, type SttCapability, type SttHostChoice, type SttHostStatus, type WhistleStatus } from "@/lib/types";
@@ -90,7 +75,6 @@ import {
   askFor,
   browserBlock,
   choiceOf,
-  codexStateOf,
   currentHostProvider,
   guidedPlan,
   HOST_OPTIONS,
@@ -128,7 +112,7 @@ import { WHISTLE_MODEL_BYTES } from "@/stt/pins";
 // hands-free, then "Change how speech works", which folds away the rest while speech works and
 // stands open while it does not: this phone's own choice in full (On this phone or On your host),
 // the host's option, and the model. The host's option reaches every device, so it is ONE row with a
-// way in; its five options live on Host speech, one level down, where a change is a deliberate
+// way in; its four options live on Host speech, one level down, where a change is a deliberate
 // trip. The model's two copies (on the host, on this phone) live on Whistle model, the other page.
 //
 // THE TWO SCOPES ARE THE STRUCTURE. "Only this phone" and "Every device on your host" are the two
@@ -136,15 +120,14 @@ import { WHISTLE_MODEL_BYTES } from "@/stt/pins";
 // without the write grant sees one banner, and it covers the host's settings only: this phone's own
 // choice and hands-free stay live.
 //
-// THE HOST'S OPTION CHANGES ONLY AMONG THREE (ADR 0097). Whistle, ChatGPT (Codex) and Off carry no
+// THE HOST'S OPTION CHANGES ONLY AMONG TWO (ADR 0097). Whistle and Off carry no
 // key and run no command the operator chose. Your own command and a speech service are set up in a
 // terminal on the host: the page prints the fixed commands and a "Check again", never a field. A
-// change that sends audio further than before asks first, in a sheet; ChatGPT always opens its
-// consent, the same words `collie stt setup` prints, and nothing is sent before "I accept".
+// change that sends audio further than before asks first, in a sheet.
 //
 // EVERY OPTION SAYS HOW TO SET IT UP, even when the app cannot switch to it: "How to set up" on each
 // card, numbered steps, the app's own buttons where it may act and fixed commands where it may not.
-// Under a terminal lock the steps of Whistle and ChatGPT begin with `collie stt off` on the host; the
+// Under a terminal lock the steps of Whistle begin with `collie stt off` on the host; the
 // app itself still never changes a provider set up with a key or a command.
 //
 // NO SILENT SWITCH (ADR 0096 Decision 12). A phone that chose On this phone and lost its copy is
@@ -203,10 +186,6 @@ export interface SpeechCardsProps {
   providerError: string | null;
   /** The host-wide confirm is open for this choice. */
   confirmTo: SttHostChoice | null;
-  /** The ChatGPT consent sheet is open. */
-  consentOpen: boolean;
-  /** A refused ChatGPT switch, in words, written inside the open consent sheet. */
-  consentError: string | null;
   /** This device may set up and change the host's model and option (the same rule every other write uses). */
   canWrite: boolean;
   /** This browser can record at all. */
@@ -253,13 +232,10 @@ export interface SpeechCardsProps {
   onAskRemove: () => void;
   onCancelRemove: () => void;
   onRemove: () => void;
-  /** A host choice was tapped. Whistle and Off are sent at once or after the confirm; ChatGPT opens the consent. */
+  /** A host choice was tapped. Whistle and Off are sent at once or after the confirm. */
   onChooseProvider: (choice: SttHostChoice) => void;
   onConfirm: () => void;
   onCancelConfirm: () => void;
-  /** "I accept" in the consent sheet: the only path by which a ChatGPT switch reaches the host. */
-  onAcceptConsent: () => void;
-  onCancelConsent: () => void;
   onPhoneDownload: () => void;
   onPhoneRemove: () => void;
   /** Read the host's option again, after a step in its terminal. */
@@ -398,14 +374,6 @@ export function SpeechCards(props: SpeechCardsProps) {
     <>
       <FactsSheet about={about} hostOption={hostOptionNow(props)} size={modelSize(props.whistle, props.local)} onClose={() => setAbout(null)} />
       <HostConfirmSheet {...props} />
-      <CodexConsentSheet
-        open={props.consentOpen}
-        codexBin={props.host?.codexBin ?? "codex"}
-        busy={props.switching === "codex"}
-        error={props.consentError}
-        onAccept={props.onAcceptConsent}
-        onCancel={props.onCancelConsent}
-      />
     </>
   );
   if (props.page === "host") {
@@ -460,8 +428,6 @@ function readinessWords(readiness: Readiness, props: SpeechCardsProps): string {
       return ready(t("settings.voice.ok.command"));
     case "service-set":
       return t("settings.voice.state.setUp", { detail: t("settings.voice.ok.service") });
-    case "codex-ready":
-      return ready(t("settings.voice.ok.codex"));
     case "other-ready":
       return ready(t("settings.voice.ok.other"));
     default:
@@ -473,10 +439,6 @@ const WHY_KEYS = {
   "whistle-no-model": "settings.voice.why.whistleNoModel",
   "whistle-no-engine": "settings.voice.why.whistleNoEngine",
   "command-missing": "settings.voice.why.commandMissing",
-  "codex-missing": "settings.voice.why.codexMissing",
-  "codex-signed-out": "settings.voice.why.codexSignedOut",
-  "codex-other-login": "settings.voice.why.codexOtherLogin",
-  "codex-unknown": "settings.voice.why.codexUnknown",
 } as const satisfies Partial<Record<Readiness, MessageKey>>;
 
 /** The page's own sentence for a readiness code, or `null` when only the host's words say it. */
@@ -485,10 +447,6 @@ function whyKey(readiness: Readiness): MessageKey | null {
     case "whistle-no-model":
     case "whistle-no-engine":
     case "command-missing":
-    case "codex-missing":
-    case "codex-signed-out":
-    case "codex-other-login":
-    case "codex-unknown":
       return WHY_KEYS[readiness];
     default:
       return null;
@@ -517,8 +475,6 @@ function titleWords(engine: EngineFact, props: SpeechCardsProps): string {
     case "phone":
     case "whistle":
       return t("settings.voice.inUse.whistle");
-    case "chatgpt":
-      return t("settings.voice.inUse.chatgpt");
     case "command":
     case "service":
       return optionName(engine);
@@ -540,8 +496,6 @@ function whereWords(facts: StatusFacts, named: NamedSetup, hostName: string | nu
     case "service":
       if (named.endpoint !== null) return t("settings.voice.inUse.serviceAt", { endpoint: named.endpoint });
       break;
-    case "chatgpt":
-      return name ? t("settings.voice.inUse.codexHostNamed", name) : t("settings.voice.inUse.codexHost");
     default:
       break;
   }
@@ -632,7 +586,7 @@ function GuidedProgress({ whistle, copy, local }: Pick<SpeechCardsProps, "whistl
   return (
     <div className="space-y-1.5">
       <p className="flex items-center gap-1.5 text-xs font-medium">
-        <Loader2 aria-hidden className="size-3.5 animate-spin" />
+        <Icon name="busy" aria-hidden className="size-3.5 animate-spin" />
         {label}
       </p>
       <Progress received={received} total={total} label={label} />
@@ -664,7 +618,7 @@ function GuidedAction({ plan, props }: { plan: GuidedPlan; props: SpeechCardsPro
             key: "idle",
             node: (
               <Button className="h-11" onClick={props.onGuidedSetup}>
-                {failed !== null ? <RefreshCw className="size-4" /> : <Smartphone className="size-4" />}
+                {failed !== null ? <Icon name="refresh" className="size-4" /> : <Icon name="voice-on-phone" className="size-4" />}
                 {t(failed !== null ? "settings.speech.host.retry" : "settings.voice.guided.action")}
               </Button>
             ),
@@ -686,14 +640,14 @@ function StatusAction({ view, props }: { view: StatusView; props: SpeechCardsPro
   if (status.kind === "paused" && status.action === "restore") {
     return (
       <Button className="h-11" disabled={props.copy !== null || browserBlock(props.block) !== null} onClick={props.onPhoneDownload}>
-        {props.copy !== null ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />}
+        {props.copy !== null ? <Icon name="busy" className="size-4 animate-spin" /> : <Icon name="download" className="size-4" />}
         {t("settings.voice.restore", { size: modelSize(props.whistle, props.local) })}
       </Button>
     );
   }
   const fix = status.kind === "host" && status.action === "fix" && (
     <Button variant="outline" className="h-11" onClick={() => props.onOpenPage("host")}>
-      <Wrench className="size-4" />
+      <Icon name="fix" className="size-4" />
       {t("settings.voice.fix")}
     </Button>
   );
@@ -780,7 +734,7 @@ function InUseCard({ views, active, props }: { views: readonly StatusView[]; act
 function ChoiceCard({
   checked,
   disabled,
-  icon: Icon,
+  icon,
   title,
   what,
   recommended = false,
@@ -792,7 +746,7 @@ function ChoiceCard({
 }: {
   checked: boolean;
   disabled: boolean;
-  icon: typeof Smartphone;
+  icon: IconKey;
   title: string;
   what: ReactNode;
   /** The "Recommended" badge beside the title. It may stand with "In use". */
@@ -819,7 +773,7 @@ function ChoiceCard({
         <span className={cn("min-w-0 flex-1 space-y-1", disabled && !checked && "opacity-60")}>
           <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <span className="text-sm font-medium">{title}</span>
-            <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+            <Icon name={icon} aria-hidden className="size-4 shrink-0 text-muted-foreground" />
             <InUseBadge shown={checked} />
             {/* After In use, whose slot is held while hidden: on a narrow phone Recommended wraps
                 below, rather than pushing the empty slot onto a line of its own. */}
@@ -841,7 +795,6 @@ const SHORT_KEYS = {
   whistle: "settings.voice.short.whistle",
   command: "settings.voice.short.command",
   service: "settings.voice.short.service",
-  chatgpt: "settings.voice.short.chatgpt",
 } as const satisfies Record<Exclude<HostOption, "off">, MessageKey>;
 
 /** Which of this phone's two choices can be tapped now. */
@@ -872,11 +825,11 @@ function PhoneChoices(props: WithAbout) {
     ? t("settings.voice.choice.host.off")
     : t("settings.voice.choice.host.what", { option: option === null ? currentHostProvider(props.host, props.hostStt) : t(SHORT_KEYS[option]) });
   return (
-    <div role="radiogroup" aria-label={t("settings.voice.phone.hint")} className="space-y-2">
+    <div role="radiogroup" aria-label={t("settings.voice.phoneSpeech.hint")} className="space-y-2">
       <ChoiceCard
         checked={inForce === "phone"}
         disabled={!open.phone}
-        icon={Smartphone}
+        icon="voice-on-phone"
         title={t("settings.speech.phone.heading")}
         what={t("settings.voice.choice.phone.what")}
         recommended
@@ -889,7 +842,7 @@ function PhoneChoices(props: WithAbout) {
       <ChoiceCard
         checked={inForce === "host"}
         disabled={!open.host}
-        icon={Server}
+        icon="voice-on-host"
         title={t("settings.speech.host.heading")}
         what={
           <>
@@ -937,7 +890,7 @@ function PhoneCopyLine(props: SpeechCardsProps) {
     line = (
       <>
         <Button variant="outline" className="h-11" disabled={local === undefined} onClick={onPhoneDownload}>
-          <Download className="size-4" />
+          <Icon name="download" className="size-4" />
           {t("settings.voice.copy.toPhone", { size })}
         </Button>
         <p className="text-xs text-muted-foreground">{t("settings.voice.copy.toPhone.note")}</p>
@@ -961,7 +914,7 @@ function PhoneCopyLine(props: SpeechCardsProps) {
       <>
         {whistle.state === "failed" && <p className="text-xs font-medium">{t("settings.speech.host.failed")}</p>}
         <Button variant="outline" className="h-11" disabled={hostBusy || local === undefined} onClick={onSetupBoth}>
-          {hostBusy ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />}
+          {hostBusy ? <Icon name="busy" className="size-4 animate-spin" /> : <Icon name="download" className="size-4" />}
           {t("settings.voice.copy.setup", { size })}
         </Button>
         <p className="text-xs text-muted-foreground">{t("settings.voice.copy.setup.note")}</p>
@@ -991,7 +944,7 @@ function HostSummaryRow(props: SpeechCardsProps) {
         onClick={() => props.onOpenPage("host")}
         className="flex min-h-11 w-full items-start gap-3 p-4 text-left transition-colors active:bg-muted/60"
       >
-        <Server aria-hidden className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
+        <Icon name="voice-on-host" aria-hidden className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
         <span className="min-w-0 flex-1 space-y-1">
           <span className="block text-sm font-medium">{hostOptionLabel(props)}</span>
           {broken && (
@@ -1006,7 +959,7 @@ function HostSummaryRow(props: SpeechCardsProps) {
             <LastChanged host={props.host} />
           </span>
         </span>
-        <ChevronRight aria-hidden className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
+        <Icon name="row-go" aria-hidden className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
       </button>
     </Card>
   );
@@ -1021,9 +974,9 @@ function AllOptionsRow({ onOpenPage }: Pick<SpeechCardsProps, "onOpenPage">) {
         onClick={() => onOpenPage("host")}
         className="flex min-h-11 w-full items-center gap-3 px-4 py-3 text-left transition-colors active:bg-muted/60"
       >
-        <ListChecks aria-hidden className="size-5 shrink-0 text-muted-foreground" />
+        <Icon name="all-options" aria-hidden className="size-5 shrink-0 text-muted-foreground" />
         <span className="min-w-0 flex-1 text-sm font-medium">{t("settings.voice.host.allOptions")}</span>
-        <ChevronRight aria-hidden className="size-5 shrink-0 text-muted-foreground" />
+        <Icon name="row-go" aria-hidden className="size-5 shrink-0 text-muted-foreground" />
       </button>
     </Card>
   );
@@ -1037,12 +990,12 @@ function HandsFreeCard(props: SpeechCardsProps) {
   const { handsFree, onHandsFree, engine, block } = props;
   const option = hostOptionNow(props);
   const viaHost = phoneChoiceInForce(engine, block) === "host";
-  const warn = handsFree && viaHost && (option === "chatgpt" || option === "service");
+  const warn = handsFree && viaHost && option === "service";
   return (
     <Card className="gap-0 py-0">
       <div className="flex items-center justify-between gap-4 p-4">
         <div className="flex min-w-0 items-start gap-3">
-          <Mic className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
+          <Icon name="mic" className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
           <div className="min-w-0">
             <div className="font-medium">{t("settings.handsFree.title")}</div>
             <p className="text-sm text-muted-foreground">{t("settings.handsFree.description")}</p>
@@ -1054,8 +1007,8 @@ function HandsFreeCard(props: SpeechCardsProps) {
       </div>
       <Collapse open={warn}>
         <div className="px-4 pb-4">
-          <Notice tone="caution" variant="box" icon={<TriangleAlert />}>
-            {t(option === "chatgpt" ? "settings.voice.handsFree.warn.chatgpt" : "settings.voice.handsFree.warn.service")}
+          <Notice tone="caution" variant="box" icon={<Icon name="warning" />}>
+            {t("settings.voice.handsFree.warn.service")}
           </Notice>
         </div>
       </Collapse>
@@ -1084,7 +1037,7 @@ function ModelHubRow(props: SpeechCardsProps) {
         onClick={() => props.onOpenPage("model")}
         className="flex min-h-11 w-full items-center gap-3 p-4 text-left transition-colors active:bg-muted/60"
       >
-        <AudioLines aria-hidden className="size-5 shrink-0 text-muted-foreground" />
+        <Icon name="voice-model" aria-hidden className="size-5 shrink-0 text-muted-foreground" />
         <span className="min-w-0 flex-1">
           <span className="block text-sm font-medium">{t("settings.voice.model.title")}</span>
           <span className="block text-xs text-muted-foreground">{t("settings.voice.model.by", { size: modelSize(props.whistle, props.local) })}</span>
@@ -1093,7 +1046,7 @@ function ModelHubRow(props: SpeechCardsProps) {
           <span aria-hidden className={cn("size-2 rounded-full bg-current", chip.ink)} />
           {t(chip.word)}
         </Badge>
-        <ChevronRight aria-hidden className="size-5 shrink-0 text-muted-foreground" />
+        <Icon name="row-go" aria-hidden className="size-5 shrink-0 text-muted-foreground" />
       </button>
     </Card>
   );
@@ -1115,11 +1068,11 @@ function ChangeDisclosure({ open, onToggle, children }: { open: boolean; onToggl
           aria-expanded={open}
           aria-controls={id}
           onClick={onToggle}
-          className="flex min-h-11 w-full items-center gap-3 px-4 py-3 text-left transition-colors active:bg-muted/60"
+          className={cn("flex min-h-11 w-full items-center gap-3 px-4 py-3 text-left transition-colors active:bg-muted/60", FOCUS_RING_INSET, HOVER_FILL)}
         >
-          <SlidersHorizontal aria-hidden className="size-5 shrink-0 text-muted-foreground" />
+          <Icon name="change-options" aria-hidden className="size-5 shrink-0 text-muted-foreground" />
           <span className="min-w-0 flex-1 text-sm font-medium">{t("settings.voice.change")}</span>
-          <ChevronDown aria-hidden className={cn("size-5 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")} />
+          <Icon name="expand" aria-hidden className={cn("size-5 shrink-0 text-muted-foreground transition-transform", open && "rotate-180")} />
         </button>
       </Card>
       <div id={id}>
@@ -1193,7 +1146,7 @@ function VoiceHub(props: WithAbout) {
         </Zone>
       )}
       <ChangeDisclosure open={changeOpen} onToggle={() => setTapped(!changeOpen)}>
-        <Zone label={t("settings.voice.phone.label")} hint={t("settings.voice.phone.hint")}>
+        <Zone label={t("settings.voice.phoneSpeech.label")} hint={t("settings.voice.phoneSpeech.hint")}>
           <PhoneChoices {...props} />
         </Zone>
         <Zone label={t("settings.voice.host.label")} hint={t("settings.voice.host.hint")}>
@@ -1219,7 +1172,7 @@ function LockedNote({ lock }: { lock: HostLock }) {
     // shrink-0: a direct child of the settings scroller, which is a flex column. The box's own
     // min-h-[42px] replaces min-height:auto, so without it the column squeezed this note to one
     // line and its commands drew over the options below.
-    <Notice tone="info" variant="box" icon={<Info />} className="shrink-0">
+    <Notice tone="info" variant="box" icon={<Icon name="info" />} className="shrink-0">
       <div className="space-y-2">
         {lock === "terminal" ? (
           <>
@@ -1243,13 +1196,11 @@ const WHAT_KEYS = {
   whistle: "settings.voice.option.whistle.what",
   command: "settings.voice.option.command.what",
   service: "settings.voice.option.service.what",
-  chatgpt: "settings.voice.option.chatgpt.what",
   off: "settings.voice.option.off.what",
 } as const satisfies Record<HostOption, MessageKey>;
 
 const CAVEAT_KEYS = {
   command: "settings.voice.option.command.caveat",
-  chatgpt: "settings.voice.option.chatgpt.caveat",
 } as const satisfies Partial<Record<HostOption, MessageKey>>;
 
 interface RowProps extends WithAbout {
@@ -1266,7 +1217,7 @@ interface RowProps extends WithAbout {
 
 /** One host option's facts: name and the "In use" badge, what it is, the audio line, and the one thing it cannot promise. */
 function OptionFacts({ option, inUse }: { option: HostOption; inUse: boolean }) {
-  const caveat = option === "command" || option === "chatgpt" ? CAVEAT_KEYS[option] : null;
+  const caveat = option === "command" ? CAVEAT_KEYS[option] : null;
   return (
     <span className="min-w-0 flex-1 space-y-1">
       <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -1279,7 +1230,7 @@ function OptionFacts({ option, inUse }: { option: HostOption; inUse: boolean }) 
       </span>
       {caveat !== null && (
         <span className="flex gap-1.5 pt-1 text-xs text-muted-foreground">
-          <Info aria-hidden className="mt-0.5 size-3.5 shrink-0" />
+          <Icon name="info" aria-hidden className="mt-0.5 size-3.5 shrink-0" />
           <span>{t(caveat)}</span>
         </span>
       )}
@@ -1289,7 +1240,7 @@ function OptionFacts({ option, inUse }: { option: HostOption; inUse: boolean }) 
 
 /**
  * One host option, as a card with the selected look when the host uses it. A write device sees a
- * radio; it can be tapped for the three the app switches (Whistle, ChatGPT, Off) when the host says
+ * radio; it can be tapped for the two the app switches (Whistle, Off) when the host says
  * they may be chosen, and never for the two set up in a terminal. A read-only device sees the same
  * card with no ring. Every option carries "How to set up", whatever the device may do.
  */
@@ -1334,7 +1285,7 @@ function HostOptionRow(props: RowProps) {
 
 /**
  * What is true of an option now, under its facts on the text's left edge: why the option in use
- * does not work, the recorded ChatGPT identity, that a terminal option is changed in the terminal,
+ * does not work, that a terminal option is changed in the terminal,
  * and why a closed choice is closed, in one sentence. What to do about it is in "How to set up".
  */
 function OptionState(props: RowProps) {
@@ -1361,14 +1312,6 @@ function OptionState(props: RowProps) {
       );
     }
   }
-  if (inUse && option === "chatgpt" && host?.identity !== undefined) {
-    parts.push(
-      <p key="identity" className="text-xs text-muted-foreground">
-        <span className="font-mono">{host.identity}</span>{" "}
-        {t(host.identity === "codex-cli" ? "settings.speech.provider.identity.codexCli" : "settings.speech.provider.identity.honest")}
-      </p>,
-    );
-  }
   if (inUse && terminalOnly(option) && !readOnlyRow) {
     parts.push(
       <p key="terminal" className="text-xs text-muted-foreground">
@@ -1379,12 +1322,10 @@ function OptionState(props: RowProps) {
   // A closed choice, with its reason in one sentence. Not under a lock: the note above the list says
   // it once.
   if (interactive && !inUse && sw !== null && sw.ok === false) {
-    const closed: Readiness | null =
-      sw.reason === "not-ready" ? "whistle-no-model" : option === "chatgpt" ? hostNotReady("chatgpt", { host, whistle }) : null;
-    if (closed !== null && closed !== "host-says") {
+    if (sw.reason === "not-ready") {
       parts.push(
         <p key="closed" className="text-xs text-muted-foreground">
-          {notReadyDetail(closed, props)}
+          {notReadyDetail("whistle-no-model", props)}
         </p>,
       );
     }
@@ -1437,7 +1378,7 @@ function WhistleDownload({
     <div className="space-y-1">
       {whistle.state === "failed" && <p className="text-xs font-medium">{t("settings.speech.host.failed")}</p>}
       <Button variant="outline" className="h-11" disabled={hostBusy} onClick={onSetup}>
-        {hostBusy ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />}
+        {hostBusy ? <Icon name="busy" className="size-4 animate-spin" /> : <Icon name="download" className="size-4" />}
         {t("settings.speech.host.download", { size: formatDownloadSize(whistle.bytes) })}
       </Button>
     </div>
@@ -1446,7 +1387,7 @@ function WhistleDownload({
 
 /** One step's sentence and what it needs under it: a command to copy, or the app's own button. */
 function stepView(step: SetupStep, props: RowProps): StepView {
-  const { inUse, host, whistle, switching, canWrite, hostBusy, onSetup, onChooseProvider } = props;
+  const { inUse, host, whistle, switching, hostBusy, onSetup, onChooseProvider } = props;
   const base = { key: step.id, mark: step.mark };
   const command = (text: string, line: string): StepView => ({ ...base, text, body: <HostCommand command={line} /> });
   switch (step.id) {
@@ -1469,7 +1410,7 @@ function stepView(step: SetupStep, props: RowProps): StepView {
         text: t("settings.voice.setup.whistle.use"),
         body: inUse ? undefined : (
           <Button variant="outline" className="h-11" disabled={!open} onClick={() => onChooseProvider("whistle")}>
-            {switching === "whistle" ? <Loader2 className="size-4 animate-spin" /> : <Server className="size-4" />}
+            {switching === "whistle" ? <Icon name="busy" className="size-4 animate-spin" /> : <Icon name="voice-on-host" className="size-4" />}
             {t("settings.voice.setup.whistle.useAction")}
           </Button>
         ),
@@ -1491,37 +1432,6 @@ function stepView(step: SetupStep, props: RowProps): StepView {
       };
     case "service-run":
       return command(t("settings.voice.setup.service.run"), SETUP_COMMANDS.service);
-    case "codex-install":
-      return { ...base, text: t("settings.voice.setup.codex.install") };
-    case "codex-login":
-      return {
-        ...base,
-        text: t("settings.voice.setup.codex.login"),
-        body: (
-          <>
-            <HostCommand command={SETUP_COMMANDS.codexLogin} />
-            {codexStateOf(host) === "unknown" && (
-              <>
-                <p className="text-xs text-muted-foreground">{t("settings.voice.setup.codex.status")}</p>
-                <HostCommand command={SETUP_COMMANDS.codexLoginStatus} />
-              </>
-            )}
-          </>
-        ),
-      };
-    case "codex-use": {
-      if (!canWrite) return command(t("settings.voice.setup.codex.useTerminal"), SETUP_COMMANDS.codexSetup);
-      const open = props.interactive && host?.switchable.codex.ok === true && switching === null;
-      return {
-        ...base,
-        text: t("settings.voice.setup.codex.use"),
-        body: inUse ? undefined : (
-          <Button variant="outline" className="h-11" disabled={!open} onClick={() => onChooseProvider("codex")}>
-            {t("settings.voice.setup.codex.useAction")}
-          </Button>
-        ),
-      };
-    }
     case "off-choose":
       return command(t("settings.voice.setup.off.choose"), SETUP_COMMANDS.off);
     case "off-command":
@@ -1536,7 +1446,7 @@ function stepView(step: SetupStep, props: RowProps): StepView {
  * person made, and the cards below glide rather than jump.
  */
 function SetupDisclosure(props: RowProps) {
-  const { option, inUse, interactive, lock, host, whistle, checking, onCheckAgain, initialSetup } = props;
+  const { option, inUse, interactive, lock, whistle, checking, onCheckAgain, initialSetup } = props;
   const broken = inUse && option !== "off" && !hostAvailable(props);
   const [open, setOpen] = useState(initialSetup === option || broken);
   const steps = setupSteps(option, {
@@ -1546,13 +1456,12 @@ function SetupDisclosure(props: RowProps) {
     inUse,
     working: hostAvailable(props),
     whistleReady: whistle?.state === "ready",
-    codex: codexStateOf(host),
   });
   return (
     <div>
       <Button type="button" variant="ghost" className="-ml-2 h-11 px-2 text-xs" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         {t("settings.voice.setup.how")}
-        <ChevronDown aria-hidden className={cn("size-4 transition-transform", open && "rotate-180")} />
+        <Icon name="expand" aria-hidden className={cn("size-4 transition-transform", open && "rotate-180")} />
       </Button>
       <Collapse open={open}>
         <div className="space-y-3 pt-1 pb-3">
@@ -1567,7 +1476,7 @@ function SetupDisclosure(props: RowProps) {
           {option !== "off" && (
             <div className="space-y-1">
               <Button type="button" variant="outline" className="h-11" disabled={checking} onClick={onCheckAgain}>
-                {checking ? <Loader2 className="size-4 animate-spin" /> : <RefreshCw className="size-4" />}
+                {checking ? <Icon name="busy" className="size-4 animate-spin" /> : <Icon name="retry" className="size-4" />}
                 {t("settings.voice.checkAgain")}
               </Button>
               <p className="text-xs text-muted-foreground">{t("settings.voice.terminal.check")}</p>
@@ -1580,11 +1489,11 @@ function SetupDisclosure(props: RowProps) {
 }
 
 /**
- * The five host options in the order audio travels: two tiers, then Off on its own. One card per
+ * The four host options in the order audio travels: two tiers, then Off on its own. One card per
  * option, so the one in use can wear the selected look on all four sides.
  */
 function HostSpeechPage(props: WithAbout) {
-  const { host, hostRead, canWrite, providerError, consentOpen } = props;
+  const { host, hostRead, canWrite, providerError } = props;
   const current = hostOptionNow(props);
   const lock = host === null ? null : lockOf(host);
   // A host that has not said what may be chosen (an older bridge) is drawn like a read-only device,
@@ -1631,7 +1540,7 @@ function HostSpeechPage(props: WithAbout) {
           <div className="pt-2">{row("off")}</div>
         </div>
       )}
-      {providerError !== null && !consentOpen && (
+      {providerError !== null && (
         <p role="status" className="text-xs text-status-blocked">
           {providerError}
         </p>
@@ -1640,7 +1549,7 @@ function HostSpeechPage(props: WithAbout) {
   );
 }
 
-// ── THE TWO SHEETS ──────────────────────────────────────────────────────────────────────────────
+// ── THE HOST-WIDE CONFIRM ───────────────────────────────────────────────────────────────────────
 
 /**
  * The host-wide confirm, for a change that sends audio further than before. Before and after, each
@@ -1685,64 +1594,6 @@ function HostConfirmSheet(props: SpeechCardsProps) {
   );
 }
 
-/**
- * The ChatGPT consent, before anything is sent to the host. The words are `collie stt setup`'s
- * (lib/stt-consent.ts says how they are kept equal), with the host-wide sentence and the audio line
- * above them, and "I accept" is the only control that sends a Codex switch. While the host checks the
- * sign-in and probes the endpoint, the sheet stays open with the button busy, and a refusal is
- * written here, under the words it refused.
- */
-export function CodexConsentSheet({
-  open,
-  codexBin,
-  busy,
-  error,
-  onAccept,
-  onCancel,
-}: {
-  open: boolean;
-  /** The binary whose sign-in pays, as the host found it. */
-  codexBin: string;
-  busy: boolean;
-  error: string | null;
-  onAccept: () => void;
-  onCancel: () => void;
-}) {
-  useLocale();
-  return (
-    <BottomSheet open={open} onClose={busy ? () => {} : onCancel} title={t("settings.speech.provider.consent.title")}>
-      <div className="flex flex-col gap-3">
-        <p className="text-sm font-medium">{t("settings.voice.confirm.reach")}</p>
-        <AudioLine reach="chatgpt" />
-        {CODEX_CONSENT_KEYS.map((key) => (
-          <p key={key} className="text-sm break-words">
-            {t(key, { url: CODEX_TRANSCRIBE_URL, codexBin })}
-          </p>
-        ))}
-        {busy && (
-          <p role="status" className="text-xs text-muted-foreground">
-            {t("settings.speech.provider.consent.probing")}
-          </p>
-        )}
-        {error !== null && !busy && (
-          <p role="status" className="text-xs text-status-blocked">
-            {error}
-          </p>
-        )}
-        <div className="flex gap-2 pt-1">
-          <Button type="button" variant="outline" className="h-11 flex-1" disabled={busy} onClick={onCancel}>
-            {t("dialog.cancel")}
-          </Button>
-          <Button type="button" className="h-11 flex-1" disabled={busy} onClick={onAccept}>
-            {busy && <Loader2 className="size-4 animate-spin" />}
-            {t("settings.speech.provider.consent.accept")}
-          </Button>
-        </div>
-      </div>
-    </BottomSheet>
-  );
-}
-
 // ── WHISTLE MODEL ───────────────────────────────────────────────────────────────────────────────
 
 /** The credit, always first wherever the model is shown: who made it, its licence, its page. */
@@ -1750,7 +1601,7 @@ function ModelCredit() {
   return (
     <Card className="gap-0 py-0">
       <div className="flex items-start gap-3 p-4">
-        <AudioLines className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
+        <Icon name="voice-model" className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
         <div className="min-w-0 space-y-1">
           <div className="font-medium">{t("settings.speech.whistle.title")}</div>
           <p className="text-sm text-muted-foreground">
@@ -1779,7 +1630,7 @@ function Details({ rows, initial }: { rows: { label: string; value: ReactNode }[
     <div>
       <Button type="button" variant="ghost" className="-ml-2 h-11 px-2 text-xs" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
         {t("settings.voice.details")}
-        <ChevronDown className={cn("size-4 transition-transform", open && "rotate-180")} />
+        <Icon name="expand" className={cn("size-4 transition-transform", open && "rotate-180")} />
       </Button>
       <Collapse open={open}>
         <div className="pb-1">
@@ -1794,13 +1645,13 @@ function Details({ rows, initial }: { rows: { label: string; value: ReactNode }[
 function CopyCard({
   id,
   where,
-  icon: Icon,
+  icon,
   state,
   children,
 }: {
   id: string;
   where: string;
-  icon: typeof Server;
+  icon: IconKey;
   state: { look: VoiceStatus["state"]; word: string };
   children: ReactNode;
 }) {
@@ -1808,7 +1659,7 @@ function CopyCard({
     <Card className="gap-0 py-0">
       <section aria-labelledby={id} className="space-y-2 p-4">
         <h2 id={id} className="flex items-center gap-2">
-          <Icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+          <Icon name={icon} aria-hidden className="size-4 shrink-0 text-muted-foreground" />
           <span className="text-sm font-medium">{where}</span>
         </h2>
         <StateWord state={state.look} word={state.word} />
@@ -1842,12 +1693,12 @@ function HostCopy(props: SpeechCardsProps & { whistle: WhistleStatus }) {
   const size = formatDownloadSize(whistle.bytes);
   const hostUsesIt = hostOptionNow(props) === "whistle";
   return (
-    <CopyCard id="speech-host-step" where={t("settings.speech.host.heading")} icon={Server} state={hostCopyState(whistle)}>
+    <CopyCard id="speech-host-step" where={t("settings.speech.host.heading")} icon="voice-on-host" state={hostCopyState(whistle)}>
       {whistle.state === "absent" &&
         (canWrite ? (
           <div className="space-y-2">
             <Button className="h-11" disabled={hostBusy} onClick={onSetup}>
-              {hostBusy ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />}
+              {hostBusy ? <Icon name="busy" className="size-4 animate-spin" /> : <Icon name="download" className="size-4" />}
               {t("settings.speech.host.download", { size })}
             </Button>
             <p className="text-xs text-muted-foreground">{t("settings.speech.host.absent")}</p>
@@ -1866,7 +1717,7 @@ function HostCopy(props: SpeechCardsProps & { whistle: WhistleStatus }) {
           {whistle.reason !== undefined && <p className="text-xs text-muted-foreground">{whistle.reason}</p>}
           {canWrite ? (
             <Button className="h-11" variant="outline" disabled={hostBusy} onClick={onSetup}>
-              {hostBusy && <Loader2 className="size-4 animate-spin" />}
+              {hostBusy && <Icon name="busy" className="size-4 animate-spin" />}
               {t("settings.speech.host.retry")}
             </Button>
           ) : (
@@ -1921,7 +1772,7 @@ function HostCopy(props: SpeechCardsProps & { whistle: WhistleStatus }) {
                   {t("settings.speech.host.remove.cancel")}
                 </Button>
                 <Button variant="destructive" className="h-11" disabled={hostBusy} onClick={onRemove}>
-                  {hostBusy ? <Loader2 className="size-4 animate-spin" /> : <Trash2 className="size-4" />}
+                  {hostBusy ? <Icon name="busy" className="size-4 animate-spin" /> : <Icon name="delete" className="size-4" />}
                   {t("settings.speech.host.remove.action")}
                 </Button>
               </div>
@@ -1953,7 +1804,7 @@ function PhoneCopy(props: SpeechCardsProps) {
       ? { look: "paused", word: t("settings.voice.copyState.gone") }
       : { look: "setup", word: t("settings.voice.copyState.notSetUp") };
   return (
-    <CopyCard id="speech-phone-step" where={t("settings.speech.phone.heading")} icon={Smartphone} state={state}>
+    <CopyCard id="speech-phone-step" where={t("settings.speech.phone.heading")} icon="voice-on-phone" state={state}>
       {copy !== null ? (
         <div className="space-y-2">
           <p className="text-xs">{t("settings.speech.phone.copying")}</p>
@@ -1992,7 +1843,7 @@ function PhoneCopy(props: SpeechCardsProps) {
         <p className="text-xs">{t(BLOCK_KEYS[why])}</p>
       ) : hostReady ? (
         <Button variant={gone ? "default" : "outline"} className="h-11" disabled={local === undefined} onClick={onPhoneDownload}>
-          <Download className="size-4" />
+          <Icon name="download" className="size-4" />
           {t(gone ? "settings.voice.restore" : "settings.voice.copy.toPhone", { size })}
         </Button>
       ) : (
@@ -2065,12 +1916,11 @@ export function SpeechControl({ page = "hub" }: { page?: VoiceView }) {
   const copyAbort = useRef<AbortController | null>(null);
   const [host, setHost] = useState<SttHostStatus | null>(null);
   const [hostRead, setHostRead] = useState(false);
+  const waiting = useBoundedHold(page === "hub" && !(configRead && hostRead && local !== undefined));
   const [checking, setChecking] = useState(false);
   const [switching, setSwitching] = useState<SttHostChoice | null>(null);
   const [providerError, setProviderError] = useState<string | null>(null);
   const [confirmTo, setConfirmTo] = useState<SttHostChoice | null>(null);
-  const [consentOpen, setConsentOpen] = useState(false);
-  const [consentError, setConsentError] = useState<string | null>(null);
   // "Set up" on the hub: once the host's download is ready, this phone copies it.
   const copyWhenReady = useRef(false);
   // "Set up speech on this phone": the run in words for the card, and whether a run is under way,
@@ -2173,21 +2023,17 @@ export function SpeechControl({ page = "hub" }: { page?: VoiceView }) {
   }
 
   /**
-   * Send one choice to the host. ChatGPT only ever arrives here from "I accept", with the id of the
-   * consent text the sheet showed; Whistle and Off arrive on the tap or from the confirm. The answer
+   * Send one choice to the host. Whistle and Off arrive on the tap or from the confirm. The answer
    * is the host's new status, and the config is re-read with it, because the microphone follows it.
    */
   async function switchProvider(choice: SttHostChoice): Promise<void> {
     setSwitching(choice);
     setProviderError(null);
-    setConsentError(null);
     try {
-      setHost(await setSttHost(choice, choice === "codex" ? CODEX_CONSENT_ID : undefined));
-      setConsentOpen(false);
+      setHost(await setSttHost(choice));
       void refreshOperatorConfig();
     } catch (error) {
-      if (choice === "codex") setConsentError(describeThrownError(error));
-      else setProviderError(describeThrownError(error));
+      setProviderError(describeThrownError(error));
       // What the host says now, so a row that closed meanwhile shows why.
       fetchSttHost().then(setHost, () => undefined);
     } finally {
@@ -2262,8 +2108,6 @@ export function SpeechControl({ page = "hub" }: { page?: VoiceView }) {
     switching,
     providerError,
     confirmTo,
-    consentOpen,
-    consentError,
     canWrite,
     recording: sttRecordingSupported(),
     engine,
@@ -2291,15 +2135,11 @@ export function SpeechControl({ page = "hub" }: { page?: VoiceView }) {
     onChooseProvider: (choice) => {
       setProviderError(null);
       const ask = askFor(hostOptionOf(currentHostProvider(host, hostStt)), choice);
-      if (ask === "consent") {
-        // Nothing is sent before "I accept".
-        setConsentError(null);
-        setConsentOpen(true);
-      } else if (ask === "confirm") {
+      if (ask === "confirm") {
         setConfirmTo(choice);
-      } else {
-        void switchProvider(choice);
+        return;
       }
+      void switchProvider(choice);
     },
     onConfirm: () => {
       const choice = confirmTo;
@@ -2307,8 +2147,6 @@ export function SpeechControl({ page = "hub" }: { page?: VoiceView }) {
       if (choice !== null) void switchProvider(choice);
     },
     onCancelConfirm: () => setConfirmTo(null),
-    onAcceptConsent: () => void switchProvider("codex"),
-    onCancelConsent: () => setConsentOpen(false),
     onPhoneDownload: () => void phoneDownload(),
     onPhoneRemove: () => {
       setPhoneError(null);
@@ -2340,6 +2178,12 @@ export function SpeechControl({ page = "hub" }: { page?: VoiceView }) {
   };
 
   if (page === "hub") {
+    // CALM LOAD. The hub's cards come from three reads that end at different times: the config (the
+    // host's speech option, Whistle, the microphone), the host's own option, and this phone's copy.
+    // Drawn as each one lands, the hands-free card entered between the "in use" card and the Change
+    // fold, and the card's words changed under the reader. So the hub waits for all three, for at most
+    // `CALM_HOLD_MS`, and draws once. Past the bound it draws what it has, as it did.
+    if (waiting) return null;
     // The index always offers Voice, so a page with nothing to show says why, once the host has
     // answered both reads and this phone has looked for its own copy.
     if (!voiceHubShown(props)) return configRead && hostRead && local === null ? <VoiceEmpty /> : null;

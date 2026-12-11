@@ -70,6 +70,12 @@ export interface WireStatus {
   readonly app: string;
   /** `permission`, `question` or `auth`, on `blocked` only. Empty otherwise. */
   readonly kind: string;
+  /** The program's free text: for `error` the reason, for `blocked` the question. Absent when it sent none. */
+  readonly msg?: string;
+  /** The program's own title for what it does. Absent when it sent none. */
+  readonly title?: string;
+  /** How far, 0 to 100, as the program said. Absent when it said nothing. */
+  readonly progress?: number;
 }
 
 /** What runs in a terminal right now, as the OS has it. A process name, never an agent identity. */
@@ -97,6 +103,8 @@ export interface WireTerminal {
   readonly title: string;
   readonly status: WireStatus | null;
   readonly foreground: WireForeground | null;
+  /** The starter terminal's address (`t1` or `machine/t1`), or `""` when the core recorded none. */
+  readonly parent?: string;
 }
 
 /** What `terminal.read` hands back. Plain text: the core gives no colour. */
@@ -189,6 +197,21 @@ export class HcTimeout extends Error {
 }
 
 /**
+ * A connection that closed, or failed with a socket error, after the request (or, for typing, the text)
+ * was handed to the socket and before the answer came. A close keeps the message a plain Error carried
+ * before; an error carries its own message after the method. Like {@link HcTimeout} it means "not
+ * confirmed": the core may have acted on it. A close or an error before the request went out (a failed
+ * dial) stays the plain error. node:net queues a write whole, so nothing here can prove that no byte
+ * left once the request was handed over.
+ */
+export class HcNoReply extends Error {
+  constructor(message: string, cause?: Error) {
+    super(message, { cause });
+    this.name = "HcNoReply";
+  }
+}
+
+/**
  * The client socket an `hc` in this environment would dial, when the operator named none.
  *
  * The core's own rule (herdr-core docs/security.md § State and endpoints): `HC_SOCKET`, else
@@ -248,11 +271,24 @@ function labelsOf(value: JsonValue | undefined) {
   return labels;
 }
 
+/** A status while {@link parseStatus} reads it. */
+type MutableWireStatus = { -readonly [K in keyof WireStatus]: WireStatus[K] };
+
 function parseStatus(value: JsonValue | undefined): WireStatus | null {
   if (value === null || value === undefined) return null;
   const record = asObject(value);
   const state = str(record, "state");
-  return state === "" ? null : { state, app: str(record, "app"), kind: str(record, "kind") };
+  if (state === "") return null;
+  // The free text and the number ride as the core sent them; the one rule for them is
+  // mux/program-status.ts, applied where the pane is made (layout.ts).
+  const status: MutableWireStatus = { state, app: str(record, "app"), kind: str(record, "kind") };
+  const msg = str(record, "msg");
+  if (msg !== "") status.msg = msg;
+  const title = str(record, "title");
+  if (title !== "") status.title = title;
+  const progress = record.progress;
+  if (typeof progress === "number" && Number.isFinite(progress)) status.progress = progress;
+  return status;
 }
 
 function parseForeground(value: JsonValue | undefined): WireForeground | null {
@@ -279,6 +315,7 @@ export function parseTerminal(value: JsonValue | undefined): WireTerminal {
     title: str(record, "title"),
     status: parseStatus(record.status),
     foreground: parseForeground(record.foreground),
+    parent: str(record, "parent"),
   };
 }
 
@@ -409,8 +446,12 @@ export class HcClient {
         () => finish(() => reject(new HcTimeout(method, this.timeoutMs))),
         this.timeoutMs,
       );
+      // True once the request was handed to the socket; only a close or an error after that is
+      // {@link HcNoReply}.
+      let sent = false;
       socket.setEncoding("utf8");
       socket.on("connect", () => {
+        sent = true;
         socket.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
       });
       socket.on("data", (chunk: string) => {
@@ -436,8 +477,11 @@ export class HcClient {
           nl = buf.indexOf("\n");
         }
       });
-      socket.on("error", (err) => finish(() => reject(err)));
-      socket.on("close", () => finish(() => reject(new Error(`herdr-core ${method}: connection closed before the answer`))));
+      socket.on("error", (err) => finish(() => reject(sent ? new HcNoReply(`herdr-core ${method}: ${err.message}`, err) : err)));
+      socket.on("close", () => {
+        const closed = `herdr-core ${method}: connection closed before the answer`;
+        finish(() => reject(sent ? new HcNoReply(closed) : new Error(closed)));
+      });
     });
   }
 
@@ -522,6 +566,9 @@ export class HcClient {
       let lineBuf = "";
       let frameBuf: Buffer = Buffer.alloc(0);
       let channel = -1;
+      // True once the text went to the socket. A close before it typed nothing; a close after it may
+      // follow text the core already took ({@link HcNoReply}).
+      let textSent = false;
       const getId = nextId();
       const attachId = nextId();
       const finish = (fn: () => void) => {
@@ -558,6 +605,7 @@ export class HcClient {
           return;
         }
         const bytes = Buffer.from(text, "utf8");
+        textSent = true;
         for (let offset = 0; offset < bytes.length; offset += MAX_FRAME_PAYLOAD) {
           socket.write(frame(channel, FRAME_DATA, bytes.subarray(offset, offset + MAX_FRAME_PAYLOAD)));
         }
@@ -604,8 +652,11 @@ export class HcClient {
         sendRpc(getId, "terminal.get", { terminal: address });
         if (rest.length > 0) onFrames(rest);
       });
-      socket.on("error", (err) => finish(() => reject(err)));
-      socket.on("close", () => finish(() => reject(new Error("herdr-core terminal.attach: connection closed before the core closed the stream"))));
+      socket.on("error", (err) => finish(() => reject(textSent ? new HcNoReply(`herdr-core terminal.attach: ${err.message}`, err) : err)));
+      socket.on("close", () => {
+        const closed = "herdr-core terminal.attach: connection closed before the core closed the stream";
+        finish(() => reject(textSent ? new HcNoReply(closed) : new Error(closed)));
+      });
     });
   }
 

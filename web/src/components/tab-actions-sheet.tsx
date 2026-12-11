@@ -1,21 +1,25 @@
-import { useEffect, useRef, useState } from "react";
-import { Pencil, XCircle } from "lucide-react";
+import { useEffect, useRef, useState, type RefObject } from "react";
+import { Icon } from "@/components/icons/icon";
 
 import { BottomSheet } from "@/components/ui/sheet";
 import { ActionRow, DestructiveActionRow, RenameView } from "@/components/action-sheet-rows";
 import { HostChip } from "@/components/host-chip";
+import { MoveRows } from "@/components/move-rows";
 import { useAmbientHost, useHostWriteBlock } from "@/components/crew-provider";
 import { useActionEcho } from "@/hooks/use-action-echo";
 import { usePendingConfirm } from "@/hooks/use-pending-confirm";
 import * as api from "@/lib/api";
 import { describeApiError, describeThrownError } from "@/lib/api-error-message";
 import { useMuxCapability } from "@/lib/mux-capability";
+import { MOVE_ENTRIES, rowMenu, type RowFacts } from "@/lib/row-menu";
 import { setStatus } from "@/lib/status";
 import { stampTopology } from "@/lib/poll-intent";
 import type { TabView } from "@/lib/types";
 import type { Scope } from "@/lib/scope";
 import { t, tn } from "@/lib/i18n";
 import { useLocale } from "@/hooks/use-locale";
+import { useOrder } from "@/hooks/use-order";
+import { moveEdges } from "@/lib/order-move";
 
 interface TabActionsSheetProps {
   open: boolean;
@@ -33,6 +37,15 @@ interface TabActionsSheetProps {
   /** Fired after a successful close, with the closed tab id — the parent falls back to "All"/Home if
    *  it was the selected/viewed tab, or revalidates so it drops out of the strip. */
   onClosed: (tabId: string) => void;
+  /** Open on the rename view, as the pane sheet's `openInRename`: the Actions palette's Rename tab (ADR 0165). */
+  openInRename?: boolean;
+  /** Open with Close tab already armed, as the pane sheet's `armCloseOnOpen`: the palette's Close tab. */
+  armCloseOnOpen?: boolean;
+  /** The button the sheet was opened from, when a tap on it opened it: on a wide window the sheet is then
+   *  a menu beside it (ui/sheet.tsx `anchor`). Absent for a hold, the Actions palette or a shortcut. */
+  anchor?: RefObject<HTMLElement | null>;
+  /** The ids of the tabs drawn beside this one, in their order, for the Move entries (ADR 0202). Absent: no Move. */
+  siblings?: readonly string[];
 }
 
 type Mode = "actions" | "rename";
@@ -54,6 +67,10 @@ export function TabActionsSheet({
   savedCopy = false,
   onRenamed,
   onClosed,
+  openInRename = false,
+  armCloseOnOpen = false,
+  anchor,
+  siblings,
 }: TabActionsSheetProps) {
   useLocale();
   const [mode, setMode] = useState<Mode>("actions");
@@ -65,17 +82,37 @@ export function TabActionsSheet({
   // a spinner alone acknowledged nothing until the next poll dropped the tab out of the strip, and
   // this tap kills every pane in the tab, so it is the last one that should feel unheard.
   const closeEcho = useActionEcho();
-  const { pending, confirm, reset } = usePendingConfirm();
+  const { pending, confirm, reset, arm } = usePendingConfirm();
   const inputRef = useRef<HTMLInputElement>(null);
+  // The tab verbs the multiplexer underneath declares (M10/06) — asked per row, below, and asked of
+  // the machine the write will land on (M22/03), which is the same scope `hostBlock` reads.
+  const canRename = useMuxCapability("renameTab", scope);
+  const canClose = useMuxCapability("closeTab", scope);
+  // A tab has no host of its own — the tab list is the LEAD's, and both writes here are addressed by
+  // the ambient scope. So the chip names the machine the write will land on: `?h=` when set,
+  // otherwise the lead. Nothing renders on a single-host install.
+  const host = useAmbientHost(scope?.host);
+  // Move (ADR 0202): only where that machine says it takes `POST /api/order`, and the strip passed the tabs beside it.
+  const order = useOrder(host);
+  const edges = siblings !== undefined && tab !== null && (order ?? 0) >= 1 ? moveEdges(siblings, tab.tabId) : undefined;
+  // The entries of a tab chip's menu, by the row menu table (lib/row-menu.ts): the same table the pane sheets read.
+  const facts: RowFacts = { kind: "tab", can: { rename: canRename.capable, close: canClose.capable } };
+  if (edges !== undefined) facts.move = edges;
+  const menu = rowMenu(facts);
+  const hasRename = menu.includes("rename");
+  const hasClose = menu.includes("close");
+  const hasMove = MOVE_ENTRIES.some((entry) => menu.includes(entry));
 
   // Reset to the action list — and reprefill the label — whenever the sheet opens on a (new) tab, AND
   // whenever it closes, so reopening never lands you mid-rename. Intentionally NOT keyed on the live
-  // label, so a background poll landing while you type can't clobber your edit.
+  // label, so a background poll landing while you type can't clobber your edit. A door that names a
+  // view (the Actions palette's Rename tab or Close tab) opens on it instead.
   useEffect(() => {
-    setMode("actions");
+    setMode(open && openInRename && canRename.capable ? "rename" : "actions");
     if (!open) return;
     setLabel(tab?.label ?? "");
     reset();
+    if (armCloseOnOpen && tab && canClose.capable) arm(tab.tabId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, tab?.tabId]);
 
@@ -139,17 +176,9 @@ export function TabActionsSheet({
   }
 
   const confirming = !!tab && pending === tab.tabId;
-  // A tab has no host of its own — the tab list is the LEAD's, and both writes here are addressed by
-  // the ambient scope. So the chip names the machine the write will land on: `?h=` when set,
-  // otherwise the lead. Nothing renders on a single-host install.
-  const host = useAmbientHost(scope?.host);
   // …and the same host is what decides whether either write may be attempted at all (§10.3). Same
   // gate as the pane sheet, one dimension up: undefined on a solo install and on a reachable host.
   const hostBlock = useHostWriteBlock(host);
-  // The tab verbs the multiplexer underneath declares (M10/06) — asked per row, below, and asked of
-  // the machine the write will land on (M22/03), which is the same scope `hostBlock` reads.
-  const canRename = useMuxCapability("renameTab", scope);
-  const canClose = useMuxCapability("closeTab", scope);
   // Closing a tab kills every pane in it — name the blast radius on the confirm so it's honest. The
   // count rides on the tab record (snapshot `pane_count`); fall back to a plain confirm if it's 0.
   const paneCount = tab?.paneCount ?? 0;
@@ -159,6 +188,7 @@ export function TabActionsSheet({
     <BottomSheet
       open={open}
       onClose={onClose}
+      anchor={anchor}
       title={tab ? t("space.tab.titleWithLabel", { label: tab.label }) : t("space.tab.titleFallback")}
     >
       {readOnly ? (
@@ -177,22 +207,26 @@ export function TabActionsSheet({
           {/* Per-row capability gating, one dimension up from the pane sheet and for exactly the
               same reasons — see the note there. The two sheets must stay identical in shape, which
               is why the rows themselves are shared components. */}
-          {canRename.capable && (
+          {hasRename && (
             <ActionRow
-              icon={<Pencil className="size-4 shrink-0 text-muted-foreground" />}
+              icon={<Icon name="edit" className="size-4 shrink-0 text-muted-foreground" />}
               label={t("space.tab.rename")}
               onClick={() => setMode("rename")}
             />
           )}
+          {/* Move (ADR 0202): left, right, to the start, to the end, by the table. Above the divider, away from Close. */}
+          {tab !== null && siblings !== undefined && (
+            <MoveRows menu={menu} level="tab" id={tab.tabId} ids={siblings} axis="x" scope={scope} onClose={onClose} onMoved={onRenamed} />
+          )}
           {/* Rename and Close tab are never neighbours: Close ends every pane in the tab, so it sits
               last, behind a divider and a gap of its own (a thumb aiming at Rename must not reach it).
               The divider only draws when both rows do. */}
-          {canRename.capable && canClose.capable && (
+          {(hasRename || hasMove) && hasClose && (
             <hr data-slot="tab-actions-divider" className="my-2 border-border" />
           )}
-          {canClose.capable && (
+          {hasClose && (
             <DestructiveActionRow
-              icon={<XCircle className="size-4 shrink-0" />}
+              icon={<Icon name="close-pane" className="size-4 shrink-0" />}
               label={t("space.tab.close")}
               confirmLabel={confirmLabel}
               closingLabel={t("space.tab.closing")}
@@ -203,7 +237,7 @@ export function TabActionsSheet({
               onClick={() => void requestClose()}
             />
           )}
-          {!canRename.capable && !canClose.capable && (
+          {!hasRename && !hasClose && !hasMove && (
             <p className="py-2 text-sm leading-snug text-muted-foreground">
               {canRename.note || canClose.note || t("space.tab.empty.fallback")}
             </p>

@@ -49,7 +49,7 @@ that a break needs a new generation.
 
   ```
   → {"jsonrpc":"2.0","id":1,"method":"hello","params":{"generation":1}}
-  ← {"id":1,"jsonrpc":"2.0","result":{"core":{"id":"bb92…","name":"bluefin"},
+  ← {"id":1,"jsonrpc":"2.0","result":{"core":{"id":"bb92…","name":"lodge"},
       "features":["framed","attach","events","status","shell"],"framed":false,"generation":1,
       "methods":["hello","server.status",…,"rpc.discover"],"version":"0.1.14"}}
 
@@ -255,7 +255,7 @@ event        → {"type":"status","terminal":"t1","seq":13,
 ← {"jsonrpc":"2.0","method":"event","params":{"seq":2,"terminal":"t1","type":"foreground",
      "data":{"argv":["/bin/bash"],"cwd":"~/.cache/collie-lab/hc-lab","name":"bash","pid":700085}}}
 ← {"jsonrpc":"2.0","method":"event","params":{"seq":3,"terminal":"t1","type":"title",
-     "data":{"title":"altan@bluefin:~/.cache/collie-lab/hc-lab"}}}
+     "data":{"title":"sam@lodge:~/.cache/collie-lab/hc-lab"}}}
 ← {"jsonrpc":"2.0","method":"heartbeat","params":{"seq":5}}          (15 s apart, when idle)
 ← {"jsonrpc":"2.0","method":"event","params":{"seq":10,"terminal":"t2","type":"finished",
      "data":{"exit_code":null,"finished_ms":1793310013161,"reason":"exited","signal":2}}}
@@ -303,7 +303,7 @@ event        → {"type":"status","terminal":"t1","seq":13,
 
 ```
 → server.status {}            (default)
-← {"core":{"id":"bb92…","name":"bluefin"},"version":"0.1.14","pid":100646,"uptime_ms":1129419,
+← {"core":{"id":"bb92…","name":"lodge"},"version":"0.1.14","pid":100646,"uptime_ms":1129419,
    "live":1,"finished":0,"holder":{"current":true,"pid":53903,"terminals":1,…},"holders":[…],
    "installed_by":null}
 → templates.list {}           (default)
@@ -396,7 +396,8 @@ Each line is a thing the core could do that would close a gap Collie cannot clos
   demand only (M79 spec 01): the phone's poll, and every read of the bridge's own, reads the screen
   (`lines: 0`) and marks the scrollback as cut. A history read starts only when a person taps Load
   older, at most one per terminal, none while the program reports `blocked` or while Collie reads an
-  ask on the screen (the phone then says that Load older waits), and past a 2 s budget the screen
+  ask on the screen (the phone then says that Load older waits; a program that reports `error`
+  waits on no answer, so its history is read), and past a 2 s budget the screen
   answers while the core finishes the read. A key call that timed out is reported as not confirmed
   instead of failed. The 1.25.2 backoff (one read per terminal, then screen-only reads for 30 s to
   5 min) is gone: it still let the one read hold the keys for up to 25 s after a dialog appeared. The

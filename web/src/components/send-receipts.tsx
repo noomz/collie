@@ -9,7 +9,7 @@
 // Read once when the sheet opens. A list that polled would be a second poller on a page that has one,
 // and a receipt does not change after it is written.
 
-import { ChevronDown } from "lucide-react";
+import { Icon } from "@/components/icons/icon";
 import { useEffect, useState } from "react";
 
 import { useLocale } from "@/hooks/use-locale";
@@ -20,6 +20,7 @@ import { t } from "@/lib/i18n";
 import type { Scope } from "@/lib/scope";
 import type { SendReceiptRow, SendStep } from "@/lib/surface/send";
 import { cn } from "@/lib/utils";
+import { FOCUS_RING_INSET, HOVER_FILL } from "@/components/ui/button";
 
 interface SendReceiptsProps {
   paneId: string | undefined;
@@ -70,7 +71,7 @@ export function SendReceiptsView({ rows, now = Date.now() }: { rows: readonly Se
                   type="button"
                   aria-expanded={expanded}
                   onClick={() => setOpen(expanded ? null : row.requestId)}
-                  className="flex min-h-9 w-full flex-col gap-0.5 rounded-md px-2.5 py-1.5 text-left text-xs"
+                  className={cn("flex min-h-9 w-full flex-col gap-0.5 rounded-md px-2.5 py-1.5 text-left text-xs", FOCUS_RING_INSET, HOVER_FILL)}
                 >
                   <span className="flex w-full items-center gap-2">
                     <span className="font-medium">{t(receiptLabelKey(row.outcome))}</span>
@@ -80,7 +81,7 @@ export function SendReceiptsView({ rows, now = Date.now() }: { rows: readonly Se
                       </span>
                     )}
                     <span className="ml-auto shrink-0 text-muted-foreground">{timeAgo(row.at, now)}</span>
-                    <ChevronDown className={cn("size-3 shrink-0 text-muted-foreground transition-transform", expanded && "rotate-180")} aria-hidden />
+                    <Icon name="expand" className={cn("size-3 shrink-0 text-muted-foreground transition-transform", expanded && "rotate-180")} aria-hidden />
                   </span>
                   {row.line !== undefined && (
                     // Closed: one line, cut at the row's edge. Open: the whole line, wrapped.

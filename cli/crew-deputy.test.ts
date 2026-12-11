@@ -21,7 +21,7 @@ import { EXIT } from "./io.ts";
 import { cmdCrewDeputy } from "./crew-deputy.ts";
 import { leadDeputyLines } from "./crew-status-deputy.ts";
 import { cmdCrewStatus, failureLine } from "./crew.ts";
-import type { CrewAddDeps, RemoteResult } from "./remote.ts";
+import { type CrewAddDeps, LOCK_HELD_EXIT, type RemoteResult } from "./remote.ts";
 import { hostFor } from "../bridge/host.ts";
 
 // `collie crew deputy` and the deputy half of `collie crew status`, against fakes for every seam.
@@ -58,7 +58,7 @@ const PROBE_DEFAULTS = {
   dirty: "no",
   dirtyfiles: "",
   version: "1.0.0",
-  address: "100.64.0.9",
+  address: "192.0.2.9",
   port: "busy",
 } satisfies Record<string, string>;
 
@@ -82,8 +82,8 @@ function opsRecord(sshHost: string, over: Partial<OpsRecord> = {}): OpsRecord {
 const twoPeers = (over: Partial<TrustStoreData> = {}): TrustStoreData =>
   leadStore({
     peers: [
-      member({ memberId: "nas", address: "100.64.0.9:8787" }),
-      member({ memberId: "attic", address: "100.64.0.10:8787" }),
+      member({ memberId: "nas", address: "192.0.2.9:8787" }),
+      member({ memberId: "attic", address: "192.0.2.10:8787" }),
     ],
     ...over,
   });
@@ -442,6 +442,15 @@ describe("a peer this operator cannot ssh into is REPORTED", () => {
     expect(await cmdCrewDeputy(h.deps, ["nas"])).toBe(EXIT.OK);
     expect(text(h.io)).toContain("attic: warrant stored, anchor INACTIVE — restart attic");
     expect(legs(h).includes("attic.example:restart")).toBe(false);
+  });
+
+  test("round 7, point 5: a restart the member's install lock refuses names the holder, not a failed restart", async () => {
+    const h = harness({ answers: { "attic.example": { restart: { code: LOCK_HELD_EXIT, stderr: "error: the instance collie-next of this install is updating; nothing was changed" } } } });
+    expect(await cmdCrewDeputy(h.deps, ["nas"])).toBe(EXIT.OK);
+    const rendered = text(h.io);
+    expect(rendered).toContain("error: Collie on attic.example was not restarted — the instance collie-next of this install is updating. Run this again when it is done.");
+    expect(rendered).not.toContain("`collie restart` exited 29");
+    expect(rendered).toContain("attic: warrant stored, anchor INACTIVE — restart attic");
   });
 
   test("a peer that did not take the warrant fails the run rather than passing it quietly", async () => {

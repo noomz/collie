@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Check, Loader2, Send, Settings2 } from "lucide-react";
 
 import { ActionsRow, type Hand } from "@/components/actions-row";
 import { useDurableBarItems } from "@/components/harness-bar";
 import { Button } from "@/components/ui/button";
 import { ChatInput } from "@/components/ui/chat/chat-input";
 import { TOOLBAR_TAP_TARGET } from "@/components/ui/tap-target";
+import { useKeyboardOpen } from "@/hooks/use-keyboard";
 import { useLocale } from "@/hooks/use-locale";
 import { SendRefusalNotice, phoneRefusal, programRefusal, type SendRefusal } from "@/components/send-notice";
 import { NOTICE_ACTION } from "@/components/ui/notice";
@@ -13,6 +13,8 @@ import { Collapse } from "@/components/ui/collapse";
 import { abortPane, apiErrorStatus, postProgramSend, runPaneAction, sendToPane, type ControlResult } from "@/lib/api";
 import { describeThrownError } from "@/lib/api-error-message";
 import { clearDraft, loadDraft, saveDraft } from "@/lib/drafts";
+import { enterKeyAnswer } from "@/lib/enter-key";
+import { useEnterSendsChoice } from "@/lib/enter-sends-store";
 import { addPending, dropNotSent, setPendingState } from "@/lib/durable-pending";
 import {
   controlTarget,
@@ -28,6 +30,7 @@ import {
 } from "@/lib/durable-control";
 import { t } from "@/lib/i18n";
 import { isLead, paneScopeKey, type Scope } from "@/lib/scope";
+import { useMuxDeclared } from "@/lib/mux-capability";
 import { textRouteFor } from "@/lib/send-path";
 import { readSend, type SendReply } from "@/lib/send-protocol";
 import type { SendRequestBody } from "@/lib/surface/send";
@@ -35,6 +38,7 @@ import { setStatus } from "@/lib/status";
 import type { AgentStatus, Ask, PaneAction } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { mintRequestId } from "@/lib/worktree-name";
+import { Icon } from "@/components/icons/icon";
 
 // THE COMPOSER OF A PANE WITH NO SCREEN (ADR 0101).
 //
@@ -112,9 +116,10 @@ export interface DurableComposerProps {
   composing?: boolean;
   display: { open: boolean; onToggle: () => void };
   pullHandle?: {
-    ref: (node: HTMLElement | null) => void;
+    ref?: (node: HTMLElement | null) => void;
     onClick: () => void;
     label: string;
+    open?: boolean;
     alert?: boolean;
   };
   changesPill?: { onClick: () => void; label: string };
@@ -160,6 +165,9 @@ export function DurableComposer({
   const [input, setInput] = useState(() => loadDraft(scope, paneId) ?? "");
   const [steer, setSteer] = useState(false);
   const [sending, setSending] = useState(false);
+  // The person's "Enter sends" choice and whether the on-screen keyboard is up, for the key rule (ADR 0157).
+  const enterChoice = useEnterSendsChoice();
+  const softKeyboard = useKeyboardOpen();
   const [stopping, setStopping] = useState(false);
   // The id of the program button whose tap is in flight, so a second tap on it waits for the first.
   const [running, setRunning] = useState<string | null>(null);
@@ -189,7 +197,11 @@ export function DurableComposer({
     field.current?.focus();
   }, [sending]);
 
-  const barItems = useDurableBarItems(scope, actions);
+  // A program that declares no `send` takes no text from here: no text box, no send button, and no Steer
+  // (a steer is text). Stop and the program's buttons stay when their own caps are declared. An unanswered
+  // cap reads absent, so the box is drawn only once the bridge says `true`.
+  const canSend = useMuxDeclared("sendTurn", scope);
+  const barItems = useDurableBarItems(scope, actions, canSend);
   const target = controlTarget({ turnId, asks });
   const canSteer = steerOffered(status);
   const canStop = stopOffered(status, target);
@@ -200,6 +212,15 @@ export function DurableComposer({
   function edit(value: string) {
     setInput(value);
     saveDraft(scope, paneId, value);
+  }
+
+  // A send that did not land puts its words back, but only into an empty field: words written since
+  // (a dictation, a restored draft) are kept after them, one newline between, and both are the draft.
+  function putBack(words: string) {
+    const since = field.current?.value ?? "";
+    const kept = since.trim() === "" ? words : `${words}\n${since}`;
+    setInput(kept);
+    saveDraft(scope, paneId, kept);
   }
 
   async function send() {
@@ -239,8 +260,7 @@ export function DurableComposer({
       flashSent();
       onSent();
     } else {
-      setInput(text);
-      saveDraft(scope, paneId, text);
+      putBack(text);
       // The answer never came, or the program may have it: only "send again" can tell. Otherwise nothing ran.
       setPendingState(key, id.requestId, reading.keepId || reading.note === "maybe" ? "unconfirmed" : "notSent");
     }
@@ -276,8 +296,7 @@ export function DurableComposer({
     }
     if (reply === null) {
       // No answer: the id stays, so the next tap on the same text asks for the same request.
-      setInput(text);
-      saveDraft(scope, paneId, text);
+      putBack(text);
       setPendingState(key, id.requestId, "unconfirmed");
       setRefusal(phoneRefusal(t("composer.protocol.retry", { error })));
       return;
@@ -294,8 +313,7 @@ export function DurableComposer({
       setStatus(t(reading.note === "queued" ? "composer.protocol.queued" : "durable.composer.sent"), "success");
       return;
     }
-    setInput(text);
-    saveDraft(scope, paneId, text);
+    putBack(text);
     setPendingState(key, id.requestId, reply.outcome === "unknown" ? "unconfirmed" : "notSent");
     setRefusal(programRefusal(reply, reading));
     // The answer says what the bridge saw; the next read draws it.
@@ -359,7 +377,7 @@ export function DurableComposer({
         general={[
           {
             id: "display",
-            icon: Settings2,
+            icon: "display-settings",
             label: t("composer.controls.displayAria"),
             word: t("composer.controls.display"),
             on: display.open,
@@ -384,8 +402,8 @@ export function DurableComposer({
         hand={hand}
       />
       {/* What became of a Send Protocol request, at the thumb: the terminal composer's own notice. */}
-      <Collapse open={refusal !== null}>
-        {refusal !== null && (
+      <Collapse open={canSend && refusal !== null}>
+        {canSend && refusal !== null && (
           <SendRefusalNotice
             refusal={refusal}
             action={
@@ -398,6 +416,7 @@ export function DurableComposer({
           />
         )}
       </Collapse>
+      {canSend && (
       <div
         data-slot="composer-box"
         className={cn(
@@ -411,10 +430,29 @@ export function DurableComposer({
           value={input}
           onChange={(e) => edit(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-              e.preventDefault();
-              void send();
-            }
+            // The same rule as the main reply box (lib/enter-key.ts, ADR 0157), so one switch means one
+            // behaviour. `send` takes the path Ctrl+Enter always took; `send()` itself refuses an empty
+            // draft, an off pane and a send in flight. The offer of the switch lives in the main reply box
+            // only, so `hint` is a plain new line here.
+            const answer = enterKeyAnswer(
+              {
+                key: e.key,
+                code: e.code,
+                shiftKey: e.shiftKey,
+                altKey: e.altKey,
+                ctrlKey: e.ctrlKey,
+                metaKey: e.metaKey,
+                isComposing: e.nativeEvent.isComposing,
+                keyCode: e.keyCode,
+                repeat: e.repeat,
+              },
+              softKeyboard,
+              enterChoice,
+            );
+            if (answer === "default" || answer === "hint") return;
+            e.preventDefault();
+            if (answer === "send") void send();
+            // "swallow": a held Enter. The first press sent; a repeat adds no new line.
           }}
           placeholder={locked ? lockedWhy : sending ? t("durable.composer.sending") : t("durable.composer.placeholder")}
           className={cn("min-w-0 flex-1 min-h-9 pl-2 py-1.5 font-mono", hand === "left" && "pr-2")}
@@ -431,9 +469,10 @@ export function DurableComposer({
           title={offline ? t("composer.send.reconnect") : undefined}
           onClick={() => void send()}
         >
-          {sending ? <Loader2 className="size-4 animate-spin" /> : justSent ? <Check className="size-4" /> : <Send className="size-4" />}
+          {sending ? <Icon name="busy" className="size-4 animate-spin" /> : justSent ? <Icon name="sent-ok" className="size-4" /> : <Icon name="send" className="size-4" />}
         </Button>
       </div>
+      )}
     </div>
   );
 }

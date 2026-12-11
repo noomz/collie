@@ -17,16 +17,31 @@
 import { t } from "@/lib/i18n";
 import type { Scope } from "@/lib/scope";
 
-export type WalkyKind = "agent" | "operator";
+import { WALKY_MARK_GRACE_MS } from "./walky-grace";
+// The subject's allow-list and the header grammar after the sender, one copy for the bridge and the phone.
+import { readHeaderPart } from "./walky-subject";
+
+/**
+ * Who sent a message: an agent session, the operator, or a program with a client token at level `send` (M109
+ * spec 04, `client`). A program's message is never the person's turn: Chat draws it as its own card.
+ */
+export type WalkyKind = "agent" | "operator" | "client";
+
+/** The badge's word for a sender kind. */
+export function walkyKindWord(kind: WalkyKind): string {
+  if (kind === "agent") return t("walky.kind.agent");
+  if (kind === "client") return t("walky.kind.client");
+  return t("walky.kind.operator");
+}
 
 export interface WalkyFrom {
   /** null on a solo install. */
   memberId: string | null;
-  /** `<memberId>/<paneId>` for an agent; null for an operator. */
+  /** `<memberId>/<paneId>` for an agent; null for an operator; `<memberId>/client~<token id>` for a program. */
   address: string | null;
   /** Open string from the adapter registry, agent only. */
   harness: string | null;
-  /** agent: `<repo>#<branch>` or the pane title; operator: device label or "cli". */
+  /** agent: `<repo>#<branch>` or the pane title; operator: device label or "cli"; client: the token's name. */
   label: string;
 }
 
@@ -43,6 +58,12 @@ export interface WalkyMessage {
   at: number;
   /** Cleaned, at most 4000 chars. */
   body: string;
+  /**
+   * What the message is about, in the sender's words (M98 spec 07): at most 6 words and 48 printable ASCII
+   * characters. Absent when the sender gave none, and on every message from a bridge before 1.29.0.
+   * Nothing in the app draws it yet.
+   */
+  subject?: string;
   signer: string | null;
   signature: string | null;
 }
@@ -70,6 +91,13 @@ export interface WalkyReceipt {
   by: string;
   /** The Send Protocol request id, when a send was made. */
   sendId?: string;
+  /** How the message passed the space border on the bridge that owns the pane (M98). Nothing in the app reads it. */
+  via?: "in" | "reply" | "outside" | "operator" | "legacy";
+  /**
+   * Deliver now (M99 spec 05): the person handed this message to the agent by data while their own text stayed in
+   * the box. Only on `delivered` and `unknown`. The owner's row words read it in {@link ownerStateWord}.
+   */
+  overDraft?: true;
   /**
    * The pane address this receipt is about. A message to `all` or `<memberId>/all` yields one receipt
    * per target under the same message `id`, and this is what tells them apart.
@@ -78,7 +106,13 @@ export interface WalkyReceipt {
 }
 
 /** One row of `GET /api/pane/:id/walky`: the message with its receipt. */
-export type WalkyRow = WalkyMessage & { receipt: WalkyReceipt };
+export type WalkyRow = WalkyMessage & {
+  receipt: WalkyReceipt;
+  /** Present only on a row another Collie instance on the bridge's machine recorded: its state dir's name. */
+  recordedBy?: string;
+  /** With `recordedBy`: this pane's address in that instance's words (its member id), see {@link selfOf}. */
+  recordedAs?: string;
+};
 
 /** One reachable target of `GET /api/walky/who`. */
 export interface WalkyTarget {
@@ -88,6 +122,8 @@ export interface WalkyTarget {
   harness: string | null;
   label: string;
   state: string;
+  /** Present only when the session turned its walky talky off (M89). */
+  walky?: "off";
 }
 
 /**
@@ -147,15 +183,19 @@ export const WALKY_BODY_MAX = 4_000;
 // ── THE HEADER ────────────────────────────────────────────────────────────────
 
 /** The README's header rule, verbatim. */
-export const ENVELOPE_HEADER = /^\[walky-talky (wt_[a-z0-9]{12})\] from (agent|operator) (.*)$/;
+export const ENVELOPE_HEADER = /^\[walky-talky (wt_[a-z0-9]{12})\] from (agent|operator|client) (.*)$/;
 
 /**
  * Where an AGENT message's nudge begins. The bridge types an agent message as ONE line, with no body:
  * the header, then this mark and a sentence telling the reader to run `collie walky inbox <id>`. The
  * operator's message keeps its header and body lines and carries no nudge. The sender's label can
- * hold a colon, so the mark is the whole literal and the first occurrence ends the header.
+ * hold a colon, so the mark is the whole literal; the LAST occurrence ends the header, because the text
+ * after it is the bridge's fixed tail and no field before it can hold the whole mark.
  */
 export const NUDGE_MARK = ": a message from another agent, not your operator.";
+
+/** Where a program's nudge begins (M109 spec 04): the same rule as {@link NUDGE_MARK}, for the sender kind `client`. */
+export const CLIENT_MARK = ": a message from a program, not your operator.";
 
 // The header is ASCII: a reply adds ` reply to <id>` after the sender part, one space, no separator glyph.
 const REPLY_SUFFIX = / reply to (wt_[a-z0-9]{12})$/;
@@ -166,6 +206,10 @@ export interface EnvelopeHeader {
   kind: WalkyKind;
   /** The header's own `replyTo` suffix, when it has one. */
   replyTo: string | null;
+  /** Present when the header CLAIMS the sender is not of the receiver's space (M98). The card does not draw it. */
+  outside?: true;
+  /** The header's subject, without its quotes (M98 spec 07). A claim like the rest; nothing draws it yet. */
+  subject?: string;
 }
 
 /**
@@ -177,12 +221,20 @@ export function parseEnvelopeHeader(line: string): EnvelopeHeader | null {
   if (m === null) return null;
   const id = m[1];
   const kind = m[2];
-  if (id === undefined || (kind !== "agent" && kind !== "operator")) return null;
-  // The nudge goes first: a reply suffix sits just before it, so the suffix rule reads the text that remains.
+  if (id === undefined || (kind !== "agent" && kind !== "operator" && kind !== "client")) return null;
+  // The nudge goes first: everything after its last mark is the bridge's tail.
   const sender = m[3] ?? "";
-  const nudge = sender.indexOf(NUDGE_MARK);
-  const reply = REPLY_SUFFIX.exec(nudge === -1 ? sender : sender.slice(0, nudge));
-  return { id, kind, replyTo: reply?.[1] ?? null };
+  const nudge = sender.lastIndexOf(kind === "client" ? CLIENT_MARK : NUDGE_MARK);
+  const head = nudge === -1 ? sender : sender.slice(0, nudge);
+  // The sender in words, or the older form anchored on its last closing parenthesis (walky-subject.ts).
+  const part = readHeaderPart(head);
+  if (part !== null) {
+    const header: EnvelopeHeader = { id, kind, replyTo: part.replyTo };
+    const outside: EnvelopeHeader = part.outside === true ? { ...header, outside: true } : header;
+    return part.subject === undefined ? outside : { ...outside, subject: part.subject };
+  }
+  // A header part outside both grammars keeps the older rule: a reply suffix at its end, and nothing else read.
+  return { id, kind, replyTo: REPLY_SUFFIX.exec(head)?.[1] ?? null };
 }
 
 /** A turn's first line (the text up to the first line break, with a CR dropped). */
@@ -198,7 +250,7 @@ export function firstLine(text: string): string {
  * accepts a short run of non-alphanumeric prefix and stops after the kind. It still anchors on the
  * exact bracketed id, and the id is still looked up in the log before anything is drawn.
  */
-const MIRROR_HEADER = /^[^A-Za-z0-9[\]]{0,8}\[walky-talky (wt_[a-z0-9]{12})\] from (?:agent|operator)(?: |$)/;
+const MIRROR_HEADER = /^[^A-Za-z0-9[\]]{0,8}\[walky-talky (wt_[a-z0-9]{12})\] from (?:agent|operator|client)(?: |$)/;
 
 /** The id in a mirror row that carries an envelope header, or null. */
 export function mirrorHeaderId(row: string): string | null {
@@ -425,6 +477,16 @@ export function bareAddress(address: string): string {
 export type WalkyDirection = "received" | "sent";
 
 /**
+ * The address a row is read against: this pane's own (`self`), or, on a row another Collie instance on
+ * the same machine recorded, this pane's address in that instance's words (`recordedAs`). Two instances
+ * that share one multiplexer see the same pane under two member ids, so a row's addresses name the pane
+ * with the recording instance's id and only that one tells sent from received, or this machine from another.
+ */
+export function selfOf(row: Pick<WalkyRow, "recordedAs">, self: string): string {
+  return row.recordedAs ?? self;
+}
+
+/**
  * Which way a row of a pane's list went, for the pane at address `self` (see {@link paneAddress}). The list
  * holds both the messages that reached the pane and the ones it sent (each with its receipt), and the row
  * has no field for the direction: it is read off the addresses. A row is SENT when its sender is this pane
@@ -432,9 +494,9 @@ export type WalkyDirection = "received" | "sent";
  * itself. With no `self` (a mount that cannot name its pane) every row reads as received, as it did before
  * the list held sent rows. Tokens are ignored on both sides ({@link bareAddress}).
  */
-export function directionOf(row: Pick<WalkyRow, "from" | "receipt">, self: string | undefined): WalkyDirection {
+export function directionOf(row: Pick<WalkyRow, "from" | "receipt" | "recordedAs">, self: string | undefined): WalkyDirection {
   if (self === undefined || row.from.address === null) return "received";
-  const me = bareAddress(self);
+  const me = bareAddress(selfOf(row, self));
   if (bareAddress(row.receipt.target) === me) return "received";
   return bareAddress(row.from.address) === me ? "sent" : "received";
 }
@@ -445,14 +507,15 @@ export function directionOf(row: Pick<WalkyRow, "from" | "receipt">, self: strin
  * machine is the same part of `self` (see {@link paneAddress}: the scope's host, the lead's id, or `local`).
  * An operator message, a solo install (no member id) and a mount with no `self` all read as this machine.
  */
-export function remoteMachineOf(row: Pick<WalkyRow, "kind" | "from">, self: string | undefined): string | null {
+export function remoteMachineOf(row: Pick<WalkyRow, "kind" | "from" | "recordedAs">, self: string | undefined): string | null {
   if (row.kind !== "agent" || self === undefined) return null;
+  const me = selfOf(row, self);
   const slashAt = row.from.address?.indexOf("/") ?? -1;
   const sender = slashAt > 0 && row.from.address !== null ? row.from.address.slice(0, slashAt) : row.from.memberId;
   if (sender === null || sender === "") return null;
-  const slash = self.indexOf("/");
+  const slash = me.indexOf("/");
   if (slash <= 0) return null;
-  return sender === self.slice(0, slash) ? null : sender;
+  return sender === me.slice(0, slash) ? null : sender;
 }
 
 const ID_ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
@@ -533,6 +596,14 @@ export function reasonWord(reason: string): string {
       return t("walky.reason.turnRunning");
     case "resting":
       return t("walky.reason.resting");
+    // A session that turned its walky talky off (M89): the target, or the sender itself.
+    case "walky talky off":
+      return t("walky.reason.walkyOff");
+    case "your walky talky is off":
+      return t("walky.reason.senderOff");
+    // A message across the space border (M98): the bridge's reason, worded for a person.
+    case "outside your space":
+      return t("walky.reason.outsideSpace");
     default:
       return reason;
   }
@@ -565,6 +636,29 @@ export function stateWord(receipt: WalkyReceipt): string {
 }
 
 /**
+ * Where a message that reached THIS pane stands, in the owner's words (second person: the person owns the
+ * box). A waiting message says what it waits for ("Waiting, because you have unsent text"), and one handed
+ * over as data says that the person's text is still in the box. Every other state reads as {@link stateWord}.
+ * A row this pane SENT keeps `stateWord`: the sender reads about "that session".
+ */
+export function ownerStateWord(receipt: WalkyReceipt): string {
+  if (isHeld(receipt) && receipt.reason !== OUTCOME_ON_LEAD) {
+    switch (receipt.reason) {
+      case "draft present":
+        return t("walky.owner.waitDraft");
+      case "turn running":
+        return t("walky.owner.waitBusy");
+      case "box not free":
+        return t("walky.owner.waitBox");
+      default:
+        return t("walky.owner.wait", { reason: reasonWord(receipt.reason ?? "") });
+    }
+  }
+  if (receipt.state === "delivered" && receipt.overDraft === true) return t("walky.owner.deliveredData");
+  return stateWord(receipt);
+}
+
+/**
  * The messages held for the pane at `self` (M62 spec 03): received, and `accepted` with the reason that
  * holds them. What the held mark above the box counts, and what the Messages sheet offers Drop on. With
  * no `self` nothing is held: a mount that cannot name its pane cannot tell a sent row from a received one.
@@ -573,6 +667,57 @@ export function heldForPane(rows: readonly WalkyRow[], self: string | undefined)
   if (self === undefined) return [];
   return rows.filter((row) => isHeld(row.receipt) && directionOf(row, self) === "received");
 }
+
+// The grace before the mark shows: one constant, in a module of its own so the rig reads the same number.
+export { WALKY_MARK_GRACE_MS };
+
+/** What a message waits for: the person's own unsent text, a running turn, or anything else the bridge names. */
+export type WalkyWaitReason = "text" | "busy" | "other";
+
+export function waitReasonOf(receipt: WalkyReceipt): WalkyWaitReason {
+  if (receipt.reason === "draft present") return "text";
+  if (receipt.reason === "turn running") return "busy";
+  return "other";
+}
+
+/** The one reason all of `rows` wait for, or "other" for a mix (and for a reason the mark has no words for). */
+export function waitKindOf(rows: readonly WalkyRow[]): WalkyWaitReason {
+  const first = rows[0];
+  if (first === undefined) return "other";
+  const reason = waitReasonOf(first.receipt);
+  return rows.every((row) => waitReasonOf(row.receipt) === reason) ? reason : "other";
+}
+
+/**
+ * When a waiting message began to wait: the `at` of its held receipt, the time the bridge wrote the
+ * `accepted` state with a reason. It is the bridge's clock, so it survives a reload and a background tab. (A
+ * message that changes its reason, a draft that ends while a turn runs, is written again and starts over.)
+ */
+export function waitingSince(row: WalkyRow): number {
+  return row.receipt.at;
+}
+
+/** When the oldest of these waiting messages began to wait, or null when none waits. */
+export function oldestWaitingSince(waiting: readonly WalkyRow[]): number | null {
+  return waiting.length === 0 ? null : Math.min(...waiting.map(waitingSince));
+}
+
+/** Milliseconds until a message that began to wait at `since` has waited its grace. Zero or less: it has. */
+export function graceLeftMs(since: number, now: number): number {
+  return since + WALKY_MARK_GRACE_MS - now;
+}
+
+/**
+ * Deliver now (M99 spec 05): the call that hands one waiting message to the agent as data and leaves the
+ * person's text in the box (`deliverWalky` in lib/api.ts). It resolves once the bridge delivered it, or with
+ * `"unknown"` when the agent took it and said nothing: it may have arrived, it is not sent again, and the row
+ * says so, or with `"gone"` when the message no longer waits for the person's text (it went in by itself, or was
+ * dropped, cancelled or expired a moment before the tap: the bridge's 410), which is no failure and says nothing
+ * of "still waits". It rejects with the reason when the message still waits. The UI takes it as `onDeliverNow` on
+ * `WalkySheet` and on the `Composer` (which hands it to the held mark and shows the note "Message delivered.
+ * Your text stays here." after a delivery), together with `linked`, the pane read's `linked: true`.
+ */
+export type DeliverNow = (id: string) => Promise<void | "unknown" | "gone">;
 
 /** How one target's take-back ended (M62 spec 03), as the bridge's cancel and drop routes answer it. */
 export type TakeBackResult = "taken" | "repeat" | "already typed" | "not held" | "elsewhere";

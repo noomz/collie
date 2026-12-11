@@ -2,8 +2,10 @@ import { basename, dirname } from "node:path";
 
 import type { SendProtocol } from "./surface/protocol.ts";
 import type { SurfaceShadow } from "./surface/shadow.ts";
+import type { PaneSignalStore } from "./pane-signals-store.ts";
 import type { ClearService } from "./surface/clear.ts";
 import type { StopService } from "./surface/stop.ts";
+import type { DequeueService } from "./surface/dequeue.ts";
 import type { AskAnswerer } from "./surface/ask.ts";
 import type { HoldNote } from "../web/src/lib/surface/hold.ts";
 import type { ProgramDriver } from "./surface/durable-driver.ts";
@@ -15,7 +17,7 @@ import { DURABLE_MUX } from "./mux/durable/adapter.ts";
 import { versionNotice, type VersionRefusal } from "./mux/durable/protocol.ts";
 import { sourceWhere, type DurableSource } from "./sources.ts";
 import type { StateEngine } from "./state-engine.ts";
-import type { SessionCard, SessionEntry, SessionState, SessionSummary } from "./types.ts";
+import { isErrorBlocked, isQuestionPane, type AgentView, type SessionCard, type SessionEntry, type SessionState, type SessionSummary } from "./types.ts";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Multi-session support. A multiplexer may run several instances on one machine, each
@@ -97,6 +99,11 @@ export interface SessionParts {
    *  had; which multiplexer it is comes from the registry (bridge/mux/registry.ts). */
   herdr: MuxAdapter;
   engine: StateEngine;
+  /**
+   * The session's pane signals (ADR 0206, bridge/pane-signals-store.ts): progress, ports and copies kept
+   * in memory, fed by the watch. Absent on a runtime a test built by hand; the routes then find no copy.
+   */
+  signals?: PaneSignalStore;
   poker: EventPoker;
   notifications: NotificationCoordinator;
   /** Set for a program session only: what its card reads. Absent on every terminal session. */
@@ -111,6 +118,11 @@ export interface SessionParts {
   stop?: StopService;
   /** Set on a terminal session: a Clear of the harness's input box (ADR 0116), `POST /api/pane/:id/clear`. */
   clear?: ClearService;
+  /**
+   * Set on a terminal session with the Send Protocol on: the take-back of a waiting queue into the phone's
+   * composer (ADR 0122, the 2026-11-22 addendum), `POST /api/pane/:id/dequeue`. It runs inside the pane's send lock.
+   */
+  dequeue?: DequeueService;
   /**
    * Set on a program session with the Send Protocol on (M56 spec 14): the structured driver. It
    * answers the pane's Surface, `POST /api/send` and `POST /api/ask/<id>` from the program's state.
@@ -127,6 +139,11 @@ export interface SessionParts {
    * undefined. The pane's label weighs it against the log's (bridge/pane-model.ts).
    */
   hookModel?: (paneId: string) => ModelReading | undefined;
+  /**
+   * Set with `hooks`: whether the pane's live hook source knows that no prompt has reached its session
+   * yet (a new conversation, no prompt edge since). True only then; the pane's `noPromptYet` on the wire.
+   */
+  noPromptYet?: (paneId: string) => boolean;
   /** Set with `asks` when the bridge takes holds (M56 spec 12): the pane's hold note for the phone. */
   hold?: (paneId: string) => HoldNote | null;
 }
@@ -320,8 +337,10 @@ export class SessionRegistry {
   /**
    * Summaries for the snapshot's `sessions` field: primary first, then alphabetical. Counts come
    * from each engine's current snapshot; an unreachable session (last poll failed) reports 0 counts.
+   * `errorUnseen` says whether a pane that stopped on an error is still unseen (the activity ledger);
+   * without it every such pane counts as blocked.
    */
-  list(): SessionEntry[] {
+  list(errorUnseen: (session: string, pane: AgentView) => boolean = () => true): SessionEntry[] {
     // The card rides only on an instance that runs a program. One with none sends the summary alone,
     // byte for byte as before programs existed (solo-baseline.test.ts), and the phone reads an
     // absent card as a terminal session with the instance's own capabilities.
@@ -336,7 +355,9 @@ export class SessionRegistry {
         reachable,
         agents: agents.length,
         working: agents.filter((a) => a.status === "working").length,
-        blocked: agents.filter((a) => a.status === "blocked").length,
+        // A pane that stopped on an error counts until the person has seen it, as the phone's mark does
+        // (web/src/lib/triage.ts `shownStatus`); every other blocked pane counts while it is blocked.
+        blocked: agents.filter((a) => isQuestionPane(a) || (isErrorBlocked(a) && errorUnseen(rt.name, a))).length,
       };
       return carded ? Object.assign(summary, cardOf(rt, reachable)) : summary;
     });
@@ -379,7 +400,7 @@ export class SessionRegistry {
         // addresses a session by name alone. Said once per name, not on every refresh.
         if (!this.clashSaid.has(name)) {
           this.clashSaid.add(name);
-          console.warn(`[sessions] a terminal session is named "${name}", like a program in sources.json; the program keeps the name and the terminal session is not shown`);
+          console.warn(`[sessions] a terminal group is named "${name}", like a program in sources.json; the program keeps the name and the terminal group is not shown`);
         }
         continue;
       }

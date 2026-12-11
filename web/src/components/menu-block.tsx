@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { ReactNode } from "react";
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Loader2 } from "lucide-react";
+import { Icon } from "@/components/icons/icon";
 
 import { cn } from "@/lib/utils";
 import type { MenuModel, StyledLine } from "@/lib/blocks";
@@ -37,15 +37,6 @@ export interface MenuBlockProps {
   disabled?: boolean;
 }
 
-/** How long a row press waits for the pane to draw the moved marker. */
-const ROW_SETTLE_MS = 2000;
-
-/** The arrow presses that walk the marker along the printed rows from `from` to `target`. */
-function rowKeys(target: number, from: number): string[] {
-  const key = target > from ? MENU_DOWN_KEYS[0]! : MENU_UP_KEYS[0]!;
-  return Array.from({ length: Math.abs(target - from) }, () => key);
-}
-
 // Native, tappable rendering of a generic modal menu — the `/model` picker and its kin.
 //
 // TWO CARDS SHARE THIS COMPONENT (ADR 0054, amended 2026-09-22; ADR 0056). A card that reads the
@@ -76,16 +67,6 @@ export function MenuBlock({ menu, lines, onAction, disabled }: MenuBlockProps) {
   // draft there, the digit would join the draft, so the card's keys wait for the box to empty.
   const draftBlocks = menu.liveBox?.draft === true;
   const locked = disabled || draftBlocks || sending !== null;
-  // A row's keys are counted from the drawn marker, and a send returns before the pane's new frame is
-  // drawn. Until the marker moves, a second tap would count from where it no longer is, and land on a
-  // row nobody chose. A pane that ignored the keys frees the rows when the time ends.
-  const [walkedFrom, setWalkedFrom] = useState<number | null>(null);
-  const settling = walkedFrom !== null && walkedFrom === menu.rows?.current;
-  useEffect(() => {
-    if (walkedFrom === null) return;
-    const timer = setTimeout(() => setWalkedFrom(null), ROW_SETTLE_MS);
-    return () => clearTimeout(timer);
-  }, [walkedFrom]);
 
   async function press(id: string, action: MenuBlockAction) {
     if (locked) return;
@@ -98,7 +79,7 @@ export function MenuBlock({ menu, lines, onAction, disabled }: MenuBlockProps) {
   }
 
   const spinner = (
-    <Loader2 className="size-3.5 shrink-0 animate-spin text-muted-foreground" aria-label={t("dialog.sendingAria")} />
+    <Icon name="busy" className="size-3.5 shrink-0 animate-spin text-muted-foreground" aria-label={t("dialog.sendingAria")} />
   );
 
   // THE PRINTED SCALE (.adr/0054). When the screen printed the whole scale the arrows move along,
@@ -121,6 +102,9 @@ export function MenuBlock({ menu, lines, onAction, disabled }: MenuBlockProps) {
   // the title holds only the head's text, and the explanation is what the person tapped to read, its
   // headings and bullets drawn as the terminal drew them, so it shows under the title by itself.
   const mirrors = !readsBody && menu.liveBox === undefined;
+  // A menu whose rows are what its action commits to (`wrapRows`, an alert's tool call) wraps them, in
+  // the card and in its Terminal view, so nothing of the call hides past the right edge.
+  const wrap = menu.wrapRows === true;
   const noticeBody = menu.liveBox?.body;
 
   /** The arrow presses that walk the marker from `current` to `target`, in order. */
@@ -145,16 +129,16 @@ export function MenuBlock({ menu, lines, onAction, disabled }: MenuBlockProps) {
   return (
     // rawMode (ADR 0056 counsel fix): `mirrors` is exactly the branch below that still renders
     // the RawMirror in children, so the control there only puts the buttons away, never a swap.
-    <PromptPanel ariaLabel={menu.title} raw={lines} rawMode={mirrors ? "declutter" : "reveal"}>
+    <PromptPanel ariaLabel={menu.title} raw={lines} rawMode={mirrors ? "declutter" : "reveal"} wrap={wrap}>
       <OptionGroupCaption>{menu.title}</OptionGroupCaption>
 
       {/* The region, mirrored verbatim by default — ONLY for a card that reads just the footer. A
           card that reads the body (readsBody, above) has already parsed everything the mirror could
           show, so rendering both would repeat the same scale twice, wrapped fragments and all; its
           way back to these rows is the Terminal toggle above instead (ADR 0056). */}
-      {mirrors && <RawMirror lines={lines} />}
+      {mirrors && <RawMirror lines={lines} wrap={wrap} />}
 
-      {noticeBody !== undefined && <RawMirror lines={lines.slice(noticeBody.start, noticeBody.end + 1)} />}
+      {noticeBody !== undefined && <RawMirror lines={lines.slice(noticeBody.start, noticeBody.end + 1)} wrap={wrap} />}
 
       {/* The draft note's line is always there on a notice card and only its text comes and goes, so a
           poll that sees a draft appear never moves the buttons under a thumb (DESIGN.md §2). */}
@@ -164,49 +148,15 @@ export function MenuBlock({ menu, lines, onAction, disabled }: MenuBlockProps) {
         </p>
       )}
 
-      {/* The options as buttons, in the order the screen printed them. A tap walks the marker with the
-          arrows and commits nothing, so the footer's action stays the one commit, and no digit is ever
-          sent (see above). As with the chips below, only paint marks the current row. */}
-      {menu.rows !== undefined && (
-        <div className="flex flex-col gap-1">
-          {menu.rows.labels.map((label, i) => {
-            const from = menu.rows!.current;
-            const isCurrent = i === from;
-            return (
-              <button
-                key={`${i}-${label}`}
-                type="button"
-                aria-current={isCurrent ? "true" : undefined}
-                disabled={locked || isCurrent || settling}
-                onClick={() => {
-                  setWalkedFrom(from);
-                  void press(`row-${i}`, { keys: rowKeys(i, from), nav: true });
-                }}
-                className={cn(
-                  "font-content flex min-h-11 w-full items-center gap-2 rounded-lg border border-transparent px-3 py-2 text-left text-sm transition-colors",
-                  isCurrent
-                    ? "border-primary/60 bg-primary/15 text-foreground"
-                    : "border-border bg-secondary text-muted-foreground active:bg-primary/5",
-                  locked && "opacity-60",
-                )}
-              >
-                {sending === `row-${i}` ? spinner : null}
-                {label}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
       {/* Arrow cluster — only the directions the screen itself advertised (a `❯` row for Up/Down, an
           "←/→ to <verb>" row for Left/Right). Each is one keystroke; they move a highlight and commit
           nothing, so they take the weaker identity guard. */}
       {(menu.nav.upDown || (leftRight !== undefined && !readsBody)) && (
         <div className="flex items-center gap-1.5">
           {menu.nav.upDown &&
-            navButton("up", t("dialog.menu.moveUp"), MENU_UP_KEYS, <ArrowUp className="size-4" />)}
+            navButton("up", t("dialog.menu.moveUp"), MENU_UP_KEYS, <Icon name="key-up" className="size-4" />)}
           {menu.nav.upDown &&
-            navButton("down", t("dialog.menu.moveDown"), MENU_DOWN_KEYS, <ArrowDown className="size-4" />)}
+            navButton("down", t("dialog.menu.moveDown"), MENU_DOWN_KEYS, <Icon name="key-down" className="size-4" />)}
           {/* The ←/→ pair sits AROUND the value it adjusts ("←  ◐ Medium effort  →"): the arrows are
               meaningless without it, and the row is re-derived every poll, so the label tracks the
               live value. Rendered in app space, not mirror space — no `dark:` question arises. */}
@@ -216,7 +166,7 @@ export function MenuBlock({ menu, lines, onAction, disabled }: MenuBlockProps) {
                 "left",
                 t("dialog.menu.leftAria", { verb: leftRight.verb, label: leftRight.label }),
                 MENU_LEFT_KEYS,
-                <ArrowLeft className="size-4" />,
+                <Icon name="key-left" className="size-4" />,
               )}
               <span className="min-w-0 flex-1 truncate text-center font-mono text-[11px] text-muted-foreground">
                 {leftRight.label}
@@ -225,7 +175,7 @@ export function MenuBlock({ menu, lines, onAction, disabled }: MenuBlockProps) {
                 "right",
                 t("dialog.menu.rightAria", { verb: leftRight.verb, label: leftRight.label }),
                 MENU_RIGHT_KEYS,
-                <ArrowRight className="size-4" />,
+                <Icon name="key-right" className="size-4" />,
               )}
             </div>
           )}

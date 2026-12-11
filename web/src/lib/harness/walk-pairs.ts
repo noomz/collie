@@ -60,6 +60,15 @@ export const WALK_PAIRS: readonly WalkPair[] = [
   ["omp", "omp--v18-8-ask-single-described.txt", "omp--v18-8-ask-single-described-moved.txt"],
   ["omp", "omp--v18-10-ask-batch.txt", "omp--v18-10-ask-batch-moved.txt"],
   ["omp", "omp--v18-16-0-ask-single-glyph-hide--w200.txt", "omp--v18-16-0-ask-single-glyph-hide-moved--w200.txt"],
+  ["omp", "omp--v18-18-2-ask-batch--w120.txt", "omp--v18-18-2-ask-batch-moved--w120.txt"],
+  // omp 19.0.0's Ask form (#866): one Down from the first option, in the live lab of 2026-11-26.
+  ["omp", "omp--v19-0-0-ask-single--w120.txt", "omp--v19-0-0-ask-single-moved--w120.txt"],
+  // omp 19.1.1's Ask form (#866), in the live lab of 2026-11-30: one Down from the first option, with the model's `◉` default and with none.
+  ["omp", "omp--v19-1-1-ask-default--w120.txt", "omp--v19-1-1-ask-default-moved--w120.txt"],
+  ["omp", "omp--v19-1-1-ask-nodefault--w120.txt", "omp--v19-1-1-ask-nodefault-moved--w120.txt"],
+  // omp 18.16.0's plan review (omp/plan-review.ts): one `Down`, and a two-`Down` walk under the slider.
+  ["omp", "omp--v18-16-0-plan-review--w80.txt", "omp--v18-16-0-plan-review-moved--w80.txt"],
+  ["omp", "omp--v18-16-0-plan-review-slider--w140.txt", "omp--v18-16-0-plan-review-slider-moved--w140.txt"],
   // omp `/resume` picker. The unboxed pair differs in the ages too (`1 minute ago` against
   // `2 minutes ago`); `coreSignature` blanks them, so the pair holds.
   ["omp", "omp--v18-4-resume.txt", "omp--v18-4-resume-moved.txt"],
@@ -94,6 +103,8 @@ export const WALK_PAIRS: readonly WalkPair[] = [
   ["omp", "omp--v18-4-switch-overcontext.txt", "omp--v18-4-switch-overcontext-moved.txt"],
   ["omp", "omp--v18-4-switch-search-short.txt", "omp--v18-4-switch-search-short-moved.txt"],
   ["omp", "omp--v18-4-switch-top-edge.txt", "omp--v18-4-switch-wrapped.txt"],
+  // The same picker in omp 18.17.0's `nerd` preset (private-use pointer, dot, icons and keycaps), one `Down` apart.
+  ["omp", "omp--v18-17-0-nerd-switch--w120.txt", "omp--v18-17-0-nerd-switch-moved--w120.txt"],
   // opencode permission dialog: horizontal chips, the pointer is a background colour and not a glyph,
   // so the TEXT of each pair is identical and only the option plans differ (Right × d, then Enter).
   // `promptsEqual` still tells them apart because it compares the exact plans (prompt-model.ts).
@@ -132,6 +143,12 @@ export const WALK_PAIRS: readonly WalkPair[] = [
   ["pi", "pi--v0871-permission-gate-narrow.txt", "pi--v0871-permission-gate-narrow-moved.txt"],
   // gentle-pi 4.2.0's review-consent screen (pi 1.3.0): no rule frame, footer last; the Effect paragraph follows the pointer.
   ["pi", "pi--v130-gentle-review-consent.txt", "pi--v130-gentle-review-consent-moved.txt"],
+  // gentle-pi 4.6.0 on pi 1.5.0 (issue 712): the hanging Effect paragraph and the status row under the footer; moved is derived (fixtures README).
+  ["pi", "pi--v150-gentle-review-consent--w119.txt", "pi--v150-gentle-review-consent-moved--w119.txt"],
+  // Beside Gentle Shell's side rail (issue 710), read from the rows cut at the rail; all derived (fixtures README).
+  ["pi", "pi--v150-gentle-rail-choice--w198.txt", "pi--v150-gentle-rail-choice-moved--w198.txt"],
+  ["pi", "pi--v150-gentle-rail-confirm--w198.txt", "pi--v150-gentle-rail-confirm-moved--w198.txt"],
+  ["pi", "pi--v150-gentle-rail-review-consent--w198.txt", "pi--v150-gentle-rail-review-consent-moved--w198.txt"],
   // A test selector under Gentle Shell 4.5.1 (pi 1.4.0) on herdr-core, its pointer on each of two choices (issue 660).
   ["pi", "pi--v140-gentle-float-dialog--w100.txt", "pi--v140-gentle-float-dialog-moved--w100.txt"],
   // Kiro V3 2.33.0: the startup workspace trust dialog, before and after one Down at each width.
@@ -165,6 +182,19 @@ export const WALK_PAIRS: readonly WalkPair[] = [
   ["kiro", "kiro--v3-write-trusted-allow-w120.txt", "kiro--v3-write-trusted-deny-w120.txt"],
   ["kiro", "kiro--v3-write-trusted-always-w120.txt", "kiro--v3-write-trusted-deny-w120.txt"],
   ["kiro", "kiro--v3-replace-trusted-allow-w120.txt", "kiro--v3-replace-trusted-deny-w120.txt"],
+  // Codex 0.167.0 hook-trust prompt (codex/hooks.ts): the pointer on Review hooks, then on Trust all.
+  ["codex", "codex--v0167-hooks-review--w80.txt", "codex--v0167-hooks-review-moved--w80.txt"],
+  // Codex 0.162.1 `/model` and `/permissions` pickers (codex/picker.ts): the pointer one row down.
+  // The moved files are derived from the captures (README), no second capture exists yet.
+  ["codex", "codex--v0162-picker-model.txt", "codex--v0162-picker-model-moved.txt"],
+  ["codex", "codex--v0162-picker-permissions.txt", "codex--v0162-picker-permissions-moved.txt"],
+  // Codex 0.172.0 reasoning-effort list (2026-11-30): captured, the pointer one Down from row 2.
+  ["codex", "codex--v0172-picker-effort.txt", "codex--v0172-picker-effort-moved.txt"],
+  // pi 1.3.0 `/login` (2026-11-15): the method list and the Anthropic method list, each with the pointer moved one row.
+  ["pi", "pi--v130-login-methods--w61.txt", "pi--v130-login-methods-moved--w61.txt"],
+  ["pi", "pi--v130-login-anthropic-methods--w61.txt", "pi--v130-login-anthropic-methods-moved--w61.txt"],
+  // Claude Code 2.1.325's first-run theme step (claude/first-run-theme.ts): the pointer on Dark mode, then on Light mode.
+  ["claude", "claude--v2325-first-run-theme--w61.txt", "claude--v2325-first-run-theme-moved--w61.txt"],
 ];
 
 /**

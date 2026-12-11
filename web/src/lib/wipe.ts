@@ -45,9 +45,21 @@
 import { showBadge } from "@/lib/app-badge";
 import { mounted } from "@/lib/base-path";
 import { forgetAllDiffComments } from "@/lib/diff-comment-store";
-import { clearAllDrafts, clearDraft } from "@/lib/drafts";
+import { forgetAllCreateIntents } from "@/lib/create-intent";
+import { forgetAllTabPanes } from "@/lib/tab-pane-memory";
+import { forgetRecentPanes } from "@/lib/recent-panes";
+import { forgetAllChatSilhouettes, forgetChatSilhouette } from "@/lib/chat-silhouette";
+import { forgetAllUnknownSends, forgetUnknownSend } from "@/lib/send-again";
+import { clearIntent, forgetAllSendIntents } from "@/lib/send-intent";
+import { clearPendingDequeue, forgetAllPendingDequeues } from "@/lib/dequeue-pending";
+import { clearAllDrafts, clearDraft, clearPutBack } from "@/lib/drafts";
 import { forgetAgain } from "@/lib/new-page";
+import { forgetSlots } from "@/lib/slots";
 import { forgetNoPromptsConfirms } from "@/lib/no-prompts";
+import { forgetAnswers } from "@/lib/remembered-shape";
+import { forgetAskDrafts } from "@/lib/hill/asks-drafts";
+import { forgetSessionLater } from "@/lib/hill/session-later";
+import { forgetTroubleSignals } from "@/lib/report/once";
 import {
   clearDeviceToken,
   EXPIRED_BODY,
@@ -57,7 +69,7 @@ import {
   NOT_PAIRED_BODY,
 } from "@/lib/pairing";
 import { rememberEndpoint } from "@/lib/push-endpoint";
-import type { Scope } from "@/lib/scope";
+import { paneScopeKey, type Scope } from "@/lib/scope";
 
 /** Why a wipe runs. See the header for who calls each one. */
 export type WipeReason = "unpair" | "revoked" | "expired" | "password";
@@ -162,8 +174,66 @@ const BUILT_IN: readonly (readonly [string, WipeCleaner])[] = [
   [
     "drafts",
     (context) => {
-      if (context.reason === "password") clearDraft(context.pane.scope, context.pane.paneId);
-      else clearAllDrafts();
+      // Put back's texts are the pane's unsent words too, stored beside its draft (the M102 review 3).
+      if (context.reason !== "password") {
+        clearAllDrafts();
+        return;
+      }
+      clearDraft(context.pane.scope, context.pane.paneId);
+      clearPutBack(context.pane.scope, context.pane.paneId);
+    },
+  ],
+  [
+    // The request id of a send with no answer (lib/send-intent.ts, sessionStorage): its key holds the draft's text.
+    "send-intents",
+    (context) => {
+      if (context.reason === "password") clearIntent(context.pane.scope, context.pane.paneId);
+      else forgetAllSendIntents();
+    },
+  ],
+  [
+    // The request id of a take-back with no answer yet (lib/dequeue-pending.ts, sessionStorage): an id, no text.
+    "dequeue-pending",
+    (context) => {
+      if (context.reason === "password") clearPendingDequeue(context.pane.scope, context.pane.paneId);
+      else forgetAllPendingDequeues();
+    },
+  ],
+  [
+    // When a send ended unknown on a pane (lib/send-again.ts): a fingerprint of the text, in memory only, never stored.
+    "send-again",
+    (context) => {
+      if (context.reason === "password") forgetUnknownSend(context.pane.scope, context.pane.paneId);
+      else forgetAllUnknownSends();
+    },
+  ],
+  [
+    // The request id of a quick launch, tab or space create with no answer (lib/create-intent.ts, sessionStorage): its key holds a folder.
+    "create-intents",
+    () => {
+      forgetAllCreateIntents();
+    },
+  ],
+  [
+    // The pane each tab was last open on (lib/tab-pane-memory.ts, sessionStorage): pane ids of this pairing's machines.
+    "tab-panes",
+    () => {
+      forgetAllTabPanes();
+    },
+  ],
+  [
+    // The panes this device opened last, for the Actions palette (lib/recent-panes.ts, localStorage): pane addresses and workspace names.
+    "recent-panes",
+    (context) => {
+      if (context.reason !== "password") forgetRecentPanes();
+    },
+  ],
+  [
+    // The silhouette of each pane's Chat page (lib/chat-silhouette.ts, sessionStorage): row kinds and heights, no content, but they key this pairing's machines and panes.
+    "chat-silhouettes",
+    (context) => {
+      if (context.reason === "password") forgetChatSilhouette(paneScopeKey(context.pane.scope, context.pane.paneId));
+      else forgetAllChatSilhouettes();
     },
   ],
   [
@@ -180,10 +250,45 @@ const BUILT_IN: readonly (readonly [string, WipeCleaner])[] = [
     },
   ],
   [
+    // Each browser tile's last pane (lib/slots.ts): its address and its workspace name.
+    "slots",
+    (context) => {
+      if (context.reason !== "password") forgetSlots();
+    },
+  ],
+  [
     // The per-device "No prompts" confirms (ADR 0094): they name machines and command lines.
     "no-prompts",
     (context) => {
       if (context.reason !== "password") forgetNoPromptsConfirms();
+    },
+  ],
+  [
+    // The once-a-day trouble record (lib/report/once.ts): it names this pairing's hosts and panes.
+    "trouble-signals",
+    (context) => {
+      if (context.reason !== "password") forgetTroubleSignals();
+    },
+  ],
+  [
+    // The remembered shape facts (lib/remembered-shape.ts): booleans about which rows a page draws. No content, but they describe this pairing's machine.
+    "answers",
+    (context) => {
+      if (context.reason !== "password") forgetAnswers();
+    },
+  ],
+  [
+    // The "Not now" notes of trick proposals in their sessions (lib/hill/session-later.ts): decision ids of this pairing's bridge.
+    "session-later",
+    (context) => {
+      if (context.reason !== "password") forgetSessionLater();
+    },
+  ],
+  [
+    // The answers marked on the Asks pages and not sent yet (lib/hill/asks-drafts.ts): words typed under this pairing.
+    "ask-drafts",
+    (context) => {
+      if (context.reason !== "password") forgetAskDrafts();
     },
   ],
   [

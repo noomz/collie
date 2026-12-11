@@ -3,11 +3,11 @@ import { stubPart } from "@/test/stub";
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from "react";
 
 import { __resetHaptics } from "@/lib/haptics";
-import { HOLD_FEEDBACK_DELAY_MS, useLongPress } from "./use-long-press";
+import { HOLD_FEEDBACK_DELAY_MS, LONG_PRESS_MS, MOVE_CANCEL_PX, useLongPress } from "./use-long-press";
 
-// The pointer-based long-press behind the pane-pill actions sheet. Fake timers pin the 450ms hold;
+// The pointer-based long-press behind the pane-pill actions sheet. Fake timers pin the 500ms hold;
 // the handlers are called directly with minimal synthetic events (only the fields the hook reads).
-const DELAY = 450;
+const DELAY = 500;
 
 function down(x = 0, y = 0, button = 0): ReactPointerEvent {
   return stubPart<ReactPointerEvent>({ button, clientX: x, clientY: y });
@@ -217,11 +217,150 @@ describe("useLongPress", () => {
     expect(e.preventDefault).not.toHaveBeenCalled();
   });
 
+  // THE SECOND-POINTER RULE (ADR 0201). A second finger is a pinch or a two-finger scroll, never a hold: it ends
+  // the hold in the making and the press cannot become a hold or a tap until every finger is up.
+  describe("a second pointer", () => {
+    // The browser marks the first finger of a touch gesture primary and every later one not (`isPrimary`).
+    const finger = (id: number, x = 0, y = 0, isPrimary = id === 1) => stubPart<ReactPointerEvent>({ button: 0, clientX: x, clientY: y, pointerId: id, isPrimary, preventDefault: vi.fn() });
+    const lift = (id: number) => stubPart<ReactPointerEvent>({ clientX: 0, clientY: 0, pointerId: id, preventDefault: vi.fn() });
+
+    it("cancels the hold in the making, whichever finger lands second", () => {
+      const onLongPress = vi.fn();
+      const { result } = renderHook(() => useLongPress(onLongPress));
+      act(() => result.current.onPointerDown(finger(1)));
+      act(() => vi.advanceTimersByTime(DELAY - 100));
+      act(() => result.current.onPointerDown(finger(2)));
+      act(() => vi.advanceTimersByTime(1000));
+      expect(onLongPress).not.toHaveBeenCalled();
+    });
+
+    it("does not start a hold from the finger that stays when the first one lifts", () => {
+      const onLongPress = vi.fn();
+      const { result } = renderHook(() => useLongPress(onLongPress));
+      act(() => result.current.onPointerDown(finger(1)));
+      act(() => result.current.onPointerDown(finger(2)));
+      act(() => result.current.onPointerUp(lift(1)));
+      act(() => vi.advanceTimersByTime(1000));
+      expect(onLongPress).not.toHaveBeenCalled();
+    });
+
+    it("makes no tap of the two-finger press, and holds again from a fresh single press", () => {
+      const onLongPress = vi.fn();
+      const onTap = vi.fn();
+      const { result } = renderHook(() => useLongPress(onLongPress, { onTap }));
+      act(() => result.current.onPointerDown(finger(1)));
+      act(() => result.current.onPointerDown(finger(2)));
+      act(() => result.current.onPointerUp(lift(2)));
+      act(() => result.current.onPointerUp(lift(1)));
+      expect(onTap).not.toHaveBeenCalled();
+      // Every finger is up: the next press is a press like any other.
+      act(() => result.current.onPointerDown(finger(3)));
+      act(() => vi.advanceTimersByTime(DELAY));
+      expect(onLongPress).toHaveBeenCalledOnce();
+    });
+
+    // The review's finding: the hook must not keep a finger that its caller ended with no lift, as the hold to approve
+    // does with a cancel that carries no event, or with a hold that fired (its own lift is no longer forwarded).
+    // Touch gives every press a new id, so a stale one would count the next press as a second finger.
+    it("holds and taps again after a cancel that carried no event", () => {
+      const onLongPress = vi.fn();
+      const onTap = vi.fn();
+      const { result } = renderHook(() => useLongPress(onLongPress, { onTap }));
+      act(() => result.current.onPointerDown(finger(7)));
+      act(() => result.current.onPointerCancel());
+      act(() => result.current.onPointerDown(finger(8)));
+      act(() => vi.advanceTimersByTime(DELAY));
+      expect(onLongPress).toHaveBeenCalledOnce();
+      act(() => result.current.onPointerUp(lift(8)));
+      act(() => result.current.onPointerDown(finger(9)));
+      act(() => result.current.onPointerUp(lift(9)));
+      expect(onTap).toHaveBeenCalledOnce();
+    });
+
+    it("holds again after a hold whose lift never reached it", () => {
+      const onLongPress = vi.fn();
+      const { result } = renderHook(() => useLongPress(onLongPress));
+      act(() => result.current.onPointerDown(finger(7)));
+      act(() => vi.advanceTimersByTime(DELAY));
+      expect(onLongPress).toHaveBeenCalledOnce();
+      act(() => result.current.onPointerDown(finger(8)));
+      act(() => vi.advanceTimersByTime(DELAY));
+      expect(onLongPress).toHaveBeenCalledTimes(2);
+    });
+
+    it("takes a primary press as a press of one finger, whatever ids it kept", () => {
+      const onLongPress = vi.fn();
+      const { result } = renderHook(() => useLongPress(onLongPress));
+      act(() => result.current.onPointerDown(finger(4)));
+      act(() => result.current.onPointerMove(stubPart<ReactPointerEvent>({ clientX: MOVE_CANCEL_PX + 1, clientY: 0, pointerId: 4 })));
+      act(() => result.current.onPointerDown(finger(5, 0, 0, true)));
+      act(() => vi.advanceTimersByTime(DELAY));
+      expect(onLongPress).toHaveBeenCalledOnce();
+    });
+
+    it("still takes a plain tap and a press that moves, as before", () => {
+      const onLongPress = vi.fn();
+      const onTap = vi.fn();
+      const { result } = renderHook(() => useLongPress(onLongPress, { onTap }));
+      act(() => result.current.onPointerDown(finger(1)));
+      act(() => result.current.onPointerUp(lift(1)));
+      expect(onTap).toHaveBeenCalledOnce();
+      // Press and move (a scroll): past the bound the hold is gone.
+      act(() => result.current.onPointerDown(finger(2)));
+      act(() => result.current.onPointerMove(stubPart<ReactPointerEvent>({ clientX: MOVE_CANCEL_PX + 1, clientY: 0, pointerId: 2 })));
+      act(() => vi.advanceTimersByTime(DELAY));
+      expect(onLongPress).not.toHaveBeenCalled();
+    });
+
+    it("shares its hold mark with the drag that reorders rows", () => {
+      expect(LONG_PRESS_MS).toBe(DELAY);
+    });
+  });
+
   // THE HOLD, SHOWN (M38/02): the returned props carry `data-holding` (and the fill's duration) from a
   // short delay after the press until the hold fires or is cancelled, so every surface that spreads
   // them gets the look. A plain tap lifts before the delay and changes no style at all.
   describe("the holding state", () => {
     const holding = (props: ReturnType<typeof useLongPress>) => props["data-holding"];
+
+    it("shows no hold at all when `showHold` is off, though the hold still fires on time", () => {
+      const onLongPress = vi.fn();
+      const { result } = renderHook(() => useLongPress(onLongPress, { showHold: false }));
+      act(() => result.current.onPointerDown(down()));
+      act(() => vi.advanceTimersByTime(HOLD_FEEDBACK_DELAY_MS + 100));
+      expect(holding(result.current)).toBeUndefined();
+      expect(result.current.style).toBeUndefined();
+      act(() => vi.advanceTimersByTime(400));
+      expect(onLongPress).toHaveBeenCalledOnce();
+    });
+
+    // THE NUMBERS THE HITBOX INVESTIGATION SET (a slow tap measured up to 300ms is a tap, not a hold):
+    // the look comes at 250ms and the sheet at 500ms. A test of the bare numbers, so a change to either
+    // is a change someone made on purpose.
+    it("shows the look at 250ms and opens the hold at 500ms, and a 300ms press is a tap that never showed", () => {
+      expect(HOLD_FEEDBACK_DELAY_MS).toBe(250);
+      const onLongPress = vi.fn();
+      const { result } = renderHook(() => useLongPress(onLongPress));
+      act(() => result.current.onPointerDown(down()));
+      act(() => vi.advanceTimersByTime(249));
+      expect(holding(result.current)).toBeUndefined();
+      act(() => vi.advanceTimersByTime(1));
+      expect(holding(result.current)).toBe("");
+      act(() => vi.advanceTimersByTime(249));
+      expect(onLongPress).not.toHaveBeenCalled();
+      act(() => vi.advanceTimersByTime(1));
+      expect(onLongPress).toHaveBeenCalledOnce();
+    });
+
+    it("a 300ms press that lifts opens no hold", () => {
+      const onLongPress = vi.fn();
+      const { result } = renderHook(() => useLongPress(onLongPress));
+      act(() => result.current.onPointerDown(down()));
+      act(() => vi.advanceTimersByTime(300));
+      act(() => result.current.onPointerUp(pointerEndEvent()));
+      act(() => vi.advanceTimersByTime(DELAY));
+      expect(onLongPress).not.toHaveBeenCalled();
+    });
 
     it("starts at rest: no attribute and no style", () => {
       const { result } = renderHook(() => useLongPress(vi.fn()));
@@ -354,6 +493,75 @@ describe("useLongPress", () => {
       act(() => result.current.onPointerUp(pointerEndEvent()));
       act(() => vi.advanceTimersByTime(DELAY));
       expect(vibrate).not.toHaveBeenCalled();
+    });
+  });
+  describe("onTap", () => {
+    const up = (x = 0, y = 0) => stubPart<ReactPointerEvent>({ clientX: x, clientY: y, preventDefault: vi.fn() });
+    const move = (x: number, y: number) => stubPart<ReactPointerEvent>({ clientX: x, clientY: y });
+
+    it("runs on a lift that did not hold and did not move, with the lift's event", () => {
+      const onTap = vi.fn();
+      const { result } = renderHook(() => useLongPress(vi.fn(), { onTap }));
+      act(() => result.current.onPointerDown(down(10, 10)));
+      const lift = up(12, 12);
+      act(() => result.current.onPointerUp(lift));
+      expect(onTap).toHaveBeenCalledExactlyOnceWith(lift);
+    });
+
+    it("does not run after a hold fired", () => {
+      const onTap = vi.fn();
+      const { result } = renderHook(() => useLongPress(vi.fn(), { onTap }));
+      act(() => result.current.onPointerDown(down()));
+      act(() => vi.advanceTimersByTime(DELAY));
+      act(() => result.current.onPointerUp(up()));
+      expect(onTap).not.toHaveBeenCalled();
+    });
+
+    it("does not run when the press moved past 8px, though the hold's looser bound still holds", () => {
+      const onLongPress = vi.fn();
+      const onTap = vi.fn();
+      const { result } = renderHook(() => useLongPress(onLongPress, { onTap }));
+      act(() => result.current.onPointerDown(down(0, 0)));
+      act(() => result.current.onPointerMove(move(0, 9)));
+      act(() => result.current.onPointerUp(up(0, 9)));
+      expect(onTap).not.toHaveBeenCalled();
+      // 9px is inside the hold's 16px: a hold that wandered that far still fires.
+      act(() => result.current.onPointerDown(down(0, 0)));
+      act(() => result.current.onPointerMove(move(0, 9)));
+      act(() => vi.advanceTimersByTime(DELAY));
+      expect(onLongPress).toHaveBeenCalledOnce();
+    });
+
+    it("runs at exactly 8px of movement", () => {
+      const onTap = vi.fn();
+      const { result } = renderHook(() => useLongPress(vi.fn(), { onTap }));
+      act(() => result.current.onPointerDown(down(0, 0)));
+      act(() => result.current.onPointerMove(move(8, 0)));
+      act(() => result.current.onPointerUp(up(8, 0)));
+      expect(onTap).toHaveBeenCalledOnce();
+    });
+
+    it("does not run after a cancel or a leave: a touch scroll arrives as a cancel", () => {
+      const onTap = vi.fn();
+      const { result } = renderHook(() => useLongPress(vi.fn(), { onTap }));
+      act(() => result.current.onPointerDown(down()));
+      act(() => result.current.onPointerCancel(pointerEndEvent()));
+      act(() => result.current.onPointerUp(up()));
+      act(() => result.current.onPointerDown(down()));
+      act(() => result.current.onPointerLeave(pointerEndEvent()));
+      act(() => result.current.onPointerUp(up()));
+      expect(onTap).not.toHaveBeenCalled();
+    });
+
+    it("does not run for a secondary button, nor with no hold to arm it", () => {
+      const onTap = vi.fn();
+      const armed = renderHook(() => useLongPress(vi.fn(), { onTap }));
+      act(() => armed.result.current.onPointerDown(down(0, 0, 2)));
+      act(() => armed.result.current.onPointerUp(up()));
+      const inert = renderHook(() => useLongPress(undefined, { onTap }));
+      act(() => inert.result.current.onPointerDown(down()));
+      act(() => inert.result.current.onPointerUp(up()));
+      expect(onTap).not.toHaveBeenCalled();
     });
   });
 });

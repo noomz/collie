@@ -59,7 +59,37 @@ export interface SegmentedProps<V extends string | number> {
    * showed "Two fing…". A label that fits sits centred either way, so a row that fits looks the same.
    */
   tight?: boolean;
+  /**
+   * The large screen's sidebar head: each segment is drawn 36px tall and reaches 4px above and below
+   * (44 in all), and the selected one is FILLED with the current-item fill (`bg-accent`, the open row's)
+   * in full ink, every edge the quiet `--border`. The outlined look would be the brightest line in a
+   * head whose loudest thing must be the alarm. A caller gives the row a width of 44px per segment.
+   */
+  compact?: boolean;
   className?: string;
+}
+
+/**
+ * The pointer on a segment that is not chosen: the house hover, `--state-hover` (the hover of the plane the control stands on,
+ * DESIGN.md section 14), and the full ink the pressed state already takes. `enabled:` keeps a disabled segment, or a disabled
+ * row, quiet; `hover:` waits for `(hover: hover)`, so a phone looks as before. Colour only: no border, size or weight (section 2).
+ * The chosen segment keeps its own look, so it is the one that never changes under a pointer.
+ */
+const SEGMENT_HOVER = "enabled:hover:bg-(--state-hover) enabled:hover:text-foreground";
+
+/**
+ * ONE SEGMENT'S LOOK, without its width or its air: the border, the overlap with its neighbour, the corners at
+ * the row's two ends, the selected ink and the focus ring. Exported for a row that continues a segmented control
+ * with items that are not choices of it (the large-screen dashboard's views control, where the tricks' items open
+ * a page of their own after the views, `components/dashboard-views.tsx`), so the two read as one control.
+ */
+export function segmentLook({ on, compact }: { on: boolean; compact: boolean }): string {
+  return cn(
+    "relative -ml-px min-h-11 truncate border text-sm font-medium first:ml-0 first:rounded-l-sm last:rounded-r-sm focus-visible:z-20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50",
+    on ? "z-10 border-foreground text-foreground" : cn("border-border text-muted-foreground active:text-foreground", SEGMENT_HOVER),
+    compact && "h-9 min-h-9 px-0 before:absolute before:inset-x-0 before:-inset-y-1 before:content-['']",
+    compact && on && "border-border bg-accent text-accent-foreground",
+  );
 }
 
 /**
@@ -86,6 +116,7 @@ export function Segmented<V extends string | number>({
   disabled = false,
   badgeClassName = "bg-primary text-primary-foreground",
   tight = false,
+  compact = false,
   className,
 }: SegmentedProps<V>) {
   const tabs = semantics === "tabs";
@@ -119,11 +150,7 @@ export function Segmented<V extends string | number>({
               // twice for a tap on the segment that is already on.
               if (!on) onChange(option.value);
             }}
-            className={cn(
-              pad,
-              "relative -ml-px min-h-11 min-w-0 flex-1 truncate border text-sm font-medium first:ml-0 first:rounded-l-sm last:rounded-r-sm focus-visible:z-20 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:cursor-not-allowed disabled:opacity-50",
-              on ? "z-10 border-foreground text-foreground" : "border-border text-muted-foreground active:text-foreground",
-            )}
+            className={cn(pad, "min-w-0 flex-1", segmentLook({ on, compact }))}
           >
             {iconic ? <span aria-hidden className="inline-flex items-center justify-center [&>svg]:size-4">{option.icon}</span> : option.label}
             {option.mark !== undefined && (

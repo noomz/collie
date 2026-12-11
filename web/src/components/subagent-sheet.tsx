@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type MutableRefObject, type ReactNode } from "react";
-import { Bot, Check, ChevronRight } from "lucide-react";
+import { Icon } from "@/components/icons/icon";
 
 import {
   ItemView,
@@ -18,6 +18,7 @@ import { t } from "@/lib/i18n";
 import type { Scope } from "@/lib/scope";
 import type { TranscriptEntry } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { FOCUS_RING_INSET } from "@/components/ui/button";
 
 const SUBAGENT_POLL_MS = 2_000;
 
@@ -213,7 +214,7 @@ export function SubagentSheet({
   const titleNode = target && (
     <span className="flex min-w-0 flex-col gap-0.5">
       <span className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-        <Bot className="size-3.5 shrink-0" />
+        <Icon name="subagent" className="size-3.5 shrink-0" />
         <span className="truncate">{agentLabel(target.agent)}</span>
         {running && (
           <StatusDot status="working" live label={t("chat.card.status.running")} className="size-2" />
@@ -243,9 +244,10 @@ export function SubagentSheet({
                 type="button"
                 aria-expanded={promptOpen}
                 onClick={() => setPromptOpen((v) => !v)}
-                className="flex min-h-10 w-full min-w-0 items-center gap-2 px-3 py-2 text-left text-xs transition-colors active:bg-status-working/15"
+                className={cn("flex min-h-10 w-full min-w-0 items-center gap-2 px-3 py-2 text-left text-xs transition-colors hover:bg-status-working/10 active:bg-status-working/15", FOCUS_RING_INSET)}
               >
-                <ChevronRight
+                <Icon
+                  name="disclosure"
                   className={cn(
                     "size-3.5 shrink-0 text-status-working transition-transform",
                     promptOpen && "rotate-90",
@@ -286,7 +288,7 @@ export function SubagentSheet({
                   <span className="text-status-blocked">{t("chat.card.status.failed")}</span>
                 ) : (
                   <>
-                    <Check className="size-3.5 text-status-done" />
+                    <Icon name="done" className="size-3.5 text-status-done" />
                     <span>{t("chat.subagent.report")}</span>
                   </>
                 )}

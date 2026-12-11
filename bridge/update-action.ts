@@ -5,8 +5,9 @@ import type { JsonObject, JsonValue } from "./json.ts";
 import type { UpdateStatus } from "./types.ts";
 import type { PeerHealth } from "./crew/registry.ts";
 import { apiError, type ApiErrorBody, type ApiErrorDetail, type ErrorCode } from "./error-codes.ts";
-import { compareSemver, RUNNER_ENV_KEYS, UPDATE_MIRROR_ENV } from "./update.ts";
+import { compareSemver, parsePrereleaseTag, runnerSetenvArgs } from "./update.ts";
 import { inFlight, type UpdateRun, type UpdateRunState } from "./update-run.ts";
+import { developmentBase } from "./version.ts";
 import { isRequestId } from "./worktree-receipts.ts";
 
 // `POST /api/update` — the phone's one-tap-plus-one-confirm start, and the preflight it is gated on
@@ -100,6 +101,19 @@ export function worstVerdict(verdicts: readonly ("green" | "amber" | "red")[]): 
  * below, never walked from here — the CLI's member walk runs over the operator's SSH, which a
  * bridge running as a service does not have.
  */
+/**
+ * The id of the one check a preflight reports when the CLI could not load this instance's config at
+ * all: the one guard's stop on a full name in `COLLIE_INSTANCE` (ADR 0194), or any other refusal of
+ * the config. Its reason is the CLI's own sentence, so the phone's existing `update.preflight_red`
+ * line shows the fix, with the file's path, to the paired device only.
+ */
+export const CONFIG_CHECK_ID = "config";
+
+/** The report `collie update --check --json` prints when the config does not load: one red {@link CONFIG_CHECK_ID} check. */
+export function unloadedConfigReport(reason: string): PreflightReport {
+  return { schema: PREFLIGHT_SCHEMA, verdict: "red", checks: [{ id: CONFIG_CHECK_ID, verdict: "red", reason }] };
+}
+
 export function preflightCommand(binary: string): string[] {
   return [binary, "update", "--check", "--local", "--json"];
 }
@@ -760,14 +774,23 @@ export interface UpdateStartRequest {
   readonly peersOnly: boolean;
 }
 
+// A retry sends the run record's target, which a staged checkout writes as its folder name
+// (`v1.31.1`); the verdict compares bare versions, so a leading `v` on a release tag would
+// fail the target check with 409 target_mismatch.
+const normalizeTarget = (raw: JsonValue | undefined): string | null => {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed === "") return null;
+  return parsePrereleaseTag(trimmed) !== null ? trimmed.slice(1) : trimmed;
+};
+
 /** Parse an untrusted body. `null` when it is not an object — the caller answers 400. */
 export function parseUpdateStartRequest(body: JsonValue): UpdateStartRequest | null {
   const rec = asRecord(body);
   if (rec === null) return null;
-  const target = rec.target;
   return {
     confirm: rec.confirm === true,
-    target: typeof target === "string" && target.trim() !== "" ? target.trim() : null,
+    target: normalizeTarget(rec.target),
     major: rec.major === true,
     peersOnly: rec.peersOnly === true,
   };
@@ -785,6 +808,12 @@ export interface UpdateStartState {
   readonly run: UpdateRun | null;
   /** Whether the updater's lock is held by a live process. */
   readonly lockHeld: boolean;
+  /**
+   * The sentence that names another instance of this install holding the per-install lock ("the
+   * instance next of this install is updating"), or absent. It holds the start as `lockHeld` does and
+   * rides the 409's `state`, so the phone says who holds it.
+   */
+  readonly lockHolder?: string | null;
   /** The freshly-run preflight, or null when it could not be run at all. */
   readonly preflight: PreflightReport | null;
   /**
@@ -792,6 +821,14 @@ export interface UpdateStartState {
    * does not replace files in, and its preflight is green, so no other gate here would catch it.
    */
   readonly installKind?: UpdateStatus["installKind"];
+  /**
+   * The BUILD this process answers with (`collieVersionBare`, `<semver>` or `<semver>+<sha>`), the
+   * string the crew reads. NOT {@link current}, which is `package.json`'s plain version and carries no
+   * `-dev`. Read for exactly one refusal: a development build states no release
+   * (`leadReleaseHeader` in `crew/follow.ts`), so no member would ever be handed a turn by it.
+   * Absent ⇒ not known, and nothing is refused on it.
+   */
+  readonly build?: string;
   /**
    * Every member's row, as the sweep banked it (M16/03). Absent ⇒ solo, which is `[]` and green.
    *
@@ -815,6 +852,12 @@ export interface UpdateStartState {
   readonly crewRunOpen?: boolean;
 }
 
+/** The other instance holding the per-install lock, as its sentence, or null. */
+const heldBy = (state: { readonly lockHolder?: string | null }): string | null => {
+  const holder = (state.lockHolder ?? "").trim();
+  return holder === "" ? null : holder;
+};
+
 /**
  * Whether this request starts an update, and if not, exactly why not.
  *
@@ -837,13 +880,19 @@ export function updateStartVerdict(req: UpdateStartRequest, state: UpdateStartSt
   if (!req.confirm) return refuse(400, "update.confirm_required");
 
   const running = state.run !== null && inFlight(state.run.state);
-  if (running || state.lockHeld) {
-    return refuse(409, "update.in_progress", { state: state.run?.state ?? "staging" });
+  if (running || state.lockHeld || heldBy(state) !== null) {
+    return refuse(409, "update.in_progress", { state: running ? (state.run?.state ?? "staging") : (heldBy(state) ?? state.run?.state ?? "staging") });
   }
   // One confirm at a time for the CREW too (A5). The same code and sentence an older phone already
   // renders: "An update is already running (levelling the crew). Nothing was started." The run is
   // bounded (`CREW_RUN_TTL_MS`), so this refusal is too.
   if (state.crewRunOpen === true) return refuse(409, "update.in_progress", { state: "levelling the crew" });
+
+  // ── A DEVELOPMENT BUILD CANNOT LEAD THE CREW (2026-11-09) ───────────────────
+  // A `-dev` build states no release, so a member never takes a turn from it and every leg waits for
+  // the twenty minute wall clock. Refused here, before any leg is queued, peers-only or not. A solo
+  // development build queues no leg, so its own start is left to the gates below.
+  if (leadsNoUpdate(req, state)) return refuse(409, "update.dev_lead");
 
   // ── THE PEERS-ONLY RUN (M16/04) ─────────────────────────────────────────────
   // Decided here, above the preflight, because the gates below are about THIS machine's own move and
@@ -919,6 +968,12 @@ export function updateStartVerdict(req: UpdateStartRequest, state: UpdateStartSt
   return { kind: "start", to: would, major: req.major };
 }
 
+/** Would this start queue crew legs on a lead whose build can never hand a member the turn? */
+function leadsNoUpdate(req: UpdateStartRequest, state: UpdateStartState): boolean {
+  if (leadLevelsCrew(state.build)) return false;
+  return req.peersOnly || (state.crew ?? []).length > 0;
+}
+
 // ── The rollback verdict (M60 spec 01) ───────────────────────────────────────
 // `POST /api/update/rollback` — the phone's "Roll back", which is `collie update --rollback` behind
 // a confirm sheet, run by the same detached runner an update takes so its result reads the same.
@@ -973,6 +1028,8 @@ export function parseRollbackRequest(body: JsonValue): RollbackRequest | null {
 export interface RollbackState {
   readonly run: UpdateRun | null;
   readonly lockHeld: boolean;
+  /** As {@link UpdateStartState.lockHolder}. */
+  readonly lockHolder?: string | null;
   readonly preflight: PreflightReport | null;
   readonly installKind?: UpdateStatus["installKind"];
   /** Whether this lead's crew run is still open. A rollback while members level to this build waits. */
@@ -997,12 +1054,16 @@ export function rollbackVerdict(req: RollbackRequest, state: RollbackState): Rol
   if (run !== null && run.runId === req.requestId) {
     return { kind: "replay", from: run.from, to: run.to, runId: req.requestId };
   }
-  if ((run !== null && inFlight(run.state)) || state.lockHeld) {
-    return refused(409, "update.in_progress", { state: run?.state ?? "staging" });
+  if ((run !== null && inFlight(run.state)) || state.lockHeld || heldBy(state) !== null) {
+    return refused(409, "update.in_progress", { state: run !== null && inFlight(run.state) ? run.state : (heldBy(state) ?? run?.state ?? "staging") });
   }
   if (state.crewRunOpen === true) return refused(409, "update.in_progress", { state: "levelling the crew" });
   if (state.installKind === "packaged") return refused(409, "update.packaged");
   if (state.preflight === null) return refused(503, "update.preflight_unavailable");
+  // A rollback is the way out of a broken update, so a red report does not stop it; a config that does
+  // not load does, because the runner would stop on the same sentence (ADR 0194).
+  const unloaded = state.preflight.checks.find((check) => check.id === CONFIG_CHECK_ID && check.verdict === "red");
+  if (unloaded !== undefined) return refused(409, "update.preflight_red", { check: unloaded.id, reason: unloaded.reason });
   const back = state.preflight.rollback;
   if (back === undefined) return refused(409, "update.rollback_unavailable");
   if (req.target !== null && req.target !== back.to) {
@@ -1041,8 +1102,8 @@ export function backVerdict(req: RollbackRequest, state: BackState): RollbackVer
   if (run !== null && run.runId === req.requestId) {
     return { kind: "replay", from: run.from, to: run.to, runId: req.requestId };
   }
-  if ((run !== null && inFlight(run.state)) || state.lockHeld) {
-    return refused(409, "update.in_progress", { state: run?.state ?? "staging" });
+  if ((run !== null && inFlight(run.state)) || state.lockHeld || heldBy(state) !== null) {
+    return refused(409, "update.in_progress", { state: run !== null && inFlight(run.state) ? run.state : (heldBy(state) ?? run?.state ?? "staging") });
   }
   if (state.crewRunOpen === true) return refused(409, "update.in_progress", { state: "levelling the crew" });
   if (state.installKind === "packaged") return refused(409, "update.packaged");
@@ -1100,7 +1161,22 @@ type LevelLeg = { readonly name: string; readonly state: string };
 export function memberBehind(member: LevelMember, current: string): boolean {
   if (current === "" || member.version === null) return false;
   if (member.installKind === "packaged") return false;
-  return compareSemver(member.version, current) < 0;
+  return compareSemver(levelVersion(member.version), current) < 0;
+}
+
+/**
+ * The version a member's report is LEVELLED by: a development build by the version it is built on
+ * (`1.28.0-dev+b178eb6` → `1.28.0`), anything else as it is. A `-dev` build is that release's code
+ * plus later commits, and no run can move it (it never self-levels, `crew/follow.ts`), so it is not
+ * behind its own base. A development build of an OLDER base is still behind. Twin of the phone's.
+ */
+function levelVersion(version: string): string {
+  return developmentBase(version) ?? version;
+}
+
+/** Can this lead's build hand a member the turn? A development build states no release, so never. */
+export function leadLevelsCrew(build: string | undefined): boolean {
+  return build === undefined || developmentBase(build) === null;
 }
 
 /**
@@ -1121,7 +1197,7 @@ export function legStillFailed(leg: LevelLeg, crew: readonly LevelMember[], curr
   if (current === "") return true;
   const version = member?.version ?? null;
   if (version === null) return true;
-  return compareSemver(version, current) < 0;
+  return compareSemver(levelVersion(version), current) < 0;
 }
 
 /**
@@ -1131,19 +1207,31 @@ export function legStillFailed(leg: LevelLeg, crew: readonly LevelMember[], curr
  */
 function packagedAndBehind(member: LevelMember, current: string): boolean {
   if (current === "" || member.version === null || member.installKind !== "packaged") return false;
-  return compareSemver(member.version, current) < 0;
+  return compareSemver(levelVersion(member.version), current) < 0;
 }
 
 /**
  * Is there anything for a retry to do — a member behind this lead's own version, or one the last run
- * failed that has not levelled since? The twin of `crewNeedsLevelling` on the phone.
+ * failed that has not levelled since? Never on a lead whose build is a development build: it can hand
+ * nobody a turn. The twin of `crewNeedsLevelling` on the phone.
  */
-export function crewNeedsLevelling(crew: readonly LevelMember[], legs: readonly LevelLeg[], current: string): boolean {
-  return crew.some((member) => memberBehind(member, current)) || legs.some((leg) => legStillFailed(leg, crew, current));
+export function crewNeedsLevelling(a: {
+  readonly crew: readonly LevelMember[];
+  readonly legs: readonly LevelLeg[];
+  /** The lead's `package.json` version, which members are compared against. */
+  readonly current: string;
+  /** The build the lead answers the crew with. Absent ⇒ not known, and read as a release. */
+  readonly build?: string;
+}): boolean {
+  if (!leadLevelsCrew(a.build)) return false;
+  return (
+    a.crew.some((member) => memberBehind(member, a.current)) ||
+    a.legs.some((leg) => legStillFailed(leg, a.crew, a.current))
+  );
 }
 
 function peersNeedLevelling(state: UpdateStartState): boolean {
-  return crewNeedsLevelling(state.crew ?? [], state.peers ?? [], state.current);
+  return crewNeedsLevelling({ crew: state.crew ?? [], legs: state.peers ?? [], current: state.current, build: state.build });
 }
 
 // ── The handoff ──────────────────────────────────────────────────────────────
@@ -1165,7 +1253,8 @@ function peersNeedLevelling(state: UpdateStartState): boolean {
  * least leaves the process group where there is no user manager; a bare spawn is the last resort on
  * a host with neither. That ladder is deliberately the same three tiers as `cli/update-run.ts`'s
  * `launchPlan`, for the same reasons written there — it is restated rather than imported because
- * nothing in `bridge/` may import from `cli/`.
+ * nothing in `bridge/` may import from `cli/`. The `--setenv=` arguments are NOT restated: both tiers
+ * call {@link runnerSetenvArgs} in `bridge/update.ts`, because the copy the handoff lacked was #754.
  *
  * **`detach` is the spawn's own `setsid()`, and it is on for every tier but `systemd-run`** (#213).
  * macOS has neither `systemd-run` nor a `setsid` binary, so the bare tier used to leave the runner in
@@ -1177,6 +1266,15 @@ function peersNeedLevelling(state: UpdateStartState): boolean {
 export interface UpdateStartPlan {
   readonly command: string[];
   readonly detach: boolean;
+  /**
+   * Session variables the LAUNCHER must layer over this process's environment for the CLIENT it
+   * spawns. The `systemd-run` tier is the only one with a client that talks to the bus, and this is
+   * set only when the manager was reachable through the derived session dir rather than the
+   * environment this process inherited (`bridge/systemd-user.ts`): without them the client cannot
+   * find the bus the probe just reached, and the update dies before a unit exists. `--setenv` is
+   * for the UNIT; the client is not a unit.
+   */
+  readonly env?: Readonly<Record<string, string>>;
 }
 
 export function updateStartCommand(a: {
@@ -1204,13 +1302,26 @@ export function updateStartCommand(a: {
    */
   readonly mirror?: string | null;
   /**
-   * The bridge's own environment. The systemd-run tier forwards the {@link RUNNER_ENV_KEYS} that are
-   * set in it, one `--setenv=` each, for the same reason the mirror is forwarded: the transient unit
+   * The bridge's own environment. The systemd-run tier forwards the runner keys that are set in it,
+   * one `--setenv=` each ({@link runnerSetenvArgs}), for the same reason the mirror is forwarded: the transient unit
    * has a bare environment, and without `COLLIE_INSTANCE`, `COLLIE_MUX` and `COLLIE_CONFIG_DIR` the
    * CLI there resolves the DEFAULT instance and updates and restarts the wrong service (seen
    * 2026-10-28: the Update tap on `next` took `collie.service`). The other tiers inherit it.
    */
   readonly env?: Readonly<Record<string, string | undefined>>;
+  /**
+   * The config folder this bridge uses (`cfg.configDir`), handed to the runner of the systemd-run tier
+   * as `HERDR_PLUGIN_CONFIG_DIR` ({@link runnerSetenvArgs}). `_exec-bridge` sets that variable from the
+   * folder the CLI resolved, so a bridge's environment holds it under every launcher; it is passed as an
+   * input all the same, because the CLI's own hop has no such variable to forward. `null` hands none.
+   */
+  readonly configDir: string | null;
+  /**
+   * The session variables the probe derived when only the derived default reached the manager
+   * (`bridge/systemd-user.ts`). Carried onto the plan for the launcher to give the `systemd-run`
+   * CLIENT — {@link env} above is what the transient UNIT gets, and the client is not a unit.
+   */
+  readonly envAdd?: Readonly<Record<string, string>> | null;
   /**
    * The phone's rollback (M60 spec 01): `update --rollback --run-id <id>`, which the CLI hands to the
    * same detached runner as a run with `action: "rollback"`. `major` and `toTag` mean nothing to it
@@ -1232,19 +1343,49 @@ export function updateStartCommand(a: {
   if (a.rollback !== true && a.line !== undefined && a.line !== null) verb.push("--line", a.line);
   if (a.runId !== undefined && a.runId !== null) verb.push("--run-id", a.runId);
   if (a.platform === "linux" && a.hasSystemdRun) {
-    const setenv: string[] = [];
-    for (const key of RUNNER_ENV_KEYS) {
-      const value = a.env?.[key];
-      if (value !== undefined && value !== "") setenv.push(`--setenv=${key}=${value}`);
-    }
-    if (a.mirror !== undefined && a.mirror !== null) setenv.push(`--setenv=${UPDATE_MIRROR_ENV}=${a.mirror}`);
-    return {
+    const setenv = runnerSetenvArgs({ env: a.env ?? {}, configDir: a.configDir, mirror: a.mirror ?? null });
+    const plan: UpdateStartPlan = {
       command: ["systemd-run", "--user", "--collect", "--unit", `collie-api-update-${a.stamp}`, ...setenv, a.binary, ...verb],
       detach: false,
     };
+    return a.envAdd === undefined || a.envAdd === null ? plan : { ...plan, env: a.envAdd };
   }
   if (a.hasSetsid) return { command: ["setsid", a.binary, ...verb], detach: true };
   return { command: [a.binary, ...verb], detach: true };
+}
+
+/**
+ * What one start of the detached updater answered. `refusal` is set when the bridge decided not to
+ * start anything at all, and names the code the route answers with in place of `update.start_failed`.
+ */
+export type UpdateStartResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly reason: string; readonly refusal?: "update.manager_unreachable" };
+
+/**
+ * Whether the bridge must refuse to start the update, before anything is spawned or written.
+ *
+ * THE `setsid` TIER IS SAFE ONLY OUTSIDE THE BRIDGE'S OWN SERVICE (1.28.1 rehearsal, case d-B). A
+ * child keeps its parent's cgroup, so a `setsid collie update` spawned by a bridge that runs as its
+ * systemd unit is a member of that unit, and the restart it was spawned for stops it along with the
+ * service: on a checkout that updates in place the service was left inactive (dead), with nothing to
+ * start it again. Only `systemd-run` puts the runner in a unit of its own. So a SUPERVISED bridge with
+ * no reachable manager (`hasSystemdRun` false: no binary, or a probe that failed twice, the second
+ * time with the patient limit) starts nothing and says why; the operator's shell is outside the
+ * service and can run the same update.
+ *
+ * An UNSUPERVISED bridge keeps the fallback (`updateStartCommand`'s `setsid` and bare tiers): a host
+ * with no user manager at all, a bridge started from a shell, tmux or a Herdr plugin. Its restart
+ * does not stop the cgroup the runner is in. `supervised` is `insideOwnUnit` in
+ * `bridge/systemd-user.ts`, which only Linux can answer; every other platform reads false.
+ */
+export function updateLaunchRefusal(a: {
+  readonly platform: string;
+  readonly hasSystemdRun: boolean;
+  readonly supervised: boolean;
+}): "update.manager_unreachable" | null {
+  if (a.platform !== "linux" || !a.supervised) return null;
+  return a.hasSystemdRun ? null : "update.manager_unreachable";
 }
 
 /**
@@ -1259,6 +1400,12 @@ export interface UpdateRunnerSpawnOptions {
   readonly stdout: "ignore" | number;
   readonly stderr: "ignore" | number;
   readonly detached: boolean;
+  /**
+   * Variables to layer over this process's environment for the child. Present only on the
+   * `systemd-run` tier when the launcher must carry the derived session dir to the client
+   * ({@link UpdateStartPlan.env}); every other tier inherits the process environment unchanged.
+   */
+  readonly env?: Readonly<Record<string, string>>;
 }
 
 /** `<state dir>/update-runner.log`: the detached runner's own two streams, for one launch (#283). */
@@ -1326,13 +1473,14 @@ export function launchUpdateRunner(
 ): { ok: true } | { ok: false; reason: string } {
   const out = a.log?.fd ?? "ignore";
   try {
-    const child = a.spawn(plan.command, {
+    const options = {
       cwd: a.cwd,
       stdin: "ignore",
       stdout: out,
       stderr: out,
       detached: plan.detach,
-    });
+    } satisfies UpdateRunnerSpawnOptions;
+    const child = a.spawn(plan.command, plan.env === undefined ? options : { ...options, env: plan.env });
     child.unref();
     return { ok: true };
   } catch (err) {
@@ -1342,4 +1490,27 @@ export function launchUpdateRunner(
     // open for nothing.
     a.log?.close();
   }
+}
+
+/** How often {@link awaitStartedRun} reads the record. */
+const STARTED_RUN_POLL_MS = 100;
+
+/**
+ * The record of the run a start began (`runId`), once it is on disk, or null when it is not there
+ * within `waitMs` (one read at least). The start's 202 names it so the screen follows that run: a heal
+ * (the files current, the bridge restarted onto them) writes its record at once and is often done
+ * before the screen's first poll (round 6 of the update scope fix, R4).
+ */
+export async function awaitStartedRun(
+  read: () => UpdateRun | null,
+  runId: string,
+  o: { readonly waitMs: number; readonly sleep: (ms: number) => Promise<void> },
+): Promise<UpdateRun | null> {
+  const tries = Math.max(1, Math.ceil(o.waitMs / STARTED_RUN_POLL_MS) + 1);
+  for (let i = 0; i < tries; i++) {
+    const run = read();
+    if (run !== null && run.runId === runId) return run;
+    if (i + 1 < tries) await o.sleep(STARTED_RUN_POLL_MS);
+  }
+  return null;
 }

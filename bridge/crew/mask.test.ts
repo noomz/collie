@@ -4,7 +4,7 @@
 // Placeholders only: the fake key is built at run time, so no key shape sits in this file.
 import { describe, expect, test } from "bun:test";
 
-import { maskChatBody, maskDiff, maskFileBody, maskHistoryPage, maskPaneRead, maskSnapshotTitles, maskTodoList } from "../answer-mask.ts";
+import { maskChatBody, maskDiff, maskFileBody, maskHistoryPage, maskPaneRead, maskPinsAnswer, maskSnapshotTitles, maskTodoList } from "../answer-mask.ts";
 import type { ChatWindowBody } from "../journal/live.ts";
 import type { TranscriptEntry } from "../journal/types.ts";
 import type { ChangeDiff, FileReadAnswer, PaneReadResponse } from "../types.ts";
@@ -228,6 +228,39 @@ describe("an answer a 1.18 member already masked comes back byte for byte", () =
   });
 });
 
+describe("a member's pins reach the phone masked through the lead (M90)", () => {
+  const pin = { id: "p1", itemId: "toolu_01", kind: "tool", text: `echoed ${key}`, tool: { name: "Bash", input: `export OPENAI_API_KEY=${key}` }, pinnedAt: 1 };
+  const list = { pins: [pin, { ...pin, id: "p2", kind: "reply", text: "plain", tool: undefined }] };
+
+  test("the list and the one pin are masked by the function the member's own route uses", async () => {
+    const res = await viaLead("/api/pane/w1:p1/pins", member(JSON.stringify(list)).transport);
+    const out = await res.text();
+    expect(out).not.toContain(key);
+    expect(out).toBe(JSON.stringify(maskPinsAnswer(list)));
+    expect(maskForwardedAnswer("pins", JSON.stringify({ pin }))).toBe(JSON.stringify(maskPinsAnswer({ pin })));
+  });
+
+  test("a list row carries its words as an excerpt and an anchor, and both are masked", async () => {
+    const row = { id: "p1", itemId: "u1:0", kind: "user", excerpt: `the key is ${key}`, textLength: 400, anchor: `the key is ${key}`, pinnedAt: 1 };
+    const out = await (await viaLead("/api/pane/w1:p1/pins", member(JSON.stringify({ pins: [row] })).transport)).text();
+    expect(out).not.toContain(key);
+    expect(out).toBe(JSON.stringify(maskPinsAnswer({ pins: [row] })));
+    expect(out).toContain('"textLength":400');
+  });
+
+  test("an answer a member already masked comes back byte for byte", () => {
+    const done = JSON.stringify(maskPinsAnswer(list));
+    expect(maskForwardedAnswer("pins", done)).toBe(done);
+  });
+
+  test("a body that is not a pins answer is refused, never passed on raw", async () => {
+    expect(maskForwardedAnswer("pins", JSON.stringify({ pins: [{ id: "p1" }] }))).toBeNull();
+    expect(maskForwardedAnswer("pins", JSON.stringify({ pins: "x" }))).toBeNull();
+    expect(maskForwardedAnswer("pins", JSON.stringify({ pins: [{ id: "p1", excerpt: "x", anchor: 7 }] }))).toBeNull();
+    expect(maskForwardedAnswer("pins", "not json")).toBeNull();
+  });
+});
+
 describe("a picture, a blob and every other route pass untouched and unread", () => {
   // A picture's bytes can hold anything, a key-shaped run included; they are not text and are never read.
   const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, ...new TextEncoder().encode(key)]);
@@ -308,6 +341,18 @@ describe("the merged snapshot's titles", () => {
   });
 });
 
+describe("the agent's own session title", () => {
+  test("is masked like a program-set title; the person's own name in the harness is not", () => {
+    const snap = {
+      agents: [{ paneId: "w1:p1", agentTitle: `Rotate ${key}`, sessionName: `mine ${key}` }],
+      shellPanes: [],
+    };
+    const out = maskSnapshotTitles(snap);
+    expect(out.agents[0]!.agentTitle).toBe(`Rotate ${masked}`);
+    expect(out.agents[0]!.sessionName).toBe(`mine ${key}`);
+  });
+});
+
 describe("a pane's todo list", () => {
   test("maskTodoList masks the words and leaves the id and the status", () => {
     const todos = [
@@ -382,5 +427,38 @@ describe("a masked answer's tag names the mask's version", () => {
     });
     expect(seen.headers.get("if-none-match")).toBe(ETAG);
     expect(res.headers.get("etag")).toBe(ETAG);
+  });
+});
+
+describe("a member's copy (ADR 0206)", () => {
+  const secret = `sk-or-v1-${"0123456789abcdef".repeat(4)}`;
+
+  test("the route is a text answer, and the lead cleans and masks its text again", () => {
+    expect(textAnswerOf("pane/w1:p1/clipboard")).toBe("clipboard");
+    const out = maskForwardedAnswer("clipboard", JSON.stringify({ text: `a\u001b[31mb\tc\nkey ${secret}` }));
+    expect(out).not.toBeNull();
+    expect(out!.startsWith(JSON.stringify("ab\tc\nkey ").slice(0, -1).replace(/^"/, '{"text":"'))).toBe(true);
+    expect(out).not.toContain(secret);
+  });
+
+  test("any other shape is refused", () => {
+    expect(maskForwardedAnswer("clipboard", JSON.stringify({ text: 1 }))).toBeNull();
+    expect(maskForwardedAnswer("clipboard", JSON.stringify({ text: "x", extra: "y" }))).toBeNull();
+    expect(maskForwardedAnswer("clipboard", JSON.stringify({ text: "x", lines: "2" }))).toBeNull();
+    expect(maskForwardedAnswer("clipboard", JSON.stringify({ text: "x", lines: 1, masked: false }))).toBeNull();
+    expect(maskForwardedAnswer("clipboard", "not json")).toBeNull();
+  });
+
+  test("the lead passes the same { text, lines, masked? } its own route answers, and reads an older member's { text } the same way", () => {
+    // This member's answer: the lead counts the lines again over the text it sends.
+    expect(JSON.parse(maskForwardedAnswer("clipboard", JSON.stringify({ text: "a\nb", lines: 99 }))!)).toEqual({ text: "a\nb", lines: 2 });
+    // The member masked: the mark stays, even when the lead's mask finds nothing more.
+    expect(JSON.parse(maskForwardedAnswer("clipboard", JSON.stringify({ text: "key [redacted]", lines: 1, masked: true }))!)).toEqual({ text: "key [redacted]", lines: 1, masked: true });
+    // An older member's answer: the lead's own mask marks it, and its final line break goes.
+    const older = JSON.parse(maskForwardedAnswer("clipboard", JSON.stringify({ text: `one\nkey ${secret}\n` }))!);
+    expect(older.lines).toBe(2);
+    expect(older.masked).toBe(true);
+    expect(older.text).not.toContain(secret);
+    expect(JSON.parse(maskForwardedAnswer("clipboard", JSON.stringify({ text: "plain" }))!)).toEqual({ text: "plain", lines: 1 });
   });
 });

@@ -17,6 +17,9 @@ import { askOf, frameImageKey } from "../../web/src/lib/surface/surface.ts";
 import { parseAnsi } from "../../web/src/lib/ansi.ts";
 import { splitLines } from "../../web/src/lib/blocks.ts";
 import { rowText } from "../../web/src/lib/surface/frame.ts";
+import { hostFor } from "../host.ts";
+import { createPaneVersion } from "../pane-binary.ts";
+import { VersionCache } from "./binary-version.ts";
 import { SurfaceLedger } from "./counters.ts";
 import { DISAGREE_REPEAT_MS, DISAGREE_TAG, SurfaceShadow, freeOnOldAxis, maskSurface, surfaceRouteBody } from "./shadow.ts";
 
@@ -28,8 +31,10 @@ const PERMISSION = "claude-lab--permission-bash--w82.txt";
 /** The /usage panel over a live box: a strong cue no reader lifts. (The rating survey stood here until
  *  2026-10-19, when it became a notice, ADR 0109.) */
 const PANEL = "claude--v2301-usage-panel-over-box--w82.txt";
-/** A dialog fixture whose screen still shows a live box: the Surface sees no modal, the old reader a block. */
-const AGENTS = "claude-lab--agents-screen--w82.txt";
+/** A live box under a statusline that prints numbered rows: the Surface reads it free, the old reader a block
+ *  (ADR 0048 step 4). Claude Code's agents screen stood here until 2026-12-01, when the Surface began to read a
+ *  box with another screen's row under it (`otherScreens`) as unreadable. */
+const DISAGREES = "claude-lab--statusline-numbered-rows--w82.txt";
 /** The harness id the fixtures were captured under; the profile is picked by it. Test files are
  *  outside the surface code's name ban (no-harness-names.test.ts). */
 const HARNESS = "claude";
@@ -98,6 +103,19 @@ describe("surface shadow", () => {
     expect(r.shadow.canStopOf("w1:p1")).toBe(true);
     expect(r.shadow.canStopOf("w1:p2")).toBe(false); // no profile
     expect(r.shadow.canStopOf("w1:p9")).toBe(false); // unknown pane
+  });
+
+  test("names a file mention only for a pane read under a profile with a mention block (ADR 0203, 0208)", async () => {
+    const r = rig("18.6.1");
+    r.mux.set("w1:p1", "omp--v18-6-1-stop-returned--w119.txt", 3);
+    r.mux.set("w1:p2", IDLE, 7);
+    r.mux.set("w1:p3", IDLE, 7);
+    expect(r.shadow.mentionOf("w1:p1")).toBeNull(); // not read yet
+    await r.shadow.observe([agent("w1:p1", "omp"), agent("w1:p2"), agent("w1:p3", "no-such-harness")]);
+    expect(r.shadow.mentionOf("w1:p1")).toMatchObject({ lead: "@", quote: null, end: "submit" });
+    expect(r.shadow.mentionOf("w1:p2")).toMatchObject({ lead: "@", quote: "double", end: "space" }); // Claude Code (ADR 0208)
+    expect(r.shadow.mentionOf("w1:p3")).toBeNull(); // no profile
+    expect(r.shadow.mentionOf("w1:p9")).toBeNull(); // unknown pane
   });
 
   test("answers the newest read's input box, when it was read and its turn, for queued sends (ADR 0122)", async () => {
@@ -181,7 +199,7 @@ describe("surface shadow", () => {
 
   test("a disagreement writes one journal line with the verdicts and a cluster hash, never the rows", async () => {
     const r = rig();
-    r.mux.set("w1:p1", AGENTS, 11);
+    r.mux.set("w1:p1", DISAGREES, 11);
     await r.shadow.observe([agent("w1:p1")]);
     expect(r.lines).toHaveLength(1);
     const line = r.lines[0]!;
@@ -194,7 +212,7 @@ describe("surface shadow", () => {
     expect(line).toMatch(/reason=\S+/);
     expect(line).toMatch(/cluster=[0-9a-f]{14}\b/);
     // No screen text reaches the journal: no word of the fixture's rows is in the line.
-    const words = new Set(screen(AGENTS).split(/[^A-Za-z]+/).filter((w) => w.length >= 5));
+    const words = new Set(screen(DISAGREES).split(/[^A-Za-z]+/).filter((w) => w.length >= 5));
     const ours = new Set(["surface", "shadow", "disagree", "draft", "empty", HARNESS]);
     expect([...words].filter((word) => line.includes(word) && !ours.has(word.toLowerCase()))).toEqual([]);
     expect(r.shadow.report().counters[`${HARNESS}@2.1.296`]!.disagreements).toBe(1);
@@ -204,16 +222,95 @@ describe("surface shadow", () => {
     const lines: string[] = [];
     const mux = new FakeMux();
     const shadow = new SurfaceShadow({ mux, pollMs: 1000, log: (line) => lines.push(line), now: () => 1_000_000, version: async () => "2.1.296", compare: false });
-    mux.set("w1:p1", AGENTS, 11);
+    mux.set("w1:p1", DISAGREES, 11);
     await shadow.observe([agent("w1:p1")]);
     expect(lines).toEqual([]);
     expect(shadow.report().counters[`${HARNESS}@2.1.296`]).toMatchObject({ observed: 1, disagreements: 0 });
     expect(shadow.surfaceOf("w1:p1")).toBeDefined();
   });
 
+  test("cachedVersion answers the version cache and never starts a binary read (1.27.4)", async () => {
+    let reads = 0;
+    let found: string | null = "2.1.296";
+    const mux = new FakeMux();
+    const shadow = new SurfaceShadow({ mux, pollMs: 1000, log: () => {}, now: () => 1_000_000, compare: false, version: async () => {
+      reads++;
+      return found;
+    } });
+    expect(shadow.cachedVersion("w1:p1", HARNESS)).toBeNull();
+    expect(reads).toBe(0);
+    mux.set("w1:p1", DISAGREES, 11);
+    await shadow.observe([agent("w1:p1")]);
+    expect(reads).toBe(1);
+    expect(shadow.cachedVersion("w1:p1", HARNESS)).toBe("2.1.296");
+    expect(reads).toBe(1);
+    // An agent with no profile has no version.
+    expect(shadow.cachedVersion("w1:p1", "no-such-agent")).toBeNull();
+    // A binary read that found no version reads as null, never "unread".
+    found = null;
+    const unread = new SurfaceShadow({ mux, pollMs: 1000, log: () => {}, now: () => 1_000_000, compare: false, version: async () => found });
+    await unread.observe([agent("w1:p1")]);
+    expect(unread.cachedVersion("w1:p1", HARNESS)).toBeNull();
+  });
+
+  test("the version read is told which pane it is for, so a binary off the login PATH is still found (N9)", async () => {
+    // The send path reads the pane's own program (bridge/pane-binary.ts). A binary the login PATH does
+    // not hold answers only that read: a reader that is never told the pane finds no version, and every
+    // trouble row and report from a pane with no send named the agent `@-`.
+    const asked: (string | undefined)[] = [];
+    const mux = new FakeMux();
+    const shadow = new SurfaceShadow({ mux, pollMs: 1000, log: () => {}, now: () => 1_000_000, compare: false, version: async (_profile, paneId) => {
+      asked.push(paneId);
+      return paneId === "w1:p1" ? "2.1.296" : null;
+    } });
+    mux.set("w1:p1", DISAGREES, 11);
+    await shadow.observe([agent("w1:p1")]);
+    expect(asked).toEqual(["w1:p1"]);
+    expect(shadow.cachedVersion("w1:p1", HARNESS)).toBe("2.1.296");
+    expect(shadow.counterKeyOf("w1:p1")).toMatchObject({ version: "2.1.296" });
+  });
+
+  test("two panes of one agent from two installs each keep their own version, one probe per file", async () => {
+    // The wiring of index.ts: the pane-aware reader over the send path's cache, which keys a read by the
+    // program file, its mtime and its size. The pane's foreground program is the only thing that differs.
+    const probes: string[] = [];
+    const cache = new VersionCache(
+      (_profile, pane) => {
+        probes.push(pane?.[0] ?? "PATH");
+        return Promise.resolve(pane?.[0] === "/nvm/bin/claude" ? "2.1.300" : pane?.[0] === "/usr/local/bin/claude" ? "2.1.301" : null);
+      },
+      () => 1_000_000,
+      4_000,
+      () => ({ mtimeMs: 1, size: 1 }),
+    );
+    const programOf = (paneId: string): string => (paneId === "w1:p1" ? "/nvm/bin/claude" : "/usr/local/bin/claude");
+    const binaries = new Map([...loadProfiles().values()].map((profile) => [profile.identity.binary.toLowerCase(), profile.id]));
+    const paneVersion = createPaneVersion({ versions: cache, binaries: () => binaries, host: hostFor("linux") });
+    const foreground = (paneId: string) => Promise.resolve({ ok: true as const, value: [{ argv: [programOf(paneId)] }] });
+    let clock = 1_000_000;
+    const mux = new FakeMux();
+    const shadow = new SurfaceShadow({ mux, pollMs: 1000, log: () => {}, now: () => clock, compare: false, version: async (profile, paneId) => (await paneVersion(profile, paneId, foreground)).version });
+    mux.set("w1:p1", DISAGREES, 11);
+    mux.set("w1:p2", DISAGREES, 11);
+    for (let round = 0; round < 3; round++) {
+      await shadow.observe([agent("w1:p1"), agent("w1:p2")]);
+      await shadow.observe([agent("w1:p2"), agent("w1:p1")]);
+      clock += 1_000;
+    }
+    expect(shadow.cachedVersion("w1:p1", HARNESS)).toBe("2.1.300");
+    expect(shadow.cachedVersion("w1:p2", HARNESS)).toBe("2.1.301");
+    expect(shadow.counterKeyOf("w1:p1")).toMatchObject({ version: "2.1.300" });
+    expect(shadow.counterKeyOf("w1:p2")).toMatchObject({ version: "2.1.301" });
+    expect(probes.toSorted()).toEqual(["/nvm/bin/claude", "/usr/local/bin/claude"]);
+    // A pane that closed takes its version with it.
+    await shadow.observe([agent("w1:p2")]);
+    expect(shadow.cachedVersion("w1:p1", HARNESS)).toBeNull();
+    expect(shadow.cachedVersion("w1:p2", HARNESS)).toBe("2.1.301");
+  });
+
   test("the same revision is counted and logged once, however many polls see it", async () => {
     const r = rig();
-    r.mux.set("w1:p1", AGENTS, 11);
+    r.mux.set("w1:p1", DISAGREES, 11);
     for (let i = 0; i < 5; i++) {
       await r.shadow.observe([agent("w1:p1")]);
       r.tick(1000);
@@ -238,14 +335,14 @@ describe("surface shadow", () => {
   test("one class repeats on a pane at most once a minute; the counters count every read", async () => {
     const r = rig();
     for (let rev = 1; rev <= 4; rev++) {
-      r.mux.set("w1:p1", AGENTS, rev);
+      r.mux.set("w1:p1", DISAGREES, rev);
       await r.shadow.observe([agent("w1:p1")]);
       r.tick(1000);
     }
     expect(r.lines).toHaveLength(1);
     expect(r.shadow.report().counters[`${HARNESS}@2.1.296`]!.disagreements).toBe(4);
     r.tick(DISAGREE_REPEAT_MS);
-    r.mux.set("w1:p1", AGENTS, 5);
+    r.mux.set("w1:p1", DISAGREES, 5);
     await r.shadow.observe([agent("w1:p1")]);
     expect(r.lines).toHaveLength(2);
   });
@@ -290,15 +387,21 @@ describe("surface shadow", () => {
     expect(r.versionReads()).toBe(0);
   });
 
-  test("reads the version once per profile and forgets panes that are gone", async () => {
+  test("asks the version once per pane and forgets panes that are gone", async () => {
+    // Once per pane, not per profile: two panes may run two installs. The reader's own cache keys the
+    // probe by the program file, so one file is still probed once (the two-installs test above).
     const r = rig();
     r.mux.set("w1:p1", IDLE, 1);
     r.mux.set("w1:p3", IDLE, 1);
     await r.shadow.observe([agent("w1:p1"), agent("w1:p3")]);
-    expect(r.versionReads()).toBe(1);
+    expect(r.versionReads()).toBe(2);
+    await r.shadow.observe([agent("w1:p1"), agent("w1:p3")]);
+    expect(r.versionReads()).toBe(2);
     await r.shadow.observe([agent("w1:p1")]);
     expect(r.shadow.surfaceOf("w1:p3")).toBeUndefined();
     expect(r.shadow.report().panes.map((p) => p.pane)).toEqual(["w1:p1"]);
+    await r.shadow.observe([agent("w1:p1"), agent("w1:p3")]);
+    expect(r.versionReads()).toBe(3);
   });
 
   test("never throws when a read rejects", async () => {
@@ -524,5 +627,121 @@ describe("canSteer (M69)", () => {
     expect(paneCanSteer({ surface: yes }, "w1:p1")).toBe(false);
     expect(paneCanSteer({ send: {}, surface: { canSteer: () => false } }, "w1:p1")).toBe(false);
     expect(paneCanSteer({ send: {} }, "w1:p1")).toBe(false);
+  });
+});
+
+describe("surface shadow: a suggestion a probe proved (issue 854)", () => {
+  const DARK = "omp--v18-22-0-suggestion-dark--w120.txt";
+  const LIGHT = "omp--v18-22-0-suggestion-light--w120.txt";
+  const UNDER_TYPED = "omp--v18-22-0-suggestion-under-typed-dark--w120.txt";
+  const DIM_DARK = "rgb(95,102,115)";
+  const SURFACE = join(import.meta.dir, "..", "..", "web", "src", "fixtures", "surface");
+  const capture = (name: string): string => readFileSync(join(SURFACE, name), "utf8");
+  const show = (r: ReturnType<typeof rig>, name: string, revision: number): void => void r.mux.screens.set("w1:p1", { text: capture(name), revision });
+
+  test("the box reads empty while it shows the proven words in the proven colour, and the mark goes at the first other box", async () => {
+    const r = rig("18.22.0");
+    show(r, DARK, 3);
+    await r.shadow.observe([agent("w1:p1", "omp")]);
+    expect(r.shadow.surfaceOf("w1:p1")).toMatchObject({ composer: "draft" });
+    expect(r.shadow.boxOf("w1:p1")?.box).toBe("Mountains.");
+    r.shadow.markSuggestion("w1:p1", { text: "Mountains.", ink: DIM_DARK });
+    expect(r.shadow.surfaceOf("w1:p1")).toMatchObject({ composer: "empty" });
+    expect(r.shadow.boxOf("w1:p1")?.box).toBe("");
+    r.tick(1000);
+    show(r, DARK, 4);
+    await r.shadow.observe([agent("w1:p1", "omp")]);
+    expect(r.shadow.surfaceOf("w1:p1")).toMatchObject({ composer: "empty" });
+    // A typed head before the same words: a real draft, and the mark goes for good.
+    r.tick(1000);
+    show(r, UNDER_TYPED, 5);
+    await r.shadow.observe([agent("w1:p1", "omp")]);
+    expect(r.shadow.surfaceOf("w1:p1")).toMatchObject({ composer: "draft" });
+    r.tick(1000);
+    show(r, DARK, 6);
+    await r.shadow.observe([agent("w1:p1", "omp")]);
+    expect(r.shadow.surfaceOf("w1:p1")).toMatchObject({ composer: "draft" });
+  });
+
+  test("the same words in another colour are no proven suggestion", async () => {
+    const r = rig("18.22.0");
+    show(r, LIGHT, 3);
+    await r.shadow.observe([agent("w1:p1", "omp")]);
+    r.shadow.markSuggestion("w1:p1", { text: "Mountains.", ink: DIM_DARK });
+    expect(r.shadow.surfaceOf("w1:p1")).toMatchObject({ composer: "draft" });
+    expect(r.shadow.boxOf("w1:p1")?.box).toBe("Mountains.");
+  });
+
+  test("the words typed in the typed colour stay a draft", async () => {
+    const r = rig("18.22.0");
+    const typed = capture(DARK).replace("\u001b[38;2;95;102;115mMountains.", "\u001b[38;2;229;229;231mMountains.");
+    expect(typed).not.toBe(capture(DARK));
+    r.mux.screens.set("w1:p1", { text: typed, revision: 3 });
+    await r.shadow.observe([agent("w1:p1", "omp")]);
+    r.shadow.markSuggestion("w1:p1", { text: "Mountains.", ink: DIM_DARK });
+    expect(r.shadow.surfaceOf("w1:p1")).toMatchObject({ composer: "draft" });
+  });
+});
+
+// The harness's own prompt suggestion in an empty box rides on the pane (ADR 0200): the shadow's read of the
+// pane finds it, and no read is made for it.
+describe("ghostOf: the suggestion in an empty box", () => {
+  test("reads the grey suggestion of a real Claude screen, from the poll's own read", async () => {
+    const r = rig();
+    r.mux.set("w1:p1", "claude--ghost-suggestion.txt", 3);
+    r.mux.set("w1:p2", "claude--done.txt", 3);
+    r.mux.set("w1:p3", "claude--v2317-next-steps-suggestions-empty-box--w100.txt", 3);
+    expect(r.shadow.ghostOf("w1:p1")).toBeNull(); // not read yet
+    await r.shadow.observe([agent("w1:p1"), agent("w1:p2"), agent("w1:p3")]);
+    expect(r.shadow.ghostOf("w1:p1")).toBe("fix it");
+    expect(r.shadow.ghostOf("w1:p2")).toBe("cat hello.txt to verify");
+    expect(r.shadow.ghostOf("w1:p3")).toBe("Add unit tests for parse_csv_line covering quoted commas, doubled quotes, and empty fields.");
+    // One read per pane per poll, and nothing for the suggestion.
+    expect(r.mux.reads).toHaveLength(3);
+  });
+
+  test("a draft a person typed, an empty box and a pane that cannot be read give none", async () => {
+    const r = rig();
+    r.mux.set("w1:p1", "claude--ghost-typed-over.txt", 3);
+    r.mux.set("w1:p2", "claude--v2301-idle-after-turn--w100.txt", 3);
+    r.mux.set("w1:p3", PERMISSION, 3);
+    await r.shadow.observe([agent("w1:p1"), agent("w1:p2"), agent("w1:p3"), agent("w1:p4")]);
+    expect(r.shadow.ghostOf("w1:p1")).toBeNull();
+    expect(r.shadow.ghostOf("w1:p2")).toBeNull();
+    expect(r.shadow.ghostOf("w1:p3")).toBeNull();
+    expect(r.shadow.ghostOf("w1:p4")).toBeNull();
+  });
+
+  test("a harness whose profile names no free-text suggestion gives none", async () => {
+    const r = rig("2.1.296");
+    r.mux.set("w1:p1", "claude--ghost-suggestion.txt", 3);
+    await r.shadow.observe([agent("w1:p1", "no-such-harness")]);
+    expect(r.shadow.ghostOf("w1:p1")).toBeNull();
+  });
+
+  test("a suggestion a request proved (markSuggestion) is a ghost for a profile with no free-text rule, while the box shows it", async () => {
+    const r = rig("18.22.0");
+    const dark = readFileSync(join(import.meta.dir, "..", "..", "web", "src", "fixtures", "surface", "omp--v18-22-0-suggestion-dark--w120.txt"), "utf8");
+    r.mux.screens.set("w1:p1", { text: dark, revision: 3 });
+    await r.shadow.observe([agent("w1:p1", "omp")]);
+    expect(r.shadow.ghostOf("w1:p1")).toBeNull(); // not proven yet: the words are a draft
+    r.shadow.markSuggestion("w1:p1", { text: "Mountains.", ink: "rgb(95,102,115)" });
+    expect(r.shadow.ghostOf("w1:p1")).toBe("Mountains.");
+    // The same words typed in the typed colour are no longer the proven suggestion.
+    r.mux.screens.set("w1:p1", { text: dark.replace("\u001b[38;2;95;102;115mMountains.", "\u001b[38;2;229;229;231mMountains."), revision: 4 });
+    r.tick(1_000);
+    await r.shadow.observe([agent("w1:p1", "omp")]);
+    expect(r.shadow.ghostOf("w1:p1")).toBeNull();
+  });
+
+  test("a screen that goes away takes the suggestion with it", async () => {
+    const r = rig();
+    r.mux.set("w1:p1", "claude--ghost-suggestion.txt", 3);
+    await r.shadow.observe([agent("w1:p1")]);
+    expect(r.shadow.ghostOf("w1:p1")).toBe("fix it");
+    r.mux.set("w1:p1", PERMISSION, 4);
+    r.tick(1_000);
+    await r.shadow.observe([agent("w1:p1")]);
+    expect(r.shadow.ghostOf("w1:p1")).toBeNull();
   });
 });

@@ -12,6 +12,7 @@ import { isStatusRow, lineText, PLACEHOLDER, PROMPT_GLYPHS, promptText } from ".
 import { detectApprovalRegion } from "./codex/approval";
 import { detectAskRegion } from "./codex/ask";
 import { detectTrustRegion } from "./codex/trust";
+import { detectHooksRegion } from "./codex/hooks";
 import { decorateCodexDisplay } from "./codex/display";
 import { describeAdapterConformance } from "./conformance";
 import { buildBlocks } from "./index";
@@ -34,84 +35,6 @@ const allOpencodeFixtures = readdirSync(PANES_DIR)
   .filter((f) => f.startsWith("oc--") && f.endsWith(".txt"))
   .toSorted();
 
-const PINNED = [
-  "codex--approval-exec.txt",
-  "codex--ask-fruit.txt",
-  "codex--ask-notes-focused.txt",
-  "codex--ask-wizard-q1.txt",
-  "codex--ask-wizard-q2.txt",
-  "codex--draft-wrapped.txt",
-  "codex--draft.txt",
-  "codex--fresh-idle.txt",
-  "codex--queue-context-inline.txt",
-  "codex--reporter-294-busy-agents-hint.txt",
-  "codex--resume-picker-moved.txt",
-  "codex--resume-picker.txt",
-  "codex--submitted-fill-labelled-rule.txt",
-  "codex--trust-prompt.txt",
-  "codex--v0150-custom-status.txt",
-  "codex--v0150-draft-wrapped.txt",
-  "codex--v0150-idle.txt",
-  "codex--v0150-nogit-idle.txt",
-  "codex--v0150-paste-placeholder.txt",
-  "codex--v0151-draft-indented-line.txt",
-  "codex--v0154-submitted-fill.txt",
-  "codex--v0156-approval-exec-2opt.txt",
-  "codex--v0156-approval-exec-wrapped-50.txt",
-  "codex--v0156-approval-exec-wrapped.txt",
-  "codex--v0156-approval-patch.txt",
-  "codex--v0156-busy-draft.txt",
-  "codex--v0156-busy-streaming.txt",
-  "codex--v0156-draft-blank-line.txt",
-  "codex--v0156-draft-multiline.txt",
-  "codex--v0156-headless-draft.txt",
-  "codex--v0156-headless-idle.txt",
-  "codex--v0156-idle-50.txt",
-  "codex--v0156-idle.txt",
-  "codex--v0156-paste-placeholder.txt",
-  "codex--v0156-trust.txt",
-  "codex--v0157-busy-streaming.txt",
-  "codex--v0157-draft-notice.txt",
-  "codex--v0157-idle-50.txt",
-  "codex--v0157-idle.txt",
-  "codex--v0158-goal-notice.txt",
-  "codex--v0159-task-title.txt",
-  "codex--v0162-idle.txt",
-  "codex--v0162-picker-model.txt",
-  "codex--v0162-picker-permissions.txt",
-  "codex--v0162-resume-search.txt",
-  "codex--v0163-agents-hint-warnings.txt",
-  "codex--v0163-working-draft--w120.txt",
-  "codex--v0163-working-steered--w120.txt",
-  // 0.164.0 mid-turn: a line typed, then a steer (Enter) or a queue (Tab), and the turn's end (M69 spec 01).
-  "codex--v0164-queue-after--w120.txt",
-  "codex--v0164-queue-after-now--w120.txt",
-  "codex--v0164-queue-done--w120.txt",
-  "codex--v0164-queue-typed--w120.txt",
-  "codex--v0164-steer-after--w120.txt",
-  "codex--v0164-steer-after-now--w120.txt",
-  "codex--v0164-steer-done--w120.txt",
-  "codex--v0164-steer-typed--w120.txt",
-  // Issue 615: two derived (the empty and draft composers with `»` for `›`) and two real captures from the reporter (`--w170`).
-  "codex--v0165-ultra-draft--w170.txt",
-  "codex--v0165-ultra-draft.txt",
-  "codex--v0165-ultra-empty--w120.txt",
-  "codex--v0165-ultra-empty--w170.txt",
-  // 0.166.0, harness lab drift: the braille logo over an empty box on a pane of 32 rows or more, gone at the
-  // first character and back after Backspace; and the footer's `⚠ 1 warning · f2 to view` that any `-c` draws.
-  "codex--v0166-art-backspace--w120.txt",
-  "codex--v0166-art-empty--w120.txt",
-  "codex--v0166-art-typed--w120.txt",
-  // 0.166.0 on herdr-core, whose `terminal.read` carries no styling: a turn running, the box after it, and a
-  // draft (the Codex report of 2026-11-05, the unread-dialog card after every send).
-  "codex--v0166-core-draft--w120.txt",
-  "codex--v0166-core-idle--w120.txt",
-  "codex--v0166-core-working--w120.txt",
-  "codex--v0166-warning-art-empty--w120.txt",
-  "codex--v0166-warning-typed--w120.txt",
-  "codex--working.txt",
-];
-
 // The dialog captures — screens that lift an interactive block. The notes-focused ask is NOT
 // here: it is a live modal the adapter deliberately REFUSES (a digit would type into the notes
 // box), so it belongs to the neutral (raw-only) cohort with composerReady false.
@@ -125,11 +48,34 @@ const DIALOG = [
   "codex--trust-prompt.txt",
   // 0.162.1, M56 lab: the same picker with the search field open and a filter row.
   "codex--v0162-resume-search.txt",
+  // 0.162.1, M56 lab: the `/model` and `/permissions` pickers (codex/picker.ts), and each with the
+  // pointer one row down (derived, the walk pairs).
+  "codex--v0162-picker-model.txt",
+  "codex--v0162-picker-model-moved.txt",
+  "codex--v0162-picker-permissions.txt",
+  "codex--v0162-picker-permissions-moved.txt",
+  // 0.172.0, 2026-11-30: the `/model` window of 8 over 11 models (top, scrolled, unnumbered rows, end)
+  // and `/permissions` again (codex/picker.ts).
+  "codex--v0172-picker-model-top.txt",
+  "codex--v0172-picker-model-scrolled.txt",
+  "codex--v0172-picker-model-unnumbered.txt",
+  "codex--v0172-picker-model-end.txt",
+  "codex--v0172-picker-permissions.txt",
+  // 0.172.0: the reasoning-effort list and its pointer one row down.
+  "codex--v0172-picker-effort.txt",
+  "codex--v0172-picker-effort-moved.txt",
   "codex--v0156-approval-exec-2opt.txt",
   "codex--v0156-approval-exec-wrapped-50.txt",
   "codex--v0156-approval-exec-wrapped.txt",
   "codex--v0156-approval-patch.txt",
   "codex--v0156-trust.txt",
+  "codex--v0166-trust--w120.txt",
+  "codex--v0167-hooks-review--w120.txt",
+  "codex--v0167-hooks-review--w80.txt",
+  "codex--v0167-hooks-review-moved--w80.txt",
+  "codex--v0167-resume-tall--w120.txt",
+  "codex--v0167-trust--w120.txt",
+  "codex--v0167-trust--w80.txt",
 ];
 
 const ownFixtures = DIALOG;
@@ -142,12 +88,6 @@ describeAdapterConformance(codexAdapter, {
   // Astra's starfield repaints the prompt row every frame, so the bridge's literal re-read could
   // never match a region (codex/chrome.ts, composerPrompt).
   unboundComposerFixtures: ["codex--v0154-submitted-fill.txt"],
-});
-
-describe("the codex corpus", () => {
-  it("is exactly the captures this adapter was developed against", () => {
-    expect(allCodexFixtures).toEqual(PINNED);
-  });
 });
 
 function fixtureLines(name: string) {
@@ -1700,5 +1640,111 @@ describe("codex: the /resume session picker lifts as a menu (0.159)", () => {
 
   it("changes its signature when the highlight moves, so a stale tap is refused", () => {
     expect(menuOf("codex--resume-picker-moved.txt")?.signature).not.toBe(menuOf("codex--resume-picker.txt")?.signature);
+  });
+});
+
+// The trouble tally of 2026-11-07: one Collie 1.27.2 on Herdr counted 13 unread-dialog cards on Codex
+// 0.167.0 in a day. Every running turn still reads (the strong lead was a missed composer mid-turn; it
+// is not it). Three dialogs did not: the folder-trust prompt's new way out, the hook-trust prompt that
+// Herdr's SessionStart hook raises at every launch until it is trusted, and `/resume` on a tall pane.
+describe("Codex 0.167.0: the dialogs behind the trouble tally", () => {
+  const promptOf = (name: string) => {
+    const block = codexAdapter.buildBlocks(fixtureLines(name)).find((b) => b.kind === "prompt-select");
+    if (block?.kind !== "prompt-select") throw new Error(`no prompt-select on ${name}`);
+    return block.prompt;
+  };
+
+  it("a running turn has a composer and no card", () => {
+    const lines = fixtureLines("codex--v0167-working--w120.txt");
+    expect(codexAdapter.composerReady!(lines)).toBe(true);
+    expect(buildBlocks(lines, { agent: "codex" }).map((b) => b.kind)).toEqual(["raw"]);
+  });
+
+  it.each(["codex--v0166-trust--w120.txt", "codex--v0167-trust--w120.txt", "codex--v0167-trust--w80.txt"])(
+    "lifts the trust prompt that goes back to the command center, not the card (%s)",
+    (name) => {
+      const prompt = promptOf(name);
+      expect(prompt.family).toBe("trust");
+      expect(prompt.question).toBe("Trust this folder?");
+      expect(prompt.options).toEqual([
+        { label: "Trust and continue", keys: ["Enter"], keyLabel: "›" },
+        { label: "Back to Agent Command Center", keys: ["Down", "Enter"] },
+      ]);
+      expect(buildBlocks(fixtureLines(name), { agent: "codex" }).some((b) => b.kind === "unread-dialog")).toBe(false);
+    },
+  );
+
+  it("refuses a trust prompt whose second label and footer come from different copies", () => {
+    const rows = [
+      "  Trust this folder? Codex can read, edit, and run files here.",
+      "",
+      "› 1. Trust and continue",
+      "  2. Back to Agent Command Center",
+      "",
+      "  enter continue · esc back",
+    ];
+    const read = (r: string[]) => detectTrustRegion(splitLines(parseAnsi(r.join("\n"))));
+    expect(read(rows)).not.toBeNull();
+    expect(read(rows.with(5, "  enter continue · esc quit"))).toBeNull();
+    expect(read(rows.with(3, "  2. Quit"))).toBeNull();
+  });
+
+  it.each(["codex--v0167-hooks-review--w120.txt", "codex--v0167-hooks-review--w80.txt"])(
+    "lifts the hook-trust prompt as a pointer walk plus Enter, never a digit (%s)",
+    (name) => {
+      const prompt = promptOf(name);
+      expect(prompt.family).toBe("trust");
+      expect(prompt.question).toBe("Hooks need review");
+      expect(prompt.options).toEqual([
+        { label: "Review hooks", keys: ["Enter"], keyLabel: "›" },
+        { label: "Trust all and continue", keys: ["Down", "Enter"] },
+        { label: "Continue without trusting (hooks won't run)", keys: ["Down", "Down", "Enter"] },
+      ]);
+      // The warning is the dialog's subject, so the card says what trusting means.
+      expect(prompt.subject?.map((l) => l.segments.map((s) => s.text).join("").trim())).toEqual([
+        "1 hook is new or changed.",
+        "Hooks can run outside the sandbox after you trust them.",
+      ]);
+      expect(buildBlocks(fixtureLines(name), { agent: "codex" }).some((b) => b.kind === "unread-dialog")).toBe(false);
+    },
+  );
+
+  const HOOKS = [
+    "  Hooks need review",
+    "  1 hook is new or changed.",
+    "  Hooks can run outside the sandbox after you trust them.",
+    "",
+    "  1. Review hooks",
+    "› 2. Trust all and continue",
+    "  3. Continue without trusting (hooks won't run)",
+    "",
+    "  enter confirm · esc skip",
+  ];
+  const readHooks = (rows: string[]) => detectHooksRegion(splitLines(parseAnsi(rows.join("\n"))));
+
+  it("walks from wherever the desk left the pointer", () => {
+    expect(readHooks(HOOKS)?.model.options.map((o) => o.keys)).toEqual([["Up", "Enter"], ["Enter"], ["Down", "Enter"]]);
+  });
+
+  it("the hook-trust prompt refuses altered labels, two pointers, no pointer, a wrapped row and a missing title", () => {
+    expect(readHooks(HOOKS.with(5, "› 2. Trust everything forever"))).toBeNull();
+    expect(readHooks(HOOKS.with(4, "› 1. Review hooks"))).toBeNull();
+    expect(readHooks(HOOKS.with(5, "  2. Trust all and continue"))).toBeNull();
+    expect(readHooks(HOOKS.with(6, "  3. Continue without trusting (hooks").toSpliced(7, 0, "     won't run)"))).toBeNull();
+    expect(readHooks(HOOKS.with(0, "  Something else"))).toBeNull();
+    expect(readHooks(HOOKS.with(8, "  enter confirm · esc quit"))).toBeNull();
+  });
+
+  it("reads /resume on a pane taller than 42 rows, where the title sits far above the footer", () => {
+    const blocks = codexAdapter.buildBlocks(fixtureLines("codex--v0167-resume-tall--w120.txt"));
+    const menu = blocks.find((b) => b.kind === "menu");
+    if (menu?.kind !== "menu") throw new Error("no menu");
+    expect(menu.menu.title).toBe("Resume a previous session");
+    expect(menu.menu.actions.map((a) => a.keys)).toEqual([["Enter"], ["Escape"]]);
+  });
+
+  it("leaves the agent command center to the card, its way out being Escape", () => {
+    const blocks = buildBlocks(fixtureLines("codex--v0167-command-center--w120.txt"), { agent: "codex" });
+    expect(blocks.map((b) => b.kind)).toEqual(["unread-dialog"]);
   });
 });

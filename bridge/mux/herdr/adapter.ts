@@ -25,8 +25,10 @@
 import { meaningfulTabLabel, meaningfulTerminalTitle } from "../../activity.ts";
 import { isUnnamedTab } from "../../pane-name.ts";
 import type { DialMode } from "../../dial.ts";
+import { claudePaneSessions, type ClaudePaneSessions } from "../../journal/claude-pid-session.ts";
 import type { ForegroundProcess } from "../../journal/types.ts";
 import { declareCapabilities } from "../capabilities.ts";
+import { paneTreeOf } from "../pane-tree.ts";
 import { herdrMachineCandidates } from "./machine-list.ts";
 import { herdrBeaconMatcher } from "./markers.ts";
 import { herdrSessionSource } from "./sessions.ts";
@@ -37,13 +39,16 @@ import {
   muxGone,
   muxOk,
   muxRefused,
+  muxUnconfirmed,
   muxUnreachable,
+  muxUnsupported,
   requestedCwd,
   type MuxAck,
   type MuxAdapter,
   type MuxCreatedPane,
   type MuxGrid,
   type MuxGridRequest,
+  type MuxMoved,
   type MuxOutcome,
   type MuxPane,
   type MuxRefusalOutcome,
@@ -53,13 +58,17 @@ import {
   type MuxSpaceRequest,
   type MuxSubscription,
   type MuxTab,
+  type MuxSplitRequest,
   type MuxTabRequest,
   type MuxWatchOptions,
 } from "../types.ts";
 import {
   DEFAULT_TIMEOUT_MS,
   HerdrClient,
+  HerdrNoReply,
+  HerdrTimeout,
   paneAgentSession,
+  paneSuggestions,
   type CreatedShell,
   type HerdrRpc,
   type PaneRead,
@@ -114,6 +123,7 @@ const HERDR_CAPABILITIES = declareCapabilities({
     "closePane",
     "setFocus",
     "createTab",
+    "splitPane",
     "renameTab",
     "closeTab",
     "createSpace",
@@ -162,10 +172,55 @@ function reason<T>(err: T): string {
  */
 const GONE_CODES: readonly string[] = ["pane_not_found", "tab_not_found", "workspace_not_found"];
 
+/**
+ * What an error REPLY to `worktree.open` reads like once the client has folded it into an Error:
+ * `herdr worktree.open: <code>: <message>`. A timeout and a closed connection do not match, and
+ * those are the rejections that may have opened the folder anyway.
+ */
+const WORKTREE_OPEN_ANSWER = /^herdr worktree\.open: [a-z_]+: /;
+
 /** Which refusal an exception off the socket is: a dead pane/tab, or a multiplexer that did not answer. */
 function transportRefusal<T>(err: T): MuxRefusalOutcome {
   const detail = reason(err);
   return GONE_CODES.some((code) => detail.includes(code)) ? muxGone(detail) : muxUnreachable(detail);
+}
+
+/** The verbs {@link HerdrMux.splitPane} needs; a server that answers "unknown variant" for one cannot split. */
+const SPLIT_VERBS = ["pane.split", "pane.layout"] as const;
+
+/** A split Herdr could make but that would move what the person sees (M110 round 2). */
+const SPLIT_ZOOMED = "the tab is zoomed on one pane";
+
+/** A split whose new half would be no cell at all; Herdr makes it anyway (probed on 0.9.5). */
+const SPLIT_TOO_SMALL = "the pane is too small to split";
+
+/** The anchor's side must hold at least this many cells, so each half keeps one. */
+const MIN_SPLIT_CELLS = 2;
+
+/** What a Herdr that predates the split's verbs answers, in Collie's words. */
+const SPLIT_PREDATES = "this Herdr predates pane.split or pane.layout";
+
+/**
+ * The gap index of Herdr's `workspace.move` and `tab.move` for a move of `id` in front of `before` (or to the
+ * end for `null`): the index of `before` in the list as it is, counted before `id` is taken out. `null` when
+ * either is not in the list.
+ */
+export function gapIndex(ids: readonly string[], id: string, before: string | null): number | null {
+  if (!ids.includes(id)) return null;
+  if (before === null) return ids.length;
+  const at = ids.indexOf(before);
+  return at < 0 ? null : at;
+}
+
+/**
+ * The refusal for a failure of a CREATE call. A call Herdr did not answer, in time ({@link HerdrTimeout})
+ * or before it closed a connection that carried the request ({@link HerdrNoReply}), may still have made
+ * the tab or the workspace, so it is `unconfirmed` and not `unreachable`: the route looks in the snapshot
+ * before it says anything (bridge/create-confirm.ts).
+ */
+function createRefusal<T>(err: T): MuxRefusalOutcome {
+  if (err instanceof HerdrTimeout || err instanceof HerdrNoReply) return muxUnconfirmed(reason(err));
+  return transportRefusal(err);
 }
 
 export class HerdrMux implements MuxAdapter {
@@ -177,6 +232,14 @@ export class HerdrMux implements MuxAdapter {
   // method (see snapshot()), after which every read uses the legacy three-call path. Adapter state
   // rather than engine state: which methods a server has is a fact about this multiplexer.
   private supportsSessionSnapshot = true;
+
+  // `worktree.open` is the second such method: flipped off once a server answers that it does not know it.
+  private supportsWorktreeOpen = true;
+
+  // `pane.split` and `pane.layout` are the third: flipped off once a server answers that it does not know one.
+  private supportsSplit = true;
+  /** False once Herdr answered that it does not know `workspace.move` or `tab.move` (ADR 0202). */
+  private supportsMove = true;
 
   /** Per pane, the last `pane.get` scroll answer (in flight or settled) and when it stops standing. */
   private readonly scrollByPane = new Map<string, { until: number; scroll: Promise<NonNullable<WirePane["scroll"]> | null> }>();
@@ -192,6 +255,12 @@ export class HerdrMux implements MuxAdapter {
     private readonly client: HerdrRpc,
     private readonly sessions: () => readonly MuxSession[],
     private readonly now: () => number = Date.now,
+    /**
+     * Which conversation a Claude pane's own process names (journal/claude-pid-session.ts), for a pane
+     * whose Herdr id a child `claude -p` overwrote. Absent: Herdr's id stands, as in every test fake.
+     * The factory below wires the real one on Linux.
+     */
+    private readonly claudeSessions?: ClaudePaneSessions,
   ) {}
 
   /** Reachability for the connected/disconnected banner — one cheap list call. */
@@ -212,10 +281,30 @@ export class HerdrMux implements MuxAdapter {
     const spaceById = new Map(wire.workspaces.map((w) => [w.workspace_id, w]));
     const tabById = new Map(wire.tabs.map((t) => [t.tab_id, t]));
     return {
-      panes: wire.panes.map((p) => toMuxPane(p, spaceById, tabById)),
+      panes: await this.withOwnClaudeSessions(wire.panes.map((p) => toMuxPane(p, spaceById, tabById))),
       spaces: wire.workspaces.map((w) => toMuxSpace(w)),
       tabs: wire.tabs.map(toMuxTab),
     };
+  }
+
+  /**
+   * A Claude pane's session as its own process names it, where that differs from Herdr's id. Herdr keeps
+   * the last `SessionStart` reported for a pane, and a child `claude -p` started from the pane's agent
+   * reports into the parent's pane (journal/claude-pid-session.ts has the case and the checks). Every
+   * other pane, and every pane the check cannot prove, keeps Herdr's id untouched.
+   */
+  private async withOwnClaudeSessions(panes: MuxPane[]): Promise<MuxPane[]> {
+    const book = this.claudeSessions;
+    if (book === undefined) return panes;
+    book.retain(new Set(panes.map((pane) => pane.paneId)));
+    return Promise.all(
+      panes.map(async (pane) => {
+        const reported = pane.agentSession;
+        if (pane.agent !== "claude" || reported?.kind !== "id") return pane;
+        const own = await book.sessionOf(pane.paneId, reported.value);
+        return own === null ? pane : { ...pane, agentSession: { kind: "id", value: own } };
+      }),
+    );
   }
 
   /**
@@ -352,7 +441,7 @@ export class HerdrMux implements MuxAdapter {
   }
 
   async typeText(paneId: string, text: string): Promise<MuxAck> {
-    return this.attempt(() => this.client.sendPaneText(paneId, text));
+    return this.attemptWrite(paneId, () => this.client.sendPaneText(paneId, text));
   }
 
   /**
@@ -365,7 +454,7 @@ export class HerdrMux implements MuxAdapter {
   async pasteBlock(paneId: string, text: string): Promise<MuxAck> {
     const body = [...text].filter(pasteKeeps).join("");
     if (body.length === 0) return muxAck();
-    return this.attempt(() => this.client.sendPaneText(paneId, `${PASTE_START}${body}${PASTE_END}`));
+    return this.attemptWrite(paneId, () => this.client.sendPaneText(paneId, `${PASTE_START}${body}${PASTE_END}`));
   }
 
   /**
@@ -388,7 +477,16 @@ export class HerdrMux implements MuxAdapter {
       }
       translated.push(result.key);
     }
-    return this.attempt(() => this.client.sendPaneKeys(paneId, translated));
+    // Keys Herdr did not confirm, by a time-out or a closed connection, may still land: `unconfirmed`,
+    // never sent again (M100 spec 03).
+    try {
+      await this.client.sendPaneKeys(paneId, translated);
+      return muxAck();
+    } catch (err) {
+      if (err instanceof HerdrTimeout) return muxUnconfirmed(`Herdr did not confirm the keys on ${paneId} in time (${err.message}). They may still arrive, so they were not sent again.`);
+      if (err instanceof HerdrNoReply) return muxUnconfirmed(`Herdr closed the connection before it confirmed the keys on ${paneId} (${err.message}). They may have arrived, so they were not sent again.`);
+      return transportRefusal(err);
+    }
   }
 
   async renamePane(paneId: string, label: string | null): Promise<MuxAck> {
@@ -423,8 +521,59 @@ export class HerdrMux implements MuxAdapter {
       const created = await this.client.createTab(request.spaceId, opts);
       return muxOk(toCreatedPane(created));
     } catch (err) {
-      return transportRefusal(err);
+      return createRefusal(err);
     }
+  }
+
+  /**
+   * A new pane beside one pane: `pane.split` with `focus: false` and no ratio (client.ts). The space label comes
+   * back as the space id, as for {@link createTab}: the answer is the pane record, and the route reads the label
+   * off its snapshot. A gone anchor is `gone` (its `pane_not_found`), a lost answer `unconfirmed`.
+   *
+   * TWO REFUSALS HERDR DOES NOT MAKE ITSELF (M110 round 2). Probed on a scratch herdr 0.9.5 over its socket, no
+   * client attached: `pane.split` in a ZOOMED tab unzooms the tab, which moves what the person sees, and a
+   * `pane.zoom` back would move the focus to that tab when it is in the background. tmux keeps the zoom with
+   * `-Z`; Herdr has no such flag. And `pane.split` never refuses a small pane: from a pane 1 column wide it made
+   * one 0 columns wide. So `pane.layout` is read first, and a zoomed tab is `refused` ("the tab is zoomed on one
+   * pane"), and an anchor whose half would be no cell at all is `refused` too, as tmux's own "no space for a new
+   * pane" is. The read is a read: a time-out there made nothing, so it is never `unconfirmed`. A zoom the person
+   * toggles between the read and the split is not seen, a window of milliseconds.
+   *
+   * A Herdr that predates either verb answers `invalid_request` with "unknown variant": that is `unsupported`,
+   * so the caller gets `launch.place_unsupported` and never `pane.create_failed`, and the adapter stops dialing
+   * it, as {@link openAsWorktree} does for `worktree.open`. Collie names no oldest Herdr for Linux, and no build
+   * before 0.9.5 could be probed here, so this guard is kept rather than proven needed.
+   */
+  async splitPane(request: MuxSplitRequest): Promise<MuxOutcome<MuxCreatedPane>> {
+    if (!this.supportsSplit) return muxUnsupported("splitPane", SPLIT_PREDATES);
+    let layout: Awaited<ReturnType<HerdrRpc["paneLayout"]>>;
+    try {
+      layout = await this.client.paneLayout(request.paneId);
+    } catch (err) {
+      return this.splitPredates(err) ?? transportRefusal(err);
+    }
+    if (layout.zoomed) return muxRefused(SPLIT_ZOOMED);
+    const anchor = layout.panes.find((pane) => pane.paneId === request.paneId);
+    const side = request.direction === "right" ? anchor?.width : anchor?.height;
+    if (side !== undefined && side < MIN_SPLIT_CELLS) return muxRefused(SPLIT_TOO_SMALL);
+    const opts: Parameters<HerdrClient["splitPane"]>[2] = {};
+    const asked = requestedCwd(request.cwd);
+    if (asked !== undefined) opts.cwd = asked;
+    try {
+      const created = await this.client.splitPane(request.paneId, request.direction, opts);
+      return muxOk(toCreatedPane(created));
+    } catch (err) {
+      return this.splitPredates(err) ?? createRefusal(err);
+    }
+  }
+
+  /** `unsupported` when Herdr answered that it does not know a verb the split needs, and from then on; else `null`. */
+  private splitPredates<T>(err: T): MuxRefusalOutcome | null {
+    const detail = reason(err);
+    if (!SPLIT_VERBS.some((verb) => detail.includes(`unknown variant \`${verb}\``))) return null;
+    this.supportsSplit = false;
+    console.log("[mux] herdr predates pane.split or pane.layout — a start beside a pane is refused here");
+    return muxUnsupported("splitPane", SPLIT_PREDATES);
   }
 
   async renameTab(tabId: string, label: string): Promise<MuxAck> {
@@ -435,6 +584,59 @@ export class HerdrMux implements MuxAdapter {
     return this.attempt(() => this.client.closeTab(tabId));
   }
 
+  /**
+   * A space moved in Herdr's own list (ADR 0202), so Herdr's sidebar shows the new order too. The gap index
+   * `workspace.move` reads is worked out here from Herdr's own list, read just before, never from the
+   * bridge's: the two agree unless the person drags in Herdr in between, a window of milliseconds. A Herdr
+   * that predates the verb answers `unsupported`, and from then on, so the bridge keeps its own list.
+   */
+  async moveSpace(spaceId: string, beforeSpaceId: string | null): Promise<MuxOutcome<MuxMoved>> {
+    if (!this.supportsMove) return muxOk("keep");
+    let ids: string[];
+    try {
+      ids = (await this.client.listWorkspaces()).map((w) => w.workspace_id);
+    } catch (err) {
+      return transportRefusal(err);
+    }
+    const index = gapIndex(ids, spaceId, beforeSpaceId);
+    if (index === null) return muxGone(`no space ${spaceId}${beforeSpaceId === null ? "" : ` or ${beforeSpaceId}`} in Herdr's list`);
+    try {
+      await this.client.moveWorkspace(spaceId, index);
+      return muxOk("moved");
+    } catch (err) {
+      return this.movePredates(err, "workspace.move") ?? transportRefusal(err);
+    }
+  }
+
+  /** A tab moved inside its space in Herdr's own tab bar (ADR 0202), with the rules of {@link moveSpace}. */
+  async moveTab(tabId: string, beforeTabId: string | null): Promise<MuxOutcome<MuxMoved>> {
+    if (!this.supportsMove) return muxOk("keep");
+    let ids: string[];
+    try {
+      const tabs = await this.client.listTabs();
+      const space = tabs.find((t) => t.tab_id === tabId)?.workspace_id;
+      ids = tabs.filter((t) => t.workspace_id === space).map((t) => t.tab_id);
+    } catch (err) {
+      return transportRefusal(err);
+    }
+    const index = gapIndex(ids, tabId, beforeTabId);
+    if (index === null) return muxGone(`no tab ${tabId}${beforeTabId === null ? "" : ` or ${beforeTabId}`} in its space in Herdr`);
+    try {
+      await this.client.moveTab(tabId, index);
+      return muxOk("moved");
+    } catch (err) {
+      return this.movePredates(err, "tab.move") ?? transportRefusal(err);
+    }
+  }
+
+  /** `keep` when Herdr answered that it does not know a move verb, and from then on; else `null`. */
+  private movePredates<T>(err: T, verb: string): MuxOutcome<MuxMoved> | null {
+    if (!reason(err).includes(`unknown variant \`${verb}\``)) return null;
+    this.supportsMove = false;
+    console.log("[mux] herdr predates workspace.move or tab.move, so Collie keeps its own order for spaces and tabs");
+    return muxOk("keep");
+  }
+
   /** A new space with a fresh shell pane. Herdr returns the workspace record, so its label is real. */
   async createSpace(request: MuxSpaceRequest): Promise<MuxOutcome<MuxCreatedPane>> {
     // `cwd` is REQUIRED by herdr's own `workspace.create`, so there is no "leave it off" here. A
@@ -443,10 +645,48 @@ export class HerdrMux implements MuxAdapter {
     const opts: Parameters<HerdrClient["createWorkspace"]>[0] = { cwd: request.cwd };
     if (request.label !== undefined) opts.label = request.label;
     try {
+      const opened = await this.openAsWorktree(request, opts.label);
+      if (opened !== null) return muxOk(toCreatedPane(opened));
+    } catch (err) {
+      // Only an answer that REFUSED the open falls through (see openAsWorktree). A timeout or a
+      // dropped connection may have opened it, and a second space on the folder is worse than a
+      // refusal: the retry that follows asks again and Herdr answers `already_open`.
+      return createRefusal(err);
+    }
+    try {
       const created = await this.client.createWorkspace(opts);
       return muxOk(toCreatedPane(created));
     } catch (err) {
-      return transportRefusal(err);
+      return createRefusal(err);
+    }
+  }
+
+  /**
+   * Open the folder as a linked worktree, so Herdr files it under its repository (`worktree.open`).
+   *
+   * Answers the pane, or `null` for "open it the plain way": the request names no worktree, this
+   * server predates the method (learned once, then never asked again, like `session.snapshot`), or
+   * Herdr refused with an answer of its own (`worktree_not_found`, `not_git_worktree`, a trust
+   * refusal). A plain space is what Collie opened before this call existed, so a refusal costs the
+   * nesting and nothing else. A rejection that is not an answer (timeout, closed connection) is
+   * thrown: the open may have happened.
+   */
+  private async openAsWorktree(request: MuxSpaceRequest, label: string | undefined): Promise<CreatedShell | null> {
+    if (request.worktree === undefined || !this.supportsWorktreeOpen) return null;
+    const opts: Parameters<HerdrClient["openWorktree"]>[0] = { cwd: request.worktree.repoRoot, path: request.cwd };
+    if (label !== undefined) opts.label = label;
+    try {
+      return await this.client.openWorktree(opts);
+    } catch (err) {
+      const detail = reason(err);
+      if (detail.includes("unknown variant") && detail.includes("worktree.open")) {
+        this.supportsWorktreeOpen = false;
+        console.log("[mux] herdr predates worktree.open — worktrees open as plain spaces");
+        return null;
+      }
+      if (!WORKTREE_OPEN_ANSWER.test(detail)) throw err;
+      console.log(`[mux] herdr refused worktree.open, opening a plain space: ${detail}`);
+      return null;
     }
   }
 
@@ -481,6 +721,22 @@ export class HerdrMux implements MuxAdapter {
       },
       onDown: (why) => options.onDown(why),
     });
+  }
+
+  /**
+   * {@link attempt} for a text write. A write Herdr did not confirm, by a time-out or a closed connection
+   * that carried it, may still have reached the pane: it is `unconfirmed`, never `unreachable`, and the
+   * caller's next read decides (MuxRefusal).
+   */
+  private async attemptWrite(paneId: string, call: () => Promise<void>): Promise<MuxAck> {
+    try {
+      await call();
+      return muxAck();
+    } catch (err) {
+      if (err instanceof HerdrTimeout) return muxUnconfirmed(`Herdr did not confirm the text written to ${paneId} in time (${err.message}). It may still arrive, so it was not written again.`);
+      if (err instanceof HerdrNoReply) return muxUnconfirmed(`Herdr closed the connection before it confirmed the text written to ${paneId} (${err.message}). It may have arrived, so it was not written again.`);
+      return transportRefusal(err);
+    }
   }
 
   /** One RPC that answers nothing but "it happened", as the contract's ack-or-refusal. */
@@ -530,6 +786,8 @@ function toMuxPane(
     paneId: raw.pane_id,
     spaceId: raw.workspace_id,
     spaceLabel,
+    // A workspace Herdr lists with a label of its own is named; the id a missing record falls back to is not.
+    spaceNamed: space !== undefined && space.label.trim() !== "" && space.label !== raw.workspace_id,
     spaceNumber: space?.number ?? 0,
     tabId: raw.tab_id,
     // The program in front, else the launch folder: any non-empty string wins, as in herdr-core (layout.ts).
@@ -576,6 +834,12 @@ function toMuxPane(
   // Scrollback depth + viewport = what a `recent` read can yield. Omitted when the server predates
   // `scroll`, so an older Herdr reads as "unknown" rather than "zero".
   if (raw.scroll) pane.readableLines = raw.scroll.max_offset_from_bottom + raw.scroll.viewport_rows;
+  // The next prompts the agent suggested, from its pane's `suggestion_N` tokens. Omitted when none.
+  const suggestions = paneSuggestions(raw.tokens);
+  if (suggestions.length > 0) pane.suggestions = suggestions;
+  // Where an orchestrating agent placed this pane, off its `collie_*` pane tokens (bridge/mux/pane-tree.ts).
+  const tree = paneTreeOf(raw.tokens);
+  if (tree !== undefined) pane.tree = tree;
   pane.revision = raw.revision;
   return pane;
 }
@@ -624,13 +888,28 @@ function toMuxTab(raw: WireTab): MuxTab {
  * The factory is where a socket path becomes a client: `endpoint` is the Herdr socket, `timeoutMs`
  * the per-request budget, and the one adapter-private option is which local dialer opens it.
  */
+/**
+ * The pane's foreground pids over Herdr's `pane.process_info`, for the Claude session check: one socket
+ * round trip, made only when that check is due. A refusal or a throw is no read.
+ */
+function herdrForegroundPids(client: HerdrRpc): (paneId: string) => Promise<readonly number[] | undefined> {
+  return async (paneId) => {
+    try {
+      const info = await client.processInfo(paneId);
+      return (info.foreground_processes ?? []).flatMap((p) => (Number.isInteger(p.pid) && p.pid > 0 ? [p.pid] : []));
+    } catch {
+      return undefined;
+    }
+  };
+}
+
 export const herdrMuxFactory: MuxAdapterFactory = {
   mux: HERDR_MUX,
+  // `pane.process_info` reads the pane's whole foreground group at the call, not from a snapshot.
+  foregroundLive: true,
   create(target: MuxTarget) {
-    return new HerdrMux(
-      new HerdrClient(target.endpoint, target.timeoutMs || DEFAULT_TIMEOUT_MS, dialModeOf(target.options)),
-      herdrSessionSource(target.endpoint),
-    );
+    const client = new HerdrClient(target.endpoint, target.timeoutMs || DEFAULT_TIMEOUT_MS, dialModeOf(target.options));
+    return new HerdrMux(client, herdrSessionSource(target.endpoint), Date.now, claudePaneSessions(herdrForegroundPids(client)));
   },
   /**
    * Herdr's half of the beacon join (M56 spec 11). Herdr sees agents on its own, so the decorator

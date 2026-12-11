@@ -5,7 +5,8 @@ import { parseAnsi } from "../../ansi";
 import { lineText, splitLines, trimTrailingBlank, type StyledLine } from "../../blocks";
 import { buildBlocks } from "../index";
 import { piAdapter } from "./index";
-import { cropLine, panelColumn, piView } from "./panel";
+import { cropLine } from "../../column-range";
+import { panelColumn, piView } from "./panel";
 
 const PANES = join(import.meta.dirname, "../../../fixtures/panes");
 const raw = (name: string) => readFileSync(join(PANES, name), "utf8");
@@ -35,7 +36,7 @@ describe("the side panel's signs", () => {
 
   it("does not crop the panel pane while the panel stays above the editor", () => {
     const lines = load("pi--omo-v5130-panel-idle.txt");
-    expect(piView(lines)).toEqual({ lines, cropped: false, column: null });
+    expect(piView(lines)).toEqual({ lines, cropped: false, column: null, rail: null, editor: lines });
     expect(piAdapter.composerPrompt?.(lines)).not.toBeNull();
   });
 

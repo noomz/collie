@@ -4,11 +4,13 @@ import {
   KNOWN_HARNESS_NAMES,
   REPORTS_SESSION_ON_FIRST_PROMPT,
 } from "../bridge/journal/registry.ts";
+import { CODEX_DAEMON_RULE } from "./codex-native.ts";
 import { resolveJournalRoots } from "../bridge/config.ts";
 import { HOST, type Host } from "../bridge/host.ts";
 import { compareSemver } from "../bridge/update.ts";
 import type { CliContext } from "./context.ts";
 import { bad, ok, skipped, warn, type Finding } from "./finding.ts";
+import { MEMBER_SESSIONS_SENTENCE } from "./snapshot-read.ts";
 import type { Exec, Files } from "./sys.ts";
 
 // ── Why the History link is not there (issue #137) ───────────────────────────
@@ -168,8 +170,25 @@ export const reportsOnFirstPrompt = (agent: string): boolean => REPORTS_SESSION_
 const namePanes = (panes: readonly PaneVerdict[]): string =>
   panes.map((v) => `${v.pane.paneId} (${v.pane.agent})`).join(", ");
 
-/** The one explanation both findings give for a first-prompt pane with no session yet. */
-export function firstPromptNote(agent: string): string {
+/** The first-prompt agent whose session a Collie hook supplies on herdr-core. */
+const CODEX = "codex";
+
+/**
+ * The one explanation both findings give for a first-prompt pane with no session yet.
+ *
+ * `fromHooks` is a multiplexer that names agents but not their sessions (herdr-core, M74), where Herdr's
+ * integration does nothing and the session comes from Collie's own hook. Codex is the one first-prompt
+ * agent, and its hook there is the native one (cli/codex-native.ts), which names a pane only from a Codex
+ * started without its shared app-server.
+ */
+export function firstPromptNote(agent: string, fromHooks = false): string {
+  if (fromHooks && agent === CODEX) {
+    return (
+      `${agent} names its session only after its first prompt, so a pane with no turn yet has none;` +
+      ` here Collie's native Codex hooks name it: \`collie hooks install codex --native\`, trust them when` +
+      ` ${agent} shows "Hooks need review"; ${CODEX_DAEMON_RULE}`
+    );
+  }
   return (
     `${agent} reports its session to Herdr only after its first prompt, so a pane with no turn yet has none;` +
     ` if one still has none after a reply, review its hooks with \`/hooks\` in ${agent} (a hook left` +
@@ -253,7 +272,9 @@ const INSTALL_NOTE = "then start a new session of that agent in the pane (hooks 
 export type SnapshotRead =
   | { readonly kind: "body"; readonly text: string }
   | { readonly kind: "refused"; readonly status: number }
-  | { readonly kind: "silent" };
+  | { readonly kind: "silent" }
+  /** Not read: this machine is a crew member, whose listener takes the lead's mutual TLS only. */
+  | { readonly kind: "member" };
 
 /** Every line of the history section, in the order an operator would walk the chain. */
 export async function historyFindings(deps: HistoryDeps): Promise<Finding[]> {
@@ -268,7 +289,7 @@ export async function historyFindings(deps: HistoryDeps): Promise<Finding[]> {
     ...JOURNAL_AGENT_NAMES.map((agent) => integration(agent, status, verdicts)),
     python(deps),
     deps.noSessionRefs === undefined
-      ? sessions(verdicts, read, deps.sessionsFromHooks === true ? HOOK_REMEDY : undefined)
+      ? sessions(verdicts, read, deps.sessionsFromHooks === true)
       : skipped(
           "agent-sessions",
           `no pane can report an agent session here: ${deps.noSessionRefs}`,
@@ -425,7 +446,7 @@ function python(deps: HistoryDeps): Finding {
  * observed consequence. A journalled agent pane without `hasSession` is precisely the pane whose
  * History link the phone will not draw.
  */
-function sessions(verdicts: readonly PaneVerdict[] | null, read: SnapshotRead, remedy?: string): Finding {
+function sessions(verdicts: readonly PaneVerdict[] | null, read: SnapshotRead, fromHooks: boolean): Finding {
   const check = "agent-sessions";
   if (verdicts === null) {
     // A REFUSAL IS NOT A SILENCE (issue #238). The bridge fails closed on a request carrying no
@@ -443,6 +464,13 @@ function sessions(verdicts: readonly PaneVerdict[] | null, read: SnapshotRead, r
         "`collie restart` so the bridge writes its local read credential; if it still refuses, name your" +
           " tailnet login in `COLLIE_TRUSTED_USER` for this instance (`collie config` shows what is set)," +
           " restart again, then re-run `collie doctor`",
+      );
+    }
+    if (read.kind === "member") {
+      return skipped(
+        check,
+        `${MEMBER_SESSIONS_SENTENCE}, so no pane can be checked here`,
+        "nothing to do; run `collie doctor` on the lead",
       );
     }
     return skipped(
@@ -469,14 +497,15 @@ function sessions(verdicts: readonly PaneVerdict[] | null, read: SnapshotRead, r
     waiting.length === 0
       ? ""
       : `; ${String(waiting.length)} report no session YET: ${namePanes(waiting)} — ` +
-        waitingAgents.map((agent) => firstPromptNote(agent)).join("; ");
+        waitingAgents.map((agent) => firstPromptNote(agent, fromHooks)).join("; ");
   if (faulty.length === 0) return ok(check, `${summary}${notYet}`);
   return bad(
     check,
     `${summary}; ${String(faulty.length)} report NO session: ${namePanes(faulty)} — their History link and icon are` +
       ` hidden, and the pane looks otherwise normal${notYet}`,
-    remedy ??
-      `\`herdr integration install <agent>\` for each agent named above (the \`integration-…\` lines say which),` +
+    fromHooks
+      ? HOOK_REMEDY
+      : `\`herdr integration install <agent>\` for each agent named above (the \`integration-…\` lines say which),` +
         ` ${INSTALL_NOTE}`,
   );
 }

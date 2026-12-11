@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import { collieBinary, hostFor } from "../bridge/host.ts";
-import { capture, fakeFiles, fakeLinkFs } from "./fakes.ts";
-import { POWERSHELL_UTF8 } from "./sys.ts";
+import { capture, fakeExec, fakeFiles, fakeLinkFs, type Scripted } from "./fakes.ts";
+import { POWERSHELL_UTF8, PROCESS_QUERY_SLOW_START_MS } from "./sys.ts";
 import { EXIT } from "./io.ts";
 import {
   cmdSupervise,
@@ -27,6 +27,8 @@ import {
   parseSuperviseArgs,
   parseTaskQuery,
   parseTaskRecord,
+  parseTaskXml,
+  queryTask,
   realLiveness,
   answersAtAll,
   HEALTHY_RUN_MS,
@@ -35,6 +37,8 @@ import {
   RESTART_MARKER_TTL_MS,
   type SuperviseDeps,
   supervisePipeName,
+  SCHTASKS_QUERY_TIMEOUT_MS,
+  TASK_STATE_REGISTERED,
   taskOwner,
   taskQueryScript,
   taskRecordPath,
@@ -100,37 +104,39 @@ describe("the record", () => {
   });
 
   test("sits in the config dir, one per instance, under the name the script used", () => {
-    expect(taskRecordPath(CONFIG, null, WIN)).toBe(`${CONFIG}\\collie-processes`);
-    expect(taskRecordPath(CONFIG, "v1", WIN)).toBe(`${CONFIG}\\collie-v1-processes`);
+    expect(taskRecordPath(CONFIG, "collie", WIN)).toBe(`${CONFIG}\\collie-processes`);
+    expect(taskRecordPath(CONFIG, "collie-v1", WIN)).toBe(`${CONFIG}\\collie-v1-processes`);
   });
 });
 
 describe("whose process is this", () => {
   test("our launcher and our bridge, however Windows spells the path", () => {
-    expect(isOwnWindowsProcess(`"${BINARY}" _supervise COLLIE_PORT=8787`, BINARY, "_supervise", null)).toBe(true);
-    expect(isOwnWindowsProcess(`"${BINARY.toUpperCase()}" _exec-bridge`, BINARY, "_exec-bridge", null)).toBe(true);
-    expect(isOwnWindowsProcess(`C:/users/pat/collie/bin/collie.exe _exec-bridge`, BINARY, "_exec-bridge", null)).toBe(true);
+    expect(isOwnWindowsProcess(`"${BINARY}" _supervise COLLIE_PORT=8787`, BINARY, "_supervise", "collie")).toBe(true);
+    expect(isOwnWindowsProcess(`"${BINARY.toUpperCase()}" _exec-bridge`, BINARY, "_exec-bridge", "collie")).toBe(true);
+    expect(isOwnWindowsProcess(`C:/users/pat/collie/bin/collie.exe _exec-bridge`, BINARY, "_exec-bridge", "collie")).toBe(true);
     // The role decides: the launcher is not the bridge, and a CLI run is neither.
-    expect(isOwnWindowsProcess(`"${BINARY}" _supervise`, BINARY, "_exec-bridge", null)).toBe(false);
-    expect(isOwnWindowsProcess(`"${BINARY}" status`, BINARY, "_exec-bridge", null)).toBe(false);
-    expect(isOwnWindowsProcess(`"D:\\other\\bin\\collie.exe" _exec-bridge`, BINARY, "_exec-bridge", null)).toBe(false);
+    expect(isOwnWindowsProcess(`"${BINARY}" _supervise`, BINARY, "_exec-bridge", "collie")).toBe(false);
+    expect(isOwnWindowsProcess(`"${BINARY}" status`, BINARY, "_exec-bridge", "collie")).toBe(false);
+    expect(isOwnWindowsProcess(`"D:\\other\\bin\\collie.exe" _exec-bridge`, BINARY, "_exec-bridge", "collie")).toBe(false);
   });
 
   test("the instance marker is checked in both directions", () => {
     const solo = `"${BINARY}" _exec-bridge`;
     const v1 = `"${BINARY}" _exec-bridge --instance v1`;
-    expect(isOwnWindowsProcess(solo, BINARY, "_exec-bridge", null)).toBe(true);
-    expect(isOwnWindowsProcess(v1, BINARY, "_exec-bridge", null)).toBe(false);
-    expect(isOwnWindowsProcess(v1, BINARY, "_exec-bridge", "v1")).toBe(true);
-    expect(isOwnWindowsProcess(solo, BINARY, "_exec-bridge", "v1")).toBe(false);
-    expect(isOwnWindowsProcess(`"${BINARY}" _exec-bridge --instance v10`, BINARY, "_exec-bridge", "v1")).toBe(false);
+    expect(isOwnWindowsProcess(solo, BINARY, "_exec-bridge", "collie")).toBe(true);
+    expect(isOwnWindowsProcess(v1, BINARY, "_exec-bridge", "collie")).toBe(false);
+    expect(isOwnWindowsProcess(v1, BINARY, "_exec-bridge", "collie-v1")).toBe(true);
+    // The full name is not the marker (ADR 0194): Collie writes and matches the 1.31.0 form only.
+    expect(isOwnWindowsProcess(`"${BINARY}" _exec-bridge --instance collie-v1`, BINARY, "_exec-bridge", "collie-v1")).toBe(false);
+    expect(isOwnWindowsProcess(solo, BINARY, "_exec-bridge", "collie-v1")).toBe(false);
+    expect(isOwnWindowsProcess(`"${BINARY}" _exec-bridge --instance v10`, BINARY, "_exec-bridge", "collie-v1")).toBe(false);
   });
 
   test("a binary install's bridge is recognised across a version flip", () => {
     const at = (v: string): string => `C:\\Users\\pat\\.collie\\versions\\${v}\\bin\\collie.exe`;
-    expect(isOwnWindowsProcess(`"${at("1.15.0")}" _exec-bridge`, at("1.16.0"), "_exec-bridge", null)).toBe(true);
+    expect(isOwnWindowsProcess(`"${at("1.15.0")}" _exec-bridge`, at("1.16.0"), "_exec-bridge", "collie")).toBe(true);
     expect(
-      isOwnWindowsProcess(`"C:\\Users\\pat\\.other\\versions\\1.15.0\\bin\\collie.exe" _exec-bridge`, at("1.16.0"), "_exec-bridge", null),
+      isOwnWindowsProcess(`"C:\\Users\\pat\\.other\\versions\\1.15.0\\bin\\collie.exe" _exec-bridge`, at("1.16.0"), "_exec-bridge", "collie"),
     ).toBe(false);
   });
 
@@ -139,41 +145,41 @@ describe("whose process is this", () => {
     const install = "C:\\Users\\pat\\.collie";
     const root = `${install}\\versions\\1.16.0`;
     const viaCurrent = `"${install}\\current\\bin\\collie.exe" _supervise "COLLIE_PLUGIN_ROOT=${install}\\current"`;
-    expect(isTaskLauncher(viaCurrent, 2, root, null, WIN)).toBe(true);
-    expect(isTaskLauncher(viaCurrent.replaceAll(".collie", ".other"), 2, root, null, WIN)).toBe(false);
+    expect(isTaskLauncher(viaCurrent, 2, root, "collie", WIN)).toBe(true);
+    expect(isTaskLauncher(viaCurrent.replaceAll(".collie", ".other"), 2, root, "collie", WIN)).toBe(false);
     const query = parseTaskQuery(`Running\r\nC:\\conhost.exe\r\n--headless ${viaCurrent}\r\n`, WIN);
     expect(query === null ? null : taskOwner(query, root, WIN)).toBe("collie");
     const other = parseTaskQuery(`Running\r\nC:\\conhost.exe\r\n--headless D:\\x\\current\\bin\\collie.exe _supervise\r\n`, WIN);
     expect(other === null ? null : taskOwner(other, root, WIN)).toBe("foreign");
     // The bridge the launcher starts runs from the version folder `current` named at that launch.
-    expect(isTaskBridge(`"${install}\\versions\\1.15.0\\bin\\collie.exe" _exec-bridge`, root, null, WIN)).toBe(true);
+    expect(isTaskBridge(`"${install}\\versions\\1.15.0\\bin\\collie.exe" _exec-bridge`, root, "collie", WIN)).toBe(true);
   });
 
   test("the launcher of each format, and nobody else's", () => {
     const ours = `"${BINARY}" _supervise COLLIE_PLUGIN_ROOT=${ROOT}`;
     const script = `powershell.exe -NoProfile -File "${ROOT}\\contrib\\windows\\collie-ctl.ps1" -TaskConfigDir "${CONFIG}" _exec-bridge`;
-    expect(isTaskLauncher(ours, 2, ROOT, null, WIN)).toBe(true);
-    expect(isTaskLauncher(script, 1, ROOT, null, WIN)).toBe(true);
+    expect(isTaskLauncher(ours, 2, ROOT, "collie", WIN)).toBe(true);
+    expect(isTaskLauncher(script, 1, ROOT, "collie", WIN)).toBe(true);
     // The format the record names decides which shape is accepted.
-    expect(isTaskLauncher(script, 2, ROOT, null, WIN)).toBe(false);
-    expect(isTaskLauncher(ours, 1, ROOT, null, WIN)).toBe(false);
+    expect(isTaskLauncher(script, 2, ROOT, "collie", WIN)).toBe(false);
+    expect(isTaskLauncher(ours, 1, ROOT, "collie", WIN)).toBe(false);
     // Another checkout's script, and the script run for another verb.
-    expect(isTaskLauncher(script.replace(ROOT, "D:\\other"), 1, ROOT, null, WIN)).toBe(false);
-    expect(isTaskLauncher(script.replace("_exec-bridge", "status"), 1, ROOT, null, WIN)).toBe(false);
+    expect(isTaskLauncher(script.replace(ROOT, "D:\\other"), 1, ROOT, "collie", WIN)).toBe(false);
+    expect(isTaskLauncher(script.replace("_exec-bridge", "status"), 1, ROOT, "collie", WIN)).toBe(false);
   });
 
   test("a bridge in either shape: `collie.exe _exec-bridge`, or Bun running this checkout's bridge", () => {
-    expect(isTaskBridge(`"${BINARY}" _exec-bridge`, ROOT, null, WIN)).toBe(true);
-    expect(isTaskBridge(`C:\\bun\\bun.exe run "${ROOT}\\bridge\\index.ts"`, ROOT, null, WIN)).toBe(true);
-    expect(isTaskBridge(`C:\\bun\\bun.exe run "D:\\other\\bridge\\index.ts"`, ROOT, null, WIN)).toBe(false);
-    expect(isTaskBridge("C:\\Windows\\notepad.exe", ROOT, null, WIN)).toBe(false);
+    expect(isTaskBridge(`"${BINARY}" _exec-bridge`, ROOT, "collie", WIN)).toBe(true);
+    expect(isTaskBridge(`C:\\bun\\bun.exe run "${ROOT}\\bridge\\index.ts"`, ROOT, "collie", WIN)).toBe(true);
+    expect(isTaskBridge(`C:\\bun\\bun.exe run "D:\\other\\bridge\\index.ts"`, ROOT, "collie", WIN)).toBe(false);
+    expect(isTaskBridge("C:\\Windows\\notepad.exe", ROOT, "collie", WIN)).toBe(false);
   });
 });
 
 describe("the launcher's arguments", () => {
   test("an instance and KEY=value words, values kept whole", () => {
-    expect(parseSuperviseArgs(["--instance", "v1", "A=1", "COLLIE_PLUGIN_ROOT=C:\\with space\\x", "B=x=y"])).toEqual({
-      instance: "v1",
+    expect(parseSuperviseArgs(["--instance", "collie-v1", "A=1", "COLLIE_PLUGIN_ROOT=C:\\with space\\x", "B=x=y"])).toEqual({
+      instance: "collie-v1",
       env: { A: "1", COLLIE_PLUGIN_ROOT: "C:\\with space\\x", B: "x=y" },
     });
     expect(parseSuperviseArgs([])).toEqual({ instance: null, env: {} });
@@ -188,7 +194,7 @@ describe("the launcher's arguments", () => {
 
 describe("_supervise, the loop", () => {
   const ARGS = [`COLLIE_PLUGIN_ROOT=${ROOT}`, `HERDR_PLUGIN_CONFIG_DIR=${CONFIG}`, "COLLIE_PORT=8787"];
-  const RECORD = taskRecordPath(CONFIG, null, WIN);
+  const RECORD = taskRecordPath(CONFIG, "collie", WIN);
 
   /**
    * A launcher whose bridges exit with `codes` in turn; `null` is a launch that failed outright. A
@@ -298,7 +304,7 @@ describe("_supervise, the loop", () => {
 
   test("a bridge `collie restart` stopped is relaunched at once, three times in a row, with no backoff", async () => {
     const l = launcher([1, 1, 1, 0]);
-    const marker = taskRestartPath(CONFIG, null, WIN);
+    const marker = taskRestartPath(CONFIG, "collie", WIN);
     const launch = l.deps.launch;
     let killed = 0;
     // `collie restart` writes the marker, then kills the bridge; here the first three are killed so.
@@ -319,7 +325,7 @@ describe("_supervise, the loop", () => {
     // which finds no bridge to kill and writes only the marker. Its health check waits 30 s.
     const l = launcher([1, 1, 1, 1, 1, 0]);
     l.deps = { ...l.deps, pauseStepMs: 500 };
-    const marker = taskRestartPath(CONFIG, null, WIN);
+    const marker = taskRestartPath(CONFIG, "collie", WIN);
     const sleep = l.deps.sleep;
     let total = 0;
     l.deps.sleep = (ms) => {
@@ -439,7 +445,7 @@ describe("_supervise, the loop", () => {
     });
 
     test("a `collie restart` during the checks relaunches at once, and the old checks stop", async () => {
-      const marker = taskRestartPath(CONFIG, null, WIN);
+      const marker = taskRestartPath(CONFIG, "collie", WIN);
       const l = watched([0], [false, false], {
         onProbe: (n) => {
           // `collie restart` writes its marker, then kills the bridge.
@@ -515,7 +521,7 @@ describe("_supervise, the loop", () => {
 
     test("asks the front door on loopback by default, and on the address the bridge bound", () => {
       expect(livenessUrl(base)).toBe("http://127.0.0.1:8787/api/health");
-      expect(livenessUrl({ ...base, host: "100.64.0.8" })).toBe("http://100.64.0.8:8787/api/health");
+      expect(livenessUrl({ ...base, host: "100.64.10.8" })).toBe("http://100.64.10.8:8787/api/health");
     });
 
     test("dials loopback for a wildcard bind, which is not an address", () => {
@@ -610,15 +616,17 @@ describe("_supervise, the loop", () => {
 
     test("takes the guard first, named after the instance and the record's path", async () => {
       const l = launcher([0]);
-      expect(await cmdSupervise(l.deps, [...ARGS, "--instance", "next"])).toBe(EXIT.OK);
-      const pipe = supervisePipeName(taskRecordPath(CONFIG, "next", WIN), "next");
+      const NEXT_CONFIG = CONFIG.replace(/herdr\.collie$/, "herdr.collie-next");
+      const nextArgs = [`COLLIE_PLUGIN_ROOT=${ROOT}`, `HERDR_PLUGIN_CONFIG_DIR=${NEXT_CONFIG}`, "COLLIE_PORT=8787"];
+      expect(await cmdSupervise(l.deps, [...nextArgs, "--instance", "next"])).toBe(EXIT.OK);
+      const pipe = supervisePipeName(taskRecordPath(NEXT_CONFIG, "collie-next", WIN), "collie-next");
       expect(l.guards).toEqual([pipe]);
       expect(pipe).toMatch(/^\\\\\.\\pipe\\collie-supervise-next-[0-9a-f]{12}$/);
       // Another account's config folder, or the default instance, is another guard.
-      expect(supervisePipeName(taskRecordPath("C:\\Users\\kim\\cfg", "next", WIN), "next")).not.toBe(pipe);
-      expect(supervisePipeName(taskRecordPath(CONFIG, null, WIN), null)).toContain("collie-supervise-default-");
+      expect(supervisePipeName(taskRecordPath("C:\\Users\\kim\\cfg", "collie-next", WIN), "collie-next")).not.toBe(pipe);
+      expect(supervisePipeName(taskRecordPath(CONFIG, "collie", WIN), "collie")).toContain("collie-supervise-default-");
       // Case does not make a second guard: Windows paths fold case.
-      expect(supervisePipeName(RECORD.toUpperCase(), null)).toBe(supervisePipeName(RECORD, null));
+      expect(supervisePipeName(RECORD.toUpperCase(), "collie")).toBe(supervisePipeName(RECORD, "collie"));
     });
 
     /** The launcher a task of this install runs, as Win32_Process shows its command line. */
@@ -707,7 +715,7 @@ describe("_supervise, the loop", () => {
   });
 
   test("a marker that is too old, or not a time, is consumed and the exit counts as a crash", async () => {
-    const marker = taskRestartPath(CONFIG, null, WIN);
+    const marker = taskRestartPath(CONFIG, "collie", WIN);
     for (const text of [formatRestartMarker(1_000_000 - RESTART_MARKER_TTL_MS - 1), "garbage\n"]) {
       const l = launcher([1, 0]);
       l.files.write(marker, text);
@@ -847,12 +855,16 @@ describe("_supervise, the loop", () => {
     expect(run?.env.Path).toBe("C:\\Windows");
   });
 
-  test("a suffixed instance runs its own bridge, record and log", async () => {
+  // A suffixed instance: its config folder `herdr.collie-v1`, and the short word on the task line.
+  const V1_CONFIG = CONFIG.replace(/herdr\.collie$/, "herdr.collie-v1");
+  const V1_ARGS = [`COLLIE_PLUGIN_ROOT=${ROOT}`, `HERDR_PLUGIN_CONFIG_DIR=${V1_CONFIG}`, "COLLIE_PORT=8788"];
+
+  test("a suffixed instance runs its own bridge, record and log, and hands the bridge the short marker", async () => {
     const l = launcher([1, 0]);
-    await cmdSupervise(l.deps, ["--instance", "v1", ...ARGS]);
+    await cmdSupervise(l.deps, ["--instance", "v1", ...V1_ARGS]);
     expect(l.launched[0]?.command).toEqual([BINARY, "_exec-bridge", "--instance", "v1"]);
-    expect(l.launched[0]?.logPath).toBe(`${CONFIG}\\collie-v1.log`);
-    expect(l.files.exists(taskRecordPath(CONFIG, "v1", WIN))).toBe(false);
+    expect(l.launched[0]?.logPath).toBe(`${V1_CONFIG}\\collie-v1.log`);
+    expect(l.files.exists(taskRecordPath(V1_CONFIG, "collie-v1", WIN))).toBe(false);
     expect(l.writes).toContain(formatTaskRecord(7100, 9001));
   });
 
@@ -912,5 +924,124 @@ describe("the registered task, read back", () => {
     // A binary install's task from an earlier version is still this install's.
     const at = (v: string): string => `C:\\Users\\pat\\.collie\\versions\\${v}`;
     expect(taskOwner(query(collieBinary(at("1.15.0"), WIN), "_supervise"), at("1.16.0"), WIN)).toBe("collie");
+  });
+});
+
+// ── queryTask: three results, schtasks first (#762) ──────────────────────────
+
+describe("queryTask: found, absent or unknown (#762)", () => {
+  const CONHOST = "C:\\WINDOWS\\system32\\conhost.exe";
+  const SCHTASKS = "schtasks /Query /TN herdr.collie /XML";
+  const POWERSHELL = "powershell -NoProfile -NonInteractive -Command";
+  // What `schtasks /Query /XML` prints: the schema's elements, the header's encoding, no run state.
+  const xml = (over: { enabled?: string; priority?: string; command?: string; args?: string } = {}): string =>
+    [
+      '<?xml version="1.0" encoding="UTF-16"?>',
+      '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
+      "  <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>",
+      `  <Settings><Enabled>${over.enabled ?? "true"}</Enabled>${over.priority === undefined ? "" : `<Priority>${over.priority}</Priority>`}</Settings>`,
+      '  <Actions Context="Author"><Exec>',
+      `    <Command>${over.command ?? CONHOST}</Command>`,
+      `    <Arguments>${over.args ?? `--headless ${BINARY} _supervise COLLIE_PORT=8787`}</Arguments>`,
+      "  </Exec></Actions>",
+      "</Task>",
+    ].join("\r\n");
+  const PS_FOUND = `Running\r\n${CONHOST}\r\n--headless ${BINARY} _supervise\r\n4\r\n`;
+  const ask = (scripted: Scripted, timeoutMs = PROCESS_QUERY_SLOW_START_MS) => {
+    const exec = fakeExec(scripted);
+    return { exec, lookup: queryTask(exec, "herdr.collie", WIN, timeoutMs) };
+  };
+  const powershellCalls = (exec: ReturnType<typeof fakeExec>): string[] => exec.calls.filter((c) => c.startsWith("powershell"));
+
+  test("schtasks answers with the task's XML: found, and PowerShell is never started", () => {
+    const { exec, lookup } = ask({ answers: [[SCHTASKS, { stdout: xml({ priority: "4" }) }]] });
+    expect(lookup).toEqual({
+      kind: "found",
+      task: { state: TASK_STATE_REGISTERED, program: BINARY, args: ["_supervise", "COLLIE_PORT=8787"], priority: 4 },
+    });
+    expect(powershellCalls(exec)).toEqual([]);
+    expect(exec.timeouts).toEqual([{ call: SCHTASKS, ms: SCHTASKS_QUERY_TIMEOUT_MS }]);
+  });
+
+  test("the XML says Disabled when the task is switched off, and 7 when it names no priority", () => {
+    const { lookup } = ask({ answers: [[SCHTASKS, { stdout: xml({ enabled: "false" }) }]] });
+    expect(lookup).toMatchObject({ kind: "found", task: { state: "Disabled", priority: 7 } });
+  });
+
+  test("the XML text is decoded, and an action that is not under conhost is read as it is", () => {
+    const q = parseTaskXml(xml({ command: "C:\\a &amp; b\\x.exe", args: "&quot;one two&quot; &#x41;" }), WIN);
+    expect(q).toMatchObject({ program: "C:\\a & b\\x.exe", args: ["one two", "A"] });
+    expect(parseTaskXml("", WIN)).toBeNull();
+    expect(parseTaskXml("ERROR: The system cannot find the file specified.", WIN)).toBeNull();
+  });
+
+  test("an action with a letter outside ASCII is not trusted from the XML, so PowerShell answers instead", () => {
+    // `schtasks` prints the OEM code page under a UTF-16 header, so `Jürgen` arrives changed.
+    const garbled = xml({ command: "C:\\Users\\J\uFFFDrgen\\collie.exe" });
+    expect(parseTaskXml(garbled, WIN)).toBeNull();
+    const { exec, lookup } = ask({
+      answers: [
+        [SCHTASKS, { stdout: garbled }],
+        [POWERSHELL, { stdout: PS_FOUND }],
+      ],
+    });
+    expect(lookup).toMatchObject({ kind: "found", task: { state: "Running", priority: 4 } });
+    expect(powershellCalls(exec)).toHaveLength(1);
+  });
+
+  test("garbage on stdout is not a task: PowerShell is asked, and its timeout is unknown", () => {
+    const { exec, lookup } = ask({
+      answers: [
+        [SCHTASKS, { stdout: "<html>proxy says no</html>" }],
+        [POWERSHELL, { code: 124 }],
+      ],
+    });
+    expect(lookup).toEqual({ kind: "unknown", why: "PowerShell did not answer within 60s" });
+    expect(exec.timeouts.at(-1)?.ms).toBe(PROCESS_QUERY_SLOW_START_MS);
+  });
+
+  test("schtasks timing out falls back to PowerShell, which found the task", () => {
+    const { lookup } = ask({
+      answers: [
+        [SCHTASKS, { code: 124 }],
+        [POWERSHELL, { stdout: PS_FOUND }],
+      ],
+    });
+    expect(lookup).toMatchObject({ kind: "found", task: { state: "Running", program: BINARY } });
+  });
+
+  test("schtasks that cannot be run falls back to PowerShell", () => {
+    const { lookup } = ask({ absent: ["schtasks"], answers: [[POWERSHELL, { stdout: PS_FOUND }]] });
+    expect(lookup.kind).toBe("found");
+  });
+
+  test("a schtasks exit 1 is not trusted as absent: a missing task and an access-denied one both give 1", () => {
+    // Absent only when PowerShell, which names no locale's words either, exits 1 as well.
+    const missing = ask({
+      answers: [
+        [SCHTASKS, { code: 1, stderr: "FEHLER: Das System kann die angegebene Datei nicht finden." }],
+        [POWERSHELL, { code: 1 }],
+      ],
+    });
+    expect(missing.lookup).toEqual({ kind: "absent" });
+    expect(powershellCalls(missing.exec)).toHaveLength(1);
+
+    // The same schtasks answer, and a PowerShell that never finishes: unknown, never absent.
+    const denied = ask({
+      answers: [
+        [SCHTASKS, { code: 1, stderr: "ERROR: Access is denied." }],
+        [POWERSHELL, { code: 124 }],
+      ],
+    });
+    expect(denied.lookup.kind).toBe("unknown");
+  });
+
+  test("PowerShell that is killed, exits oddly, prints nothing, or is not installed is unknown", () => {
+    const base: [string, Partial<{ code: number }>][] = [[SCHTASKS, { code: 1 }]];
+    expect(ask({ answers: [...base, [POWERSHELL, { code: 124 }]] }).lookup).toEqual({ kind: "unknown", why: "PowerShell did not answer within 60s" });
+    expect(ask({ answers: [...base, [POWERSHELL, { code: 3 }]] }).lookup).toEqual({ kind: "unknown", why: "PowerShell exited 3" });
+    expect(ask({ answers: [...base, [POWERSHELL, { stdout: "" }]] }).lookup).toEqual({ kind: "unknown", why: "PowerShell printed no task state" });
+    expect(ask({ absent: ["schtasks", "powershell"] }).lookup).toEqual({ kind: "unknown", why: "neither schtasks nor PowerShell could be run" });
+    expect(ask({ answers: [...base, [POWERSHELL, { code: 124 }]] }, 12_000).lookup).toEqual({ kind: "unknown", why: "PowerShell did not answer within 12s" });
   });
 });

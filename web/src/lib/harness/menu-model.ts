@@ -55,25 +55,12 @@ export interface MenuNav {
   leftRight?: MenuLeftRight;
 }
 
-/** The options of a menu as its own rows printed them, in order. */
-export interface MenuRows {
-  labels: string[];
-  current: number;
-}
-
 /** A recognised generic menu: its title, the keys it named, and its freshness signature. */
 export interface MenuModel {
   /** The screen's own heading — e.g. "Select model". */
   title: string;
   actions: MenuAction[];
   nav: MenuNav;
-  /**
-   * The numbered rows of the block holding the `❯` marker, when they read cleanly; `current` is the
-   * marker's place among them, not its printed number. A tap on a row walks the marker there with
-   * Up/Down and commits nothing. Absent on any screen that does not read cleanly. Stays out of the
-   * identity: the arrows' whole effect is to move `current`.
-   */
-  rows?: MenuRows;
   /**
    * A byte-signature of the region the menu was derived from. The race guard compares it so a tap on
    * a stale render (the highlight has since moved, or a different picker is up) can't fire its key at
@@ -90,6 +77,18 @@ export interface MenuModel {
    * the card's own `lines` that holds it, counted from the notice's head row.
    */
   liveBox?: { draft: boolean; body?: { start: number; end: number } };
+  /**
+   * The tail window the region may end in (`expected_tail_lines`, lib/tail-lines.ts), for a menu drawn
+   * above its harness's live chrome: the rows under it are the box and the rows under the box, not
+   * the menu. Absent: the bridge's default window.
+   */
+  bindTail?: number;
+  /**
+   * The region's rows are what the card's one action commits to (a tool call a tap approves): the card
+   * wraps them, as the prompt card wraps its subject, so a person reads every row whole before the tap and
+   * no part of the call hides past the card's right edge. Absent: the rows pan sideways, as before.
+   */
+  wrapRows?: true;
 }
 
 /** Whether two derivations are the SAME on-screen menu — the decisive check for a COMMITTING key.

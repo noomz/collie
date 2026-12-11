@@ -1,9 +1,10 @@
 import { type RefObject, useEffect, useRef, useState } from "react";
-import { KeyRound, Loader2, Smartphone } from "lucide-react";
+import { Icon } from "@/components/icons/icon";
 import { useLocation, useRevalidator, useSearchParams } from "react-router";
 
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { PairWithPhone } from "@/components/pair-with-phone";
 import { useLocale } from "@/hooks/use-locale";
 import { t } from "@/lib/i18n";
 import { pairDevice, revokeDevice } from "@/lib/api";
@@ -34,6 +35,10 @@ function splitAroundValue(message: string, value: string): [string, string] {
 // host and types the 8-character code in here, or scans the QR that verb prints and arrives with
 // `?pair=<code>` already filled in. Nothing on this screen can mint a code, which is the whole
 // point — a phone that could ask for one would be a phone that could pair itself.
+//
+// The phone block under the form (ADR 0139) does not change that: it asks for a REQUEST, which holds
+// no credential, and a token is minted only when a device that is already paired answers it with the
+// code this screen shows. Nothing an unpaired browser does alone gets it in.
 
 export function PairedDevices({ data }: { data: DevicesData }) {
   useLocale();
@@ -41,7 +46,7 @@ export function PairedDevices({ data }: { data: DevicesData }) {
   const { token, refused, expired } = usePairing();
 
   // THE CARD ANSWERS TO ITS OWN FRAGMENT. `read-only-banner.tsx` links to
-  // `/settings/system#paired-devices` (lib/nav.ts owns the spelling), and the fragment still earns
+  // `/settings/devices#paired-devices` (lib/nav.ts owns the spelling), and the fragment still earns
   // its keep after the page split: System holds four cards and this is not the first of them. The
   // browser cannot do this itself — React Router navigates without a document load, so no fragment
   // is ever resolved.
@@ -82,8 +87,11 @@ export function PairedDevices({ data }: { data: DevicesData }) {
   // A failed load (`data.error`, which is also the no-loader placeholder's shape) says nothing
   // about pairing, so it offers no form either (#512): the load-error line above is the whole
   // answer until the bridge replies, never an empty registry read as "nothing is paired".
-  const unpaired =
-    !data.error && (!token || refused || (data.enforced && data.current === null));
+  // A read the bridge or its proxy REFUSED (`data.denied`) is the exception: it is a refusal, and the
+  // way out of a refusal is the pair form, so an unpaired browser keeps it there.
+  const unpaired = data.denied
+    ? !token || refused
+    : !data.error && (!token || refused || (data.enforced && data.current === null));
 
   const pairedAsMessage = data.current
     ? t("settings.devices.pairedAs", { device: data.current })
@@ -94,7 +102,7 @@ export function PairedDevices({ data }: { data: DevicesData }) {
   return (
     <Card id={PAIRED_DEVICES_HASH} ref={cardRef} tabIndex={-1} className="gap-0 py-0 outline-none">
       <div className="flex items-start gap-3 p-4 pb-3">
-        <KeyRound className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
+        <Icon name="pairing" className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
         <div className="min-w-0">
           <div className="font-medium">{t("settings.devices.title")}</div>
           {/* Pairing is always on (ADR 0086): there is no "open" bridge left to describe. */}
@@ -112,7 +120,7 @@ export function PairedDevices({ data }: { data: DevicesData }) {
 
       {data.error && (
         <p className="border-t border-border px-4 py-2.5 text-xs text-muted-foreground">
-          {t("settings.devices.loadError")}
+          {data.denied ? t("settings.devices.denied") : t("settings.devices.loadError")}
         </p>
       )}
 
@@ -147,6 +155,14 @@ export function PairedDevices({ data }: { data: DevicesData }) {
           heldToken={token !== null}
           onPaired={() => revalidator.revalidate()}
         />
+      )}
+
+      {/* The second way in (ADR 0139): a paired phone lets this browser in by scanning a code. The form
+          above is unchanged; this block sits under it. */}
+      {unpaired && (
+        <div className="border-t border-border p-4">
+          <PairWithPhone />
+        </div>
       )}
     </Card>
   );
@@ -207,7 +223,7 @@ function DeviceRow({
     <li className="flex items-center justify-between gap-3 px-4 py-2.5">
       <div className="min-w-0">
         <div className="flex items-center gap-2">
-          <Smartphone className="size-4 shrink-0 text-muted-foreground" />
+          <Icon name="phone" className="size-4 shrink-0 text-muted-foreground" />
           {/* A device name the operator typed, in the app's own face — the same face the field
               that captures it uses below. Only the pairing CODE is monospaced, because that one is
               eight characters you compare against a terminal. */}
@@ -245,7 +261,7 @@ function DeviceRow({
             {t("settings.devices.cancel")}
           </Button>
           <Button variant="destructive" size="sm" disabled={busy} onClick={revoke}>
-            {busy && <Loader2 className="size-3.5 animate-spin" />}
+            {busy && <Icon name="busy" className="size-3.5 animate-spin" />}
             {current ? t("settings.devices.unpairSelf") : t("settings.devices.revoke")}
           </Button>
         </div>
@@ -390,7 +406,7 @@ function PairForm({
       </label>
       {error && <p className="text-xs text-status-blocked">{error}</p>}
       <Button className="h-11" disabled={!ready} onClick={submit}>
-        {busy && <Loader2 className="size-4 animate-spin" />}
+        {busy && <Icon name="busy" className="size-4 animate-spin" />}
         {title}
       </Button>
     </div>

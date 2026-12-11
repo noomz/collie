@@ -1,11 +1,11 @@
 import { render } from "@testing-library/react";
-import { Server } from "lucide-react";
+import { Icon } from "@/components/icons/icon";
 
 import { Chip } from "./chip";
 
 // The strip pill's two optional slots: a leading glyph, and a name that says the chip's act.
 
-const glyph = <Server aria-hidden className="size-3.5" />;
+const glyph = <Icon name="machine" aria-hidden className="size-3.5" />;
 
 describe("Chip — the leading glyph", () => {
   it("draws the glyph first, in every state, so a state change never moves the label", () => {
@@ -97,5 +97,26 @@ describe("Chip: one choice of a set", () => {
     expect(button).toHaveAttribute("aria-current", "true");
     expect(button).not.toHaveAttribute("role");
     expect(button).not.toHaveAttribute("aria-checked");
+  });
+});
+
+describe("Chip \u2014 the menu it opens shows on it", () => {
+  it("carries aria-expanded from menuOpen on the active chip that opens a menu, and nothing otherwise", () => {
+    const { container, rerender } = render(
+      <Chip label="alpha" active onClick={() => {}} onTapActive={() => {}} menuOpen={false} />,
+    );
+    const button = () => container.querySelector("button")!;
+    expect(button()).toHaveAttribute("aria-haspopup", "dialog");
+    expect(button()).toHaveAttribute("aria-expanded", "false");
+    // The open look is keyed on the attribute (ui/button.tsx `TRIGGER_OPEN`), so the class is always there.
+    expect(button().className).toContain("aria-expanded:bg-(--state-open)");
+    rerender(<Chip label="alpha" active onClick={() => {}} onTapActive={() => {}} menuOpen />);
+    expect(button()).toHaveAttribute("aria-expanded", "true");
+    // An inactive chip opens nothing, and a chip with no menu wired says nothing about one.
+    rerender(<Chip label="alpha" active={false} onClick={() => {}} onTapActive={() => {}} />);
+    expect(button()).not.toHaveAttribute("aria-expanded");
+    rerender(<Chip label="alpha" active onClick={() => {}} />);
+    expect(button()).not.toHaveAttribute("aria-expanded");
+    expect(button()).not.toHaveAttribute("aria-haspopup");
   });
 });

@@ -196,6 +196,20 @@ describe("a durable turn that is still being written, and a line with a request 
     expect(itemsOf(entry({ role: "user", parts: text }))[0]).not.toHaveProperty("requestId");
   });
 
+  it("carries a progress line's update flag onto its thinking item, and finished keeps it", () => {
+    const [line] = itemsOf(entry({ partial: true, parts: [{ kind: "thinking", text: "P2 is done", update: true }] }));
+    expect(line).toMatchObject({ kind: "thinking", text: "P2 is done", update: true, partial: true });
+    expect(finished(line!)).toEqual({ id: line!.id, ts: line!.ts, kind: "thinking", text: "P2 is done", update: true });
+    expect(itemsOf(entry({ parts: [{ kind: "thinking", text: "hm" }] }))[0]).not.toHaveProperty("update");
+  });
+
+  it("carries a recap's flag onto its reply item, and finished keeps it", () => {
+    const [recap] = itemsOf(entry({ role: "assistant", parts: [{ kind: "text", text: "Next: your word.", recap: true }] }));
+    expect(recap).toMatchObject({ kind: "reply", text: "Next: your word.", recap: true });
+    expect(finished(recap!)).toEqual({ id: recap!.id, ts: recap!.ts, kind: "reply", text: "Next: your word.", recap: true });
+    expect(itemsOf(entry({ role: "assistant", parts: [{ kind: "text", text: "Hi" }] }))[0]).not.toHaveProperty("recap");
+  });
+
   it("finished drops partial and nothing else", () => {
     const [grown] = itemsOf(entry({ partial: true, parts: [{ kind: "text", text: "Half" }] }));
     expect(grown).toMatchObject({ partial: true });
@@ -216,7 +230,7 @@ describe("itemsOf and a walky talky envelope (M62)", () => {
   });
 
   it("tags a user turn whose first line is a header, with what the header claims", () => {
-    const [item] = itemsOf(envelope("[walky-talky wt_k3f9x2m8q1a0] from agent bluefin/w6:p3 (claude, x#y) reply to wt_8ab2c3d4e5f6\nbody"));
+    const [item] = itemsOf(envelope("[walky-talky wt_k3f9x2m8q1a0] from agent lodge/w6:p3 (claude, x#y) reply to wt_8ab2c3d4e5f6\nbody"));
     expect(item).toMatchObject({ kind: "user", walky: { id: "wt_k3f9x2m8q1a0", kind: "agent", replyTo: "wt_8ab2c3d4e5f6" } });
   });
 

@@ -14,8 +14,12 @@ function cells(leg: Leg): string[] {
 }
 
 describe("the browser leg's cases per leg", () => {
-  test("the solo leg prints thirty-four cells: the twenty-two it printed before the crew leg, cases 16 to 18, case 22, the two take-backs, case 25, case 26, case 28, and case 29", () => {
-    expect(cells("solo")).toHaveLength(34);
+  test("the solo leg prints forty-one cells: the twenty-two it printed before the crew leg, cases 16 to 18, case 22, the two take-backs, case 25, case 26, case 28, case 29, the four space cases 30 to 33, Deliver now, case 36, Edit on a waiting message, case 37, and the reminder of open asks, case 38", () => {
+    expect(cells("solo")).toHaveLength(41);
+    expect(cells("solo").filter((cell) => cell.endsWith(" ask-remind"))).toEqual(["claude ask-remind"]);
+    expect(cells("solo").filter((cell) => cell.endsWith(" queue-edit"))).toEqual(["claude queue-edit"]);
+    expect(cells("solo").filter((cell) => cell.endsWith(" walky-deliver-now"))).toEqual(["claude walky-deliver-now"]);
+    expect(cells("solo").filter((cell) => / walky-space-/.test(cell))).toEqual(["claude walky-space-in", "claude walky-space-refused", "claude walky-space-reply", "claude walky-space-outside"]);
     expect(cells("solo").filter((cell) => cell.endsWith(" queued-omp"))).toEqual(["omp queued-omp"]);
     expect(cells("solo").filter((cell) => cell.endsWith(" stop-pi"))).toEqual(["pi stop-pi"]);
     expect(cells("solo").filter((cell) => cell.endsWith(" belt-model-draft"))).toEqual(["claude belt-model-draft"]);
@@ -25,7 +29,7 @@ describe("the browser leg's cases per leg", () => {
     expect(cells("solo").every((cell) => !cell.includes("walky-crew"))).toBe(true);
   });
 
-  test("the crew leg prints cases 12 to 15 and 19 to 21, once each, under Claude", () => {
+  test("the crew leg prints cases 12 to 15, 19 to 21, 34 and 35, once each, under Claude", () => {
     expect(cells("crew")).toEqual([
       "claude walky-crew-broadcast",
       "claude walky-crew-agents",
@@ -34,6 +38,8 @@ describe("the browser leg's cases per leg", () => {
       "claude walky-crew-member-to-lead",
       "claude walky-crew-off",
       "claude walky-crew-pair-limit",
+      "claude walky-crew-space-here",
+      "claude walky-crew-space-unnamed",
     ]);
   });
 

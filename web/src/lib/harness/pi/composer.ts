@@ -38,7 +38,7 @@
 // is on screen (index.ts asks ask.ts for that too); a status tail alone never permits typing.
 import { MIRROR_BG, MIRROR_FG } from "../../ansi";
 import { lineText, type StyledLine } from "../../blocks";
-import { findInputFrame, type Frame } from "../../surface/frame";
+import { findInputFrame, wholeDraft, type Frame } from "../../surface/frame";
 import { requireProfile } from "../../surface/profile";
 
 const RULE = /^─{8,}$/;
@@ -73,8 +73,11 @@ function ruleColor(line: StyledLine): string | undefined {
   return line.segments.find((segment) => segment.text.trim() !== "")?.fg;
 }
 
+/** Whether a status row is painted: a foreground colour, a rule, or faint (SGR 2). pi's default "system"
+ *  theme paints the footer rows faint and nothing else. Only `paintedStatus` uses this, so faint counts for the
+ *  footer alone and never for a dialog's own rows. */
 function styled(line: StyledLine): boolean {
-  return line.segments.some((s) => s.text.trim() !== "" && (s.fg !== undefined || s.muted));
+  return line.segments.some((s) => s.text.trim() !== "" && (s.fg !== undefined || s.muted || s.dim));
 }
 
 /** A run of `─` shorter than the editor: text the operator pasted into the draft (the canary's
@@ -330,7 +333,7 @@ export function locateComposer(lines: StyledLine[]): PiComposer | null {
 function draftOf(lines: StyledLine[], composer: PiComposer): string | null {
   if (composer.layout === "gentle") {
     const frame = gentleFrame(lines);
-    return frame === null || frame.placeholder ? null : frame.interior.text || null;
+    return frame === null ? null : wholeDraft(frame) || null;
   }
   const draft = lines.slice(composer.top + 1, composer.bottom)
     .map((line, index) => {

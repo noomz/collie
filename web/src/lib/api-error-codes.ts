@@ -43,10 +43,28 @@ export const API_ERROR_CODES = [
   "prompt_changed",
   "prompt.read_failed",
 
+  // Reading a pane's screen — GET /api/pane/:id
+  "pane.no_screen",
+
   // Pane structure — POST /api/pane/:id/{close,rename,focus}
   "pane.close_failed",
   "pane.rename_failed",
   "pane.focus_failed",
+  "pane.create_failed",
+
+  // The seen mark — POST /api/pane/:id/seen
+  "seen.bad_body",
+  "seen.not_found",
+  "seen.not_agent",
+  "seen.not_settled",
+
+  // The order of the rows — POST /api/order
+  "order.bad_body",
+  "order.unknown_row",
+  "order.id_reused",
+  "order.mux_failed",
+  "order.member_too_old",
+  "order.unavailable",
 
   // Tab & space structure — POST /api/tab[/:id/…], /api/workspace
   "tab.create_failed",
@@ -63,6 +81,9 @@ export const API_ERROR_CODES = [
   "launch.row_not_from_lead",
   "launch.bad_folder",
   "launch.folder_missing",
+  "launch.bad_place",
+  "launch.place_unsupported",
+  "launch.member_too_old",
   "launch.no_device",
   "launch.run_off",
   "launch.bad_line",
@@ -121,15 +142,10 @@ export const API_ERROR_CODES = [
   "stt.whistle_download_failed",
 
   // The host's speech provider: PUT /api/stt/host (ADR 0097)
-  "stt.consent_required",
   "stt.host_busy",
   "stt.host_provider_locked",
   "stt.host_changed",
-  "stt.codex_missing",
-  "stt.codex_signed_out",
-  "stt.codex_other_login",
-  "stt.codex_unknown",
-  "stt.codex_probe_failed",
+  "stt.codex_removed",
 
   // The prompt-cache watch list — /api/notifications/cache-watch (ADR 0042)
   "cache.pane_unknown",
@@ -161,6 +177,8 @@ export const API_ERROR_CODES = [
   "update.none_available",
   "update.peers_packaged",
   "update.packaged",
+  "update.dev_lead",
+  "update.manager_unreachable",
   "update.start_failed",
   "update.request_id_required",
   "update.rollback_unavailable",
@@ -173,6 +191,37 @@ export const API_ERROR_CODES = [
   // The anonymous install count, POST /api/telemetry
   "telemetry.setting_invalid",
   "telemetry.request_id_required",
+
+  // Accounts, GET /api/accounts, POST /api/accounts[/remove], an account on a launch (M101)
+  "accounts.unavailable",
+  "accounts.label_taken",
+  "accounts.bad_label",
+  "accounts.bad_folder",
+  "accounts.folder_taken",
+  "accounts.kind_unsupported",
+  "accounts.limit",
+  "accounts.link_failed",
+  "accounts.default",
+  "accounts.unknown",
+  "accounts.store_unreadable",
+
+  // The bridge's local key, <stateDir>/local-secret (bridge/local-key.ts)
+  "local.no_text",
+
+  // The local API, the socket at <stateDir>/api/sock (M105 spec 03)
+  "api.unknown_op",
+  "api.denied",
+  "api.no_run_token",
+  "api.bad_request",
+  "api.session_unknown",
+  "api.session_replaced",
+  "api.too_many_waits",
+  "api.too_many_requests",
+  "api.busy",
+  "api.too_many_connections",
+  "api.answer_too_large",
+  "api.closing",
+  "api.failed",
 ] as const;
 
 /** Every code the bridge can send. Derived from the list, so there is exactly one place to edit. */

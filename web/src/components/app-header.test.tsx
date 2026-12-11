@@ -2,13 +2,20 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { createMemoryRouter, Outlet, RouterProvider, useLocation } from "react-router";
-import type { ComponentProps, ReactElement } from "react";
+import { useState, type ComponentProps, type ReactElement } from "react";
 
 import { server } from "@/test/setup";
-import { collieMark, markIsLive, markPaper } from "@/test/collie-mark";
+import { collieMark, markIsLive, markPaper, markState } from "@/test/collie-mark";
+import { __resetAuthedUrls } from "@/lib/authed-url";
 import { __resetOperatorCommands, loadOperatorCommands } from "@/lib/operator-config";
 import { ROOT_ROUTE_ID, type HomeData } from "@/lib/loaders";
 import { AppHeaderHost, RouteHeader, SettingsGear } from "./app-header";
+import { ORBIT_TURN_MS } from "./collie-home";
+import { __resetReconnected, showReconnected } from "@/lib/reconnected";
+import { __resetBundleFocus, bundleFocusPending, subscribeBundleFocus } from "@/lib/bundle-apply";
+import { __resetReloadGuard, holdReload } from "@/lib/reload-guard";
+import { __resetSelfUpdate, __setReloadImpl, startSelfUpdate } from "@/lib/self-update";
+import { __resetServerBuild, observeServerBuild } from "@/lib/server-build";
 import { StatusBadge } from "./status-badge";
 import { CONNECTION_LOST_MS, TROUBLE_MS } from "@/hooks/use-connection-lost";
 import { __resetConnectionHealth, isLostLatched } from "@/lib/connection-health";
@@ -201,6 +208,35 @@ describe("the header — the one shared shell", () => {
 // The header mark agrees with the ConnectionBanner by construction — it reads the SAME shared-clock
 // signals: it gallops only once trouble is sustained (≥4s, the flicker fix), and rests muted once lost
 // (≥15s). Fake timers drive the wall-clock hooks (Vitest advances Date.now with them).
+// A ROUTE CAN SAY AN AGENT IS STARTING (`RouteHeader`'s `starting`, a claim like the others): the one
+// mark turns at the loading pace with three beads in four in the info colour, and rests again when the
+// route stops saying it.
+describe("the header — a route's starting claim", () => {
+  beforeEach(() => __resetConnectionHealth());
+
+  it("turns the mark with most of its beads in the info colour, and lets go when the claim does", async () => {
+    const user = userEvent.setup();
+    function Route() {
+      const [starting, setStarting] = useState(false);
+      return (
+        <>
+          <button type="button" onClick={() => setStarting((on) => !on)}>flip</button>
+          <Header bridge="connected" error={false} starting={starting} onHome={() => {}} />
+        </>
+      );
+    }
+    const { container } = renderHeader(<Route />);
+    expect(markState(container)).toBe("rest");
+    await user.click(screen.getByRole("button", { name: "flip" }));
+    expect(markState(container)).toBe("loading");
+    expect(collieMark(container)?.style.getPropertyValue("--mark-bead-1")).toBe("var(--status-info)");
+    expect(screen.getByRole("button", { name: "Starting…" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "flip" }));
+    expect(markState(container)).toBe("rest");
+    expect(collieMark(container)?.style.getPropertyValue("--mark-bead-1")).toBe("");
+  });
+});
+
 describe("the header — the dog keys on trouble/lost, not the first not-live frame", () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -212,7 +248,7 @@ describe("the header — the dog keys on trouble/lost, not the first not-live fr
     const { container } = renderHeader(<Header bridge="connected" error onHome={() => {}} />);
     // A single not-live frame is NOT trouble yet: the orbit stays still, full colour.
     expect(markIsLive(container)).toBe(false);
-    expect(collieMark(container)?.getAttribute("class") ?? "").not.toMatch(/grayscale/);
+    expect(markState(container)).toBe("rest");
 
     // Sustained trouble (4s) → the mark blooms (agreeing with the amber bar).
     act(() => vi.advanceTimersByTime(TROUBLE_MS));
@@ -221,7 +257,7 @@ describe("the header — the dog keys on trouble/lost, not the first not-live fr
     // Escalated to lost (15s) → the bloom stops, the orbit stills again and the mark is muted.
     act(() => vi.advanceTimersByTime(CONNECTION_LOST_MS - TROUBLE_MS));
     expect(markIsLive(container)).toBe(false);
-    expect(collieMark(container)?.getAttribute("class") ?? "").toMatch(/grayscale/);
+    expect(markState(container)).toBe("idle");
   });
 
   // The strip can be dismissed; the badge on the mark is what stays. The host reads the phone's own
@@ -243,14 +279,14 @@ describe("the header — the dog keys on trouble/lost, not the first not-live fr
       setOnline(true);
       const { container } = renderHeader(<Header bridge="connected" error onHome={() => {}} />);
       act(() => vi.advanceTimersByTime(CONNECTION_LOST_MS));
-      expect(badge(container)?.getAttribute("data-icon")).toBe("cloud-off");
+      expect(badge(container)?.getAttribute("data-icon")).toBe("bridge-unreachable");
     });
 
     it("is WifiOff while the phone says offline", () => {
       setOnline(false);
       const { container } = renderHeader(<Header bridge="connected" error onHome={() => {}} />);
       act(() => vi.advanceTimersByTime(CONNECTION_LOST_MS));
-      expect(badge(container)?.getAttribute("data-icon")).toBe("wifi-off");
+      expect(badge(container)?.getAttribute("data-icon")).toBe("offline");
     });
 
     // The saved-copy time left the bar with the "as of" badge (2026-10-07); the ribbon under the
@@ -281,7 +317,7 @@ describe("the header — a quiet crew member is not the phone's connection", () 
 
   it("stays at rest with an unreachable peer in the roster and a healthy lead", () => {
     const roster: ServerSummary[] = [
-      { id: "bluefin", name: "bluefin", isLead: true, reachable: true, protocol: "ok", lastSeenAt: 100_000 },
+      { id: "lodge", name: "lodge", isLead: true, reachable: true, protocol: "ok", lastSeenAt: 100_000 },
       { id: "workshop", name: "workshop", isLead: false, reachable: false, protocol: "ok", lastSeenAt: 1_000 },
     ];
     renderHeader(
@@ -388,6 +424,74 @@ describe("the header — the stacked identity", () => {
     expect(container.querySelector('img[src*="logo"]')).toBeNull();
   });
 
+  // THE MARK'S PLACE (calm load). The name and the mark's path arrive in one /api/config answer, and the
+  // mark's bytes need a second read that ends after the first paint. Until it lands the header holds a
+  // box of the picture's exact size, gap and alignment, so the word beside it never moves. jsdom has no
+  // layout, so the cases read the DOM: what stands before the box, what stands after it, and its size
+  // classes, then the same three facts on the image that replaces it.
+  describe("holds the mark's place while its bytes are read", () => {
+    const BOX = ["mr-1", "inline-block", "size-[1.15em]", "align-[-0.2em]"];
+    const config = (logo: boolean) => {
+      const base = { name: "reference", capabilities: {}, unsupportedKeys: [], notes: {} };
+      const mux = logo ? { ...base, logoUrl: "/api/mux/logo.svg" } : base;
+      return http.get("/api/config", () => HttpResponse.json({ push: false, vapidPublicKey: "", mux }));
+    };
+    /** What sits on each side of the element in the "on <mux>" line, as text. */
+    const neighbours = (el: Element | null) => [el?.previousSibling?.textContent, el?.nextSibling?.textContent];
+
+    beforeEach(() => __resetAuthedUrls());
+
+    it("draws an empty box of the final size where the image will stand, then swaps the image in without moving the word", async () => {
+      let release: () => void = () => undefined;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      server.use(
+        config(true),
+        http.get("/api/mux/logo.svg", async () => {
+          await gate;
+          return new HttpResponse("<svg/>", { headers: { "content-type": "image/svg+xml" } });
+        }),
+      );
+      const { container } = renderHeader(<Header bridge="connected" error={false} wordmark rightTrail={<SettingsGear />} />);
+      await waitFor(() => expect(screen.getByText(/^on /)).toBeInTheDocument());
+
+      // First paint with the name: the box is there, the picture is not.
+      const hold = container.querySelector('[data-slot="mux-logo-hold"]');
+      expect(hold).not.toBeNull();
+      expect(container.querySelector("img[src^='blob:']")).toBeNull();
+      for (const cls of BOX) expect(hold?.classList.contains(cls)).toBe(true);
+      expect(hold?.getAttribute("aria-hidden")).toBe("true");
+      const before = neighbours(hold);
+      expect(before).toEqual([" ", "reference"]);
+      expect(screen.getByText("on reference")).toBeInTheDocument();
+
+      release();
+      await waitFor(() => expect(container.querySelector("img[src^='blob:']")).not.toBeNull());
+      const logo = container.querySelector("img[src^='blob:']");
+      // The image carries the box's own classes and stands between the same two words.
+      for (const cls of BOX) expect(logo?.classList.contains(cls)).toBe(true);
+      expect(neighbours(logo)).toEqual(before);
+      expect(container.querySelector('[data-slot="mux-logo-hold"]')).toBeNull();
+    });
+
+    it("lets the box go once, when the read fails", async () => {
+      server.use(config(true), http.get("/api/mux/logo.svg", () => new HttpResponse(null, { status: 404 })));
+      const { container } = renderHeader(<Header bridge="connected" error={false} wordmark rightTrail={<SettingsGear />} />);
+      await waitFor(() => expect(screen.getByText(/^on /)).toBeInTheDocument());
+      await waitFor(() => expect(container.querySelector('[data-slot="mux-logo-hold"]')).toBeNull());
+      expect(container.querySelector("img[src^='blob:']")).toBeNull();
+      expect(screen.getByText("on reference")).toBeInTheDocument();
+    });
+
+    it("draws no box when the bridge named no mark", async () => {
+      server.use(config(false));
+      const { container } = renderHeader(<Header bridge="connected" error={false} wordmark rightTrail={<SettingsGear />} />);
+      await waitFor(() => expect(screen.getByText("on reference")).toBeInTheDocument());
+      expect(container.querySelector('[data-slot="mux-logo-hold"]')).toBeNull();
+    });
+  });
+
   // THE SHAPE. The two runs used to share one line, so the brand's ~55px came out of the
   // multiplexer name's budget and the name was what got the ellipsis — the operator's screenshot
   // had it down to a single letter. Stacked, they no longer compete — and the brand sits in a
@@ -427,7 +531,7 @@ describe("the header — the stacked identity", () => {
   });
 
   // THE BRAND NEVER GIVES WAY (2026-10-07). On a Pixel in airplane mode the dashboard row held the
-  // mark, the identity, a saved-copy badge, the "bluefin" and "default" chips and the gear, and the
+  // mark, the identity, a saved-copy badge, the "lodge" and "default" chips and the gear, and the
   // identity was the one thing allowed to shrink: it came out ~20px wide, "C." over "o". The row now
   // gives the shrink to the RIGHT cluster. jsdom lays nothing out, so a 390px viewport cannot be
   // measured here; what is pinned is the full right cluster at that width and the classes that
@@ -447,7 +551,7 @@ describe("the header — the stacked identity", () => {
         ),
       );
       const roster: ServerSummary[] = [
-        { id: "bluefin", name: "bluefin", isLead: true, reachable: true, protocol: "ok", lastSeenAt: 100_000 },
+        { id: "lodge", name: "lodge", isLead: true, reachable: true, protocol: "ok", lastSeenAt: 100_000 },
         { id: "workshop", name: "workshop", isLead: false, reachable: true, protocol: "ok", lastSeenAt: 100_000 },
       ];
       const { container } = renderHeader(
@@ -471,7 +575,7 @@ describe("the header — the stacked identity", () => {
 
       // The right cluster is FULL: both chips and the gear are in it.
       const right = container.querySelector<HTMLElement>('[data-slot="header-right"]');
-      const host = screen.getByRole("button", { name: /bluefin/ });
+      const host = screen.getByRole("button", { name: /lodge/ });
       const session = screen.getByRole("button", { name: /default/ });
       const gear = screen.getByRole("button", { name: "Settings" });
       for (const el of [host, session, gear]) expect(right?.contains(el)).toBe(true);
@@ -618,6 +722,7 @@ const SettingsLikeRoute = () => (
 );
 // The pane's shape, as a fourth type: `width="wide"` rather than the dashboard's `column`.
 const WideRoute = () => <HoistedRoute name="wide" width="wide" onHome={() => {}} />;
+const GridRoute = () => <HoistedRoute name="grid" width={1248} onHome={() => {}} />;
 
 function renderHoisted(initialEntry = "/") {
   const router = createMemoryRouter(
@@ -636,6 +741,7 @@ function renderHoisted(initialEntry = "/") {
           { path: "pane", element: <PaneRoute /> },
           { path: "settings", element: <SettingsLikeRoute /> },
           { path: "wide", element: <WideRoute /> },
+          { path: "grid", element: <GridRoute /> },
         ],
       },
     ],
@@ -775,6 +881,18 @@ describe("the ONE header — hoisted above the outlet", () => {
     expect(header?.className).toContain("max-w-screen-sm");
   });
 
+  it("gives a numeric claim exactly that many px, centred: the large-screen dashboard's grid (ADR 0158)", async () => {
+    const { container, go } = renderHoisted();
+    const header = container.querySelector("header")!;
+    await go("/grid");
+    expect(header.style.maxWidth).toBe("1248px");
+    expect(header.className).toContain("mx-auto");
+    expect(header.className).not.toContain("max-w-screen-sm");
+    await go("/settings");
+    expect(header.style.maxWidth).toBe("");
+    expect(header.className).toContain("max-w-screen-sm");
+  });
+
   it("gives the wide claim the md column, not the sm one the other routes take", async () => {
     // The third value, added when the PWA stopped locking to portrait. The pane and history screens
     // were `full`, which on a 1366px landscape iPad spread a header, two strips, a toolbar and a
@@ -894,5 +1012,302 @@ describe("the Settings gear — the update dot", () => {
     const newer = renderGear(updateInfo({ latest: "1.4.1", dismissedVersion: "1.4.0" }));
     await screen.findByRole("button", { name: "Settings, update available" });
     expect(newer.container.querySelector('[data-slot="update-dot"]')).not.toBeNull();
+  });
+});
+
+// ── THE APP UPDATING (2026-11-06) ────────────────────────────────────────────────────────────────
+//
+// The host reads `lib/bundle-apply.ts` and hands the mark `applying`; a tap on the mark then opens
+// the DASHBOARD from any route, and asks it to bring its update line into view. Driven through the
+// real self-updater the way the real poll drives it: a newer build id seen twice, under a hold, so
+// the self-updater waits instead of reloading and publishes its flag.
+describe("the header — the mark while the app updates", () => {
+  let stop: () => void;
+  beforeEach(() => {
+    __resetConnectionHealth();
+    sessionStorage.clear();
+    __resetServerBuild();
+    __resetReloadGuard();
+    __resetSelfUpdate();
+    __setReloadImpl(() => {});
+    __resetBundleFocus();
+    stop = startSelfUpdate();
+  });
+  afterEach(() => {
+    stop();
+    __resetReloadGuard();
+    __resetSelfUpdate();
+    __resetBundleFocus();
+  });
+
+  function applyBundle() {
+    act(() => {
+      holdReload("an-open-composer-draft");
+      observeServerBuild("1.5.0+new.1");
+      observeServerBuild("1.5.0+new.1");
+    });
+  }
+
+  /** The host above an outlet, a dashboard that reports where it is, and a settings route with a
+   *  mark tap of its own, so a case can tell the route's tap from the update's. */
+  function renderApp(initial: string, routeHome = vi.fn()) {
+    const router = createMemoryRouter(
+      [
+        {
+          id: ROOT_ROUTE_ID,
+          path: "/",
+          element: (
+            <AppHeaderHost bridge="connected" error={false}>
+              <Outlet />
+            </AppHeaderHost>
+          ),
+          children: [
+            { index: true, element: <><RouteHeader wordmark /><LocationProbe /></> },
+            { path: "settings", element: <><RouteHeader onHome={routeHome} /><LocationProbe /></> },
+          ],
+        },
+      ],
+      { initialEntries: [initial] },
+    );
+    return { ...render(<RouterProvider router={router} />), routeHome };
+  }
+
+  it("turns the mark in the update paint and names it, from the self-updater's own flag", () => {
+    const { container } = renderApp("/");
+    expect(markIsLive(container)).toBe(false);
+    applyBundle();
+    expect(markIsLive(container)).toBe(true);
+    expect(markState(container)).toBe("applying");
+    expect(screen.getByRole("button", { name: "Collie is updating the app. Open the dashboard." })).toBeInTheDocument();
+  });
+
+  it("a tap opens the dashboard from another route, in the same scope, and asks for the update line", async () => {
+    const { routeHome } = renderApp("/settings?s=collie-demo");
+    applyBundle();
+    await userEvent.click(screen.getByRole("button", { name: "Collie is updating the app. Open the dashboard." }));
+    expect(screen.getByTestId("loc").textContent).toBe("/?s=collie-demo");
+    expect(routeHome).not.toHaveBeenCalled();
+  });
+
+  it("from a pane opened out of a space, the tap skips the space and lands on the dashboard", async () => {
+    // `up` would step back onto the space, the pane's nearest parent. The update's tap names the
+    // dashboard itself.
+    const router = createMemoryRouter(
+      [
+        {
+          id: ROOT_ROUTE_ID,
+          path: "/",
+          element: (
+            <AppHeaderHost bridge="connected" error={false}>
+              <Outlet />
+            </AppHeaderHost>
+          ),
+          children: [
+            { index: true, element: <><RouteHeader wordmark /><LocationProbe /></> },
+            { path: "space/:id", element: <><RouteHeader /><LocationProbe /></> },
+            { path: "pane/:id", element: <><RouteHeader onHome={() => {}} /><LocationProbe /></> },
+          ],
+        },
+      ],
+      {
+        initialEntries: [
+          "/",
+          { pathname: "/space/w2", state: { from: "/" } },
+          { pathname: "/pane/w2:p1", state: { from: "/space/w2" } },
+        ],
+      },
+    );
+    render(<RouterProvider router={router} />);
+    applyBundle();
+    await userEvent.click(screen.getByRole("button", { name: "Collie is updating the app. Open the dashboard." }));
+    expect(screen.getByTestId("loc").textContent).toBe("/");
+  });
+
+  it("a tap on the dashboard stays there and still asks for the update line", async () => {
+    renderApp("/");
+    applyBundle();
+    const asked = vi.fn();
+    const off = subscribeBundleFocus(asked);
+    try {
+      await userEvent.click(screen.getByRole("button", { name: "Collie is updating the app. Open the dashboard." }));
+    } finally {
+      off();
+    }
+    expect(screen.getByTestId("loc").textContent).toBe("/");
+    expect(asked).toHaveBeenCalled();
+    expect(bundleFocusPending()).toBe(true);
+  });
+
+  it("with nothing updating, the tap is the route's own and asks for nothing", async () => {
+    const { routeHome } = renderApp("/settings");
+    await userEvent.click(screen.getByRole("button", { name: "Collie home" }));
+    expect(routeHome).toHaveBeenCalledOnce();
+    expect(screen.getByTestId("loc").textContent).toBe("/settings");
+    expect(bundleFocusPending()).toBe(false);
+  });
+
+  it("from /new?machine=peer opened from /?h=peer, tapping the mark while updating steps back (POP) to /?h=peer", async () => {
+    const router = createMemoryRouter(
+      [
+        {
+          id: ROOT_ROUTE_ID,
+          path: "/",
+          element: (
+            <AppHeaderHost bridge="connected" error={false}>
+              <Outlet />
+            </AppHeaderHost>
+          ),
+          children: [
+            { index: true, element: <><RouteHeader wordmark /><LocationProbe /></> },
+            { path: "new", element: <><RouteHeader onHome={() => {}} /><LocationProbe /></> },
+            { path: "new/add", element: <><RouteHeader onHome={() => {}} /><LocationProbe /></> },
+            { path: "trick/:paneId", element: <><RouteHeader onHome={() => {}} /><LocationProbe /></> },
+            { path: "pane/:id", element: <><RouteHeader onHome={() => {}} /><LocationProbe /></> },
+          ],
+        },
+      ],
+      {
+        initialEntries: [
+          "/?h=peer",
+          { pathname: "/new", search: "?machine=peer", state: { from: "/?h=peer" } },
+        ],
+      },
+    );
+    render(<RouterProvider router={router} />);
+    applyBundle();
+    await userEvent.click(screen.getByRole("button", { name: "Collie is updating the app. Open the dashboard." }));
+    expect(screen.getByTestId("loc").textContent).toBe("/?h=peer");
+    expect(router.state.historyAction).toBe("POP");
+  });
+
+  it("from /new/add?kind=agent&machine=peer&s=work while updating, tapping the mark lands on /?h=peer&s=work", async () => {
+    const router = createMemoryRouter(
+      [
+        {
+          id: ROOT_ROUTE_ID,
+          path: "/",
+          element: (
+            <AppHeaderHost bridge="connected" error={false}>
+              <Outlet />
+            </AppHeaderHost>
+          ),
+          children: [
+            { index: true, element: <><RouteHeader wordmark /><LocationProbe /></> },
+            { path: "new/add", element: <><RouteHeader onHome={() => {}} /><LocationProbe /></> },
+          ],
+        },
+      ],
+      {
+        initialEntries: [
+          "/?h=peer&s=work",
+          { pathname: "/new/add", search: "?kind=agent&machine=peer&s=work", state: { from: "/new?machine=peer&s=work" } },
+        ],
+      },
+    );
+    render(<RouterProvider router={router} />);
+    applyBundle();
+    await userEvent.click(screen.getByRole("button", { name: "Collie is updating the app. Open the dashboard." }));
+    expect(screen.getByTestId("loc").textContent).toBe("/?h=peer&s=work");
+    expect(router.state.historyAction).toBe("REPLACE");
+  });
+
+  it("from /trick/:paneId opened from /?h=peer while updating, tapping the mark steps back (POP) to /?h=peer", async () => {
+    const router = createMemoryRouter(
+      [
+        {
+          id: ROOT_ROUTE_ID,
+          path: "/",
+          element: (
+            <AppHeaderHost bridge="connected" error={false}>
+              <Outlet />
+            </AppHeaderHost>
+          ),
+          children: [
+            { index: true, element: <><RouteHeader wordmark /><LocationProbe /></> },
+            { path: "trick/:paneId", element: <><RouteHeader onHome={() => {}} /><LocationProbe /></> },
+          ],
+        },
+      ],
+      {
+        initialEntries: [
+          "/?h=peer",
+          { pathname: "/trick/trick%3Alodge%3Alegs%3Alegs", state: { from: "/?h=peer" } },
+        ],
+      },
+    );
+    render(<RouterProvider router={router} />);
+    applyBundle();
+    await userEvent.click(screen.getByRole("button", { name: "Collie is updating the app. Open the dashboard." }));
+    expect(screen.getByTestId("loc").textContent).toBe("/?h=peer");
+    expect(router.state.historyAction).toBe("POP");
+  });
+
+  it("from a lead pane whose state.from carried a peer scope from a sideways switch, tapping the mark lands on /", async () => {
+    const router = createMemoryRouter(
+      [
+        {
+          id: ROOT_ROUTE_ID,
+          path: "/",
+          element: (
+            <AppHeaderHost bridge="connected" error={false}>
+              <Outlet />
+            </AppHeaderHost>
+          ),
+          children: [
+            { index: true, element: <><RouteHeader wordmark /><LocationProbe /></> },
+            { path: "pane/:id", element: <><RouteHeader onHome={() => {}} /><LocationProbe /></> },
+          ],
+        },
+      ],
+      {
+        initialEntries: [
+          "/?h=peer",
+          { pathname: "/pane/w1:p1", state: { from: "/space/w1?h=peer" } },
+        ],
+      },
+    );
+    render(<RouterProvider router={router} />);
+    applyBundle();
+    await userEvent.click(screen.getByRole("button", { name: "Collie is updating the app. Open the dashboard." }));
+    expect(screen.getByTestId("loc").textContent).toBe("/");
+    expect(router.state.historyAction).toBe("REPLACE");
+  });
+});
+
+// ── THE LINK COMING BACK (2026-11-07) ───────────────────────────────────────────────────────────
+// The connection strip fires the reconnection (`lib/reconnected.ts`); the host reads it and passes it
+// to the mark for exactly one turn. These cases hold the host's half: the class arrives, it leaves
+// after one turn, and the tap keeps its ordinary meaning in between.
+describe("the header — the mark when the link comes back", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    __resetReconnected();
+  });
+  afterEach(() => {
+    __resetReconnected();
+    vi.useRealTimers();
+  });
+
+  it("turns the mark in the reconnected state for one turn, then rests", () => {
+    const { container } = renderHeader(<Header bridge="connected" error={false} wordmark />);
+    expect(markIsLive(container)).toBe(false);
+    act(() => showReconnected(ORBIT_TURN_MS));
+    expect(markIsLive(container)).toBe(true);
+    expect(markState(container)).toBe("reconnected");
+    expect(screen.getByRole("button", { name: "Collie home, reconnected" })).toBeInTheDocument();
+    act(() => vi.advanceTimersByTime(ORBIT_TURN_MS - 1));
+    expect(markState(container)).toBe("reconnected");
+    act(() => vi.advanceTimersByTime(1));
+    expect(markState(container)).toBe("rest");
+    expect(markIsLive(container)).toBe(false);
+    expect(screen.getByRole("button", { name: "Collie home" })).toBeInTheDocument();
+  });
+
+  it("keeps the route's own tap during the turn", () => {
+    const onHome = vi.fn();
+    renderHeader(<Header bridge="connected" error={false} onHome={onHome} />);
+    act(() => showReconnected(ORBIT_TURN_MS));
+    act(() => screen.getByRole("button", { name: "Collie home, reconnected" }).click());
+    expect(onHome).toHaveBeenCalledTimes(1);
   });
 });

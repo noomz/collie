@@ -89,54 +89,132 @@ export function raisesKeyboard(el: EventTarget | null): boolean {
   return el instanceof HTMLElement && el.isContentEditable === true;
 }
 
-export function useKeyboardOpen(): boolean {
-  const [open, setOpen] = useState(false);
+/**
+ * Whether a field that types has focus, and for `lingerMs` after focus left it. Separate from
+ * {@link useKeyboardOpen} on purpose: that hook answers from the height, and the height races the
+ * media query change that the keyboard causes. Focus is set about 100 ms before the keyboard resizes
+ * the page, so it is already true when the query flips.
+ *
+ * The linger exists because the keyboard needs a moment to close after focus leaves. A tap on a tab
+ * or a button moves focus at mousedown, while the page is still short. A class that dropped in that
+ * moment would unmount the control under the finger before its click.
+ */
+export function useTypingFocus(lingerMs = 0): boolean {
+  const [typing, setTyping] = useState<boolean>(() => raisesKeyboard(document.activeElement));
   useEffect(() => {
-    const vv = window.visualViewport;
-    if (!vv) return;
-    let baseline = vv.height;
-    let baselineWidth = vv.width;
-    // The previous HEIGHT answer, kept here rather than read back out of React state: `update` is a
-    // stable closure registered once, so it would capture the first `open` forever. This is the
-    // input the hysteresis above needs, and it must be the value the last event produced, not the
-    // value the last render saw. Focus does not feed it: the hysteresis is about the height only.
-    let wasOpen = false;
-    // The field that has focus, kept from the events: on focusout `relatedTarget` is where focus goes
-    // next, so a move between two fields never holds <body> even for the instant between the events
-    // (React batches the two answers into one render either way; this keeps each answer exact).
-    let focused: EventTarget | null = document.activeElement;
-    const answer = () => setOpen(wasOpen && raisesKeyboard(focused));
-    const update = () => {
-      // A width change is an orientation/layout change, not the keyboard — re-baseline so a portrait
-      // baseline doesn't read as "open" in landscape.
-      if (vv.width !== baselineWidth) {
-        baselineWidth = vv.width;
-        baseline = vv.height;
-        wasOpen = false;
-        answer();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const clear = () => {
+      clearTimeout(timer);
+      timer = undefined;
+    };
+    // A field can take focus between the render and this effect.
+    setTyping(raisesKeyboard(document.activeElement));
+    const onFocusIn = (e: FocusEvent) => {
+      if (raisesKeyboard(e.target)) {
+        clear();
+        setTyping(true);
         return;
       }
-      baseline = Math.max(baseline, vv.height);
-      wasOpen = nextKeyboardOpen(wasOpen, baseline, vv.height);
-      answer();
-    };
-    const onFocusIn = (e: FocusEvent) => {
-      focused = e.target;
-      answer();
+      // With a linger the focusout before this event already started the timer.
+      if (lingerMs > 0) return;
+      setTyping(false);
     };
     const onFocusOut = (e: FocusEvent) => {
-      focused = e.relatedTarget;
-      answer();
+      clear();
+      if (raisesKeyboard(e.relatedTarget)) {
+        setTyping(true);
+        return;
+      }
+      if (lingerMs <= 0) {
+        setTyping(false);
+        return;
+      }
+      timer = setTimeout(() => setTyping(false), lingerMs);
     };
-    update();
-    vv.addEventListener("resize", update);
     document.addEventListener("focusin", onFocusIn);
     document.addEventListener("focusout", onFocusOut);
     return () => {
-      vv.removeEventListener("resize", update);
+      clear();
       document.removeEventListener("focusin", onFocusIn);
       document.removeEventListener("focusout", onFocusOut);
     };
-  }, []);
+  }, [lingerMs]);
+  return typing;
+}
+
+/**
+ * Watch the keyboard answer outside React: `onChange` gets the answer now and on every change, and the
+ * returned function stops the watch. The state machine of {@link useKeyboardOpen}, in one place, so a
+ * reader that is not a component (lib/hardware-keyboard.ts) gets the same answer the composer does.
+ */
+export function watchKeyboardOpen(onChange: (open: boolean) => void): () => void {
+  const vv = window.visualViewport;
+  if (!vv) return () => {};
+  let baseline = vv.height;
+  let baselineWidth = vv.width;
+  // The previous HEIGHT answer, kept here rather than read back out of React state: `update` is a
+  // stable closure registered once, so it would capture the first `open` forever. This is the
+  // input the hysteresis above needs, and it must be the value the last event produced, not the
+  // value the last render saw. Focus does not feed it: the hysteresis is about the height only.
+  let wasOpen = false;
+  // The field that has focus, kept from the events: on focusout `relatedTarget` is where focus goes
+  // next, so a move between two fields never holds <body> even for the instant between the events
+  // (React batches the two answers into one render either way; this keeps each answer exact).
+  let focused: EventTarget | null = document.activeElement;
+  const answer = () => onChange(wasOpen && raisesKeyboard(focused));
+  const update = () => {
+    // A width change is an orientation/layout change, not the keyboard — re-baseline so a portrait
+    // baseline doesn't read as "open" in landscape.
+    if (vv.width !== baselineWidth) {
+      baselineWidth = vv.width;
+      baseline = vv.height;
+      wasOpen = false;
+      answer();
+      return;
+    }
+    baseline = Math.max(baseline, vv.height);
+    wasOpen = nextKeyboardOpen(wasOpen, baseline, vv.height);
+    answer();
+  };
+  const onFocusIn = (e: FocusEvent) => {
+    focused = e.target;
+    answer();
+  };
+  const onFocusOut = (e: FocusEvent) => {
+    focused = e.relatedTarget;
+    answer();
+  };
+  update();
+  vv.addEventListener("resize", update);
+  document.addEventListener("focusin", onFocusIn);
+  document.addEventListener("focusout", onFocusOut);
+  return () => {
+    vv.removeEventListener("resize", update);
+    document.removeEventListener("focusin", onFocusIn);
+    document.removeEventListener("focusout", onFocusOut);
+  };
+}
+
+export function useKeyboardOpen(): boolean {
+  const [open, setOpen] = useState(false);
+  useEffect(() => watchKeyboardOpen(setOpen), []);
   return open;
+}
+
+let isSoftKeyboardOpen = false;
+
+/** Whether the on-screen keyboard is up now, for code outside React. False until {@link trackSoftKeyboard} runs. */
+export function isSoftKeyboardUp(): boolean {
+  return isSoftKeyboardOpen;
+}
+
+/** Keep {@link isSoftKeyboardUp} current. The root listener starts it once and stops it on unmount. */
+export function trackSoftKeyboard(): () => void {
+  const stop = watchKeyboardOpen((open) => {
+    isSoftKeyboardOpen = open;
+  });
+  return () => {
+    stop();
+    isSoftKeyboardOpen = false;
+  };
 }

@@ -11,7 +11,7 @@ lives in the README. Security requirements in [docs/security.md](security.md) ap
 - [Front doors, one product at a time](#front-doors-one-product-at-a-time): Tailscale, Cloudflare Tunnel,
   Nginx Proxy Manager, NetBird, Caddy
 - [Serving Collie under a path](#serving-collie-under-a-path)
-- [Several Collies on one host](#several-collies-on-one-host)
+- [One instance per user on one host](#one-instance-per-user-on-one-host)
 - [Multiple Collie instances on one host](#multiple-collie-instances-on-one-host)
 - [The standby door — a crew's failover path](#the-standby-door--a-crews-failover-path)
 
@@ -157,8 +157,11 @@ serve as the access gate.
 - Forward-auth redirects on API requests are treated as 401s to expose the login UI. Authentik
   setups should route `/auth/` to `/outpost.goauthentik.io/start`.
 - Without a proxy on `/auth/`, Collie answers `404` there. The page now tells an unpaired device
-  to run `collie pair` and enter the code in Settings. It never redirects, because the path
-  belongs to your proxy.
+  to run `collie pair` and enter the code in Settings. By default it never redirects, because the
+  path belongs to your proxy; only `COLLIE_AUTH_RETURN=1`, below, turns it into a redirect.
+- Set `COLLIE_AUTH_RETURN=1` when your front door signs in on every path and has no page of its
+  own at `/auth/`, as a tunnel with built-in sign-in does. Collie then answers `/auth/` with a
+  `303` to the app, so the "Sign in" link of the "Access refused" strip lands back in the app.
 
 ```caddyfile
 collie.example.com {
@@ -539,7 +542,7 @@ on its own: it tears down the mapping its record names before it publishes the n
 
 ---
 
-## Several Collies on one host
+## One instance per user on one host
 
 To host independent instances per user on a shared system ([ADR 0001](../.adr/0001-one-managed-front-door.md)):
 
@@ -572,34 +575,59 @@ instance with its own service unit and config on the same host
 Use this setup to run a second, distinct Collie on the same machine. Examples include running a
 stable release alongside a working copy, or running a second multiplexer (`tmux`/`zellij`) next to
 the Herdr-managed default. Each instance gets a dedicated port, config, state directory, and
-service unit. This differs from [Several Collies on one host](#several-collies-on-one-host), which
+service unit. This differs from [One instance per user on one host](#one-instance-per-user-on-one-host), which
 allocates one instance per Unix user. Here, one user runs multiple instances.
 
 ### Create the second instance
 
-Set `COLLIE_INSTANCE=<name>` to name the instance. The name must match `[a-z0-9-]{1,16}`. A named
-instance also requires an explicit `COLLIE_PORT`. The CLI exits with an error if this port is
-missing; it infers no default value.
+An instance is named by its full name. The first instance on a host is `collie`. Another one is
+`collie-` and 1 to 16 characters of `[a-z0-9-]`, for example `collie-next`. Inside Collie the
+variable `COLLIE_INSTANCE` holds the short part, `next`, and is absent for `collie`. A named instance
+also requires an explicit `COLLIE_PORT`. The CLI exits with an error if this port is missing; it
+infers no default value.
 
 Create `~/.config/herdr/plugins/config/herdr.collie-<name>/.env`:
 
 ```bash
-COLLIE_INSTANCE=<name>        # required — [a-z0-9-], max 16 chars
+COLLIE_INSTANCE=<name>        # required — the short part: next for collie-next
 COLLIE_PORT=8788              # required for a named instance — no default is inferred
 # Unset, this defaults to ~/.local/state/collie, with no instance suffix
 COLLIE_STATE_DIR=/home/you/.local/state/collie-<name>
 ```
 
-`COLLIE_INSTANCE`, `COLLIE_PORT`, and `COLLIE_STATE_DIR` can all reside in that `.env` file. The
-merged environment resolves the instance. `HERDR_PLUGIN_CONFIG_DIR` overrides the directory where
-the CLI searches for configuration.
+Files and process lists keep the short word (`COLLIE_INSTANCE=next`, `--instance next` in a unit).
+Collie's output and your commands use the full name.
+
+| You type or read | The file holds |
+| --- | --- |
+| `collie status --instance collie-next` | `COLLIE_INSTANCE=next` in `herdr.collie-next/.env` |
+| `collie status --instance collie` | no `COLLIE_INSTANCE` line in `herdr.collie/.env` |
+| `instance  collie-next` in `collie status` | `ExecStart=... _exec-bridge --instance next` in `collie-next.service` |
+
+`COLLIE_INSTANCE`, `COLLIE_PORT`, and `COLLIE_STATE_DIR` can all reside
+in that `.env` file. The merged environment resolves the instance. `HERDR_PLUGIN_CONFIG_DIR`
+overrides the directory where the CLI searches for configuration.
+
+The config folder, the unit (`collie-<name>.service`), the launchd label (`herdr.collie-<name>`), the
+state folder, the log (`collie-<name>.log`) and the `tailscale serve` handler record are named
+`collie-<name>`, the instance's full name. A crew member id is `<host>-<name>`, for example
+`lodge-next` for the instance `collie-next`.
+
+If `COLLIE_INSTANCE` holds a full name by mistake (`COLLIE_INSTANCE=collie-next`), only
+`herdr.collie-next` exists, and no Collie ever ran under the doubled name `collie-collie-next`, the
+command stops with the fix. When the value is in the `.env` file, it says to write
+`COLLIE_INSTANCE=next`, not `collie-next`, in that file. When it is only in your environment, it says
+to set `COLLIE_INSTANCE=next`, or to use `--instance collie-next`. An install
+an older Collie already ran under the doubled name keeps that name and keeps working; `collie doctor`
+says so in one note.
 
 ### Run a service unit per instance
 
 `collie start` writes the unit when the environment sets the instance. The operator does not write
 it by hand. On macOS it writes a launchd plist under `~/Library/LaunchAgents/` instead. The unit
 sets `COLLIE_PORT`, `COLLIE_INSTANCE`, `COLLIE_PLUGIN_ROOT`, `HERDR_PLUGIN_CONFIG_DIR`, and
-`EnvironmentFile=-<config dir>/.env`. `--instance <name>` on `ExecStart` exists solely so two
+`EnvironmentFile=-<config dir>/.env`. Here `<name>` is the short part, `next` for the instance
+`collie-next`. `--instance <name>` on `ExecStart` exists solely so two
 instances that share one binary can distinguish their bridges (`cli/unit.ts` `systemdUnit()`):
 
 ```ini
@@ -614,23 +642,27 @@ EnvironmentFile=-<config dir>/.env
 The CLI maintains a per-instance `tailscale serve` handler file, so running `unserve` on one
 instance does not delete the mapping for another.
 
+Instances that share one install also share its files, so an update started on one restarts only that
+one: the others keep running the old bridge until `collie restart --instance collie-<name>`, and
+`collie status` on each names the restart while the two differ.
+
 ### Target a named instance from the CLI
 
 Every CLI verb (`pair`, `devices`, `url`, `qr`, `crew …`, `logs`, `push-test`, …) resolves its
-target instance from the process environment. Set `COLLIE_INSTANCE` before invoking the verb:
+target instance from `--instance` with the full name, or from `COLLIE_INSTANCE` with the short part:
 
 ```bash
-COLLIE_INSTANCE=next bin/collie pair
+bin/collie pair --instance collie-next
 COLLIE_INSTANCE=next bin/collie devices list
 ```
 
-Without `COLLIE_INSTANCE`, the CLI queries Herdr. Herdr tracks only the unsuffixed plugin, so the
-command executes against the first instance. Always set `COLLIE_INSTANCE` explicitly when running
+Without either, the CLI queries Herdr. Herdr tracks only the unsuffixed plugin, so the
+command executes against the first instance. Always name the instance explicitly when running
 multiple instances on one host to avoid modifying the wrong instance.
 
 ### The refusal rule
 
-If `COLLIE_INSTANCE` is set but `herdr.collie-<name>/.env` is missing, the CLI exits with an error.
+If `COLLIE_INSTANCE=<name>` is set but `herdr.collie-<name>/.env` is missing, the CLI exits with an error.
 It does not fall back to another instance's configuration.
 
 ### Pairing is per instance
@@ -638,7 +670,7 @@ It does not fall back to another instance's configuration.
 `collie pair` writes a pairing code to that instance's state directory. The QR it prints encodes
 that instance's own URL, since each instance has its own state directory and, via
 `COLLIE_PUBLIC_URL` or its own port, its own front door. Open that instance's specific URL on the
-phone and enter the code under Settings → System → Paired devices. A code minted for one instance cannot
+phone and enter the code under Settings → Devices and machines → Paired devices. A code minted for one instance cannot
 pair a device to any other instance
 ([Pair a device](security.md#pair-a-device--the-write-credential)).
 
@@ -647,8 +679,7 @@ pair a device to any other instance
 ## The standby door — a crew's failover path
 
 For [crew](../CREW_PROTOCOL.md) deployments. Configures a pre-authorized deputy to take over if the
-lead becomes unreachable ([ADR 0027](../.adr/0027-the-deputy-is-named-ahead-of-time.md),
-[ADR 0028](../.adr/0028-the-standby-door-is-a-second-listener.md),
+lead becomes unreachable ([ADR 0144](../.adr/0144-one-lead-one-door-and-the-operator-moves-the-crown.md),
 [`CREW_PROTOCOL.md` §18](../CREW_PROTOCOL.md)).
 
 Deputy and lead settings:

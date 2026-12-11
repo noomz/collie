@@ -1,9 +1,10 @@
 import { join, win32 } from "node:path";
 
+import { defaultPartsRoot, partsRoot } from "../bridge/inside/links.ts";
 import { collieBinary, HOST, type Host } from "../bridge/host.ts";
 import { HERDR_CORE_MUX } from "../bridge/mux/herdr-core/adapter.ts";
 import type { CliContext, EnvVars } from "./context.ts";
-import { instanceSuffix, PLUGIN_ID } from "./context.ts";
+import { storedInstanceValue } from "../bridge/instance-name.ts";
 
 // The service definition, as a pure function of where things are. The shell wrote these with a
 // heredoc straight into `~/.config/systemd/user` and `~/Library/LaunchAgents`, so the only way to
@@ -14,35 +15,46 @@ import { instanceSuffix, PLUGIN_ID } from "./context.ts";
 //   WantedBy=default.target -> RunAtLoad          Restart=on-failure -> KeepAlive/SuccessfulExit
 //   RestartSec=5            -> ThrottleInterval   WorkingDirectory   -> WorkingDirectory
 // No analogue on launchd: StartLimitIntervalSec (it has no start limit), NoNewPrivileges,
-// PrivateTmp — the agent is simply less confined. No ProcessType either: Background throttles CPU
-// and I/O, and the bridge answers a phone. The Windows task is the third, further down.
+// PrivateTmp — the agent is simply less confined. launchd-only: ProcessType=Interactive. With no
+// ProcessType launchd lightly throttles CPU and I/O for a user agent, and the bridge is latency
+// bound (it polls the multiplexer and types for a phone), so under load its screen reads time out.
+// Interactive is what launchd gives the app in front, the highest a user agent gets without root.
+// The Windows task is the third, further down.
 
-/** The systemd `--user` unit name, and the launchd label (the plugin id, so `launchctl print` names the job as `herdr plugin list` names the plugin). */
-export const UNIT_NAME = "collie";
-export const AGENT_LABEL = PLUGIN_ID;
+// The names of the instance's own files live in `bridge/instance-files.ts`, beside the guard that
+// reads them (ADR 0194); re-exported here for the writers.
+export {
+  AGENT_LABEL,
+  agentFileInUse,
+  agentFilePath,
+  agentFilePaths,
+  agentLabel,
+  logFileName,
+  OTHER_AGENT_LABEL,
+  otherAgentFilePath,
+  otherAgentLabel,
+  pidFileName,
+  scheduledTaskName,
+  TASK_NAME,
+  taskFilePath,
+  UNIT_NAME,
+  unitFilePath,
+  unitName,
+} from "../bridge/instance-files.ts";
+import { agentLabel, logFileName } from "../bridge/instance-files.ts";
 
-// Every name below is a function of the instance suffix, and every one of them returns the constant
-// above when there is none — a host that never sets `COLLIE_INSTANCE` sees the same unit, the same
-// label and the same filenames it saw before the knob existed.
-
-/** The systemd `--user` unit name for this instance: `collie`, or `collie-v1`. */
-export const unitName = (instance: string | null): string => `${UNIT_NAME}${instanceSuffix(instance)}`;
-
-/** The launchd label for this instance: `herdr.collie`, or `herdr.collie-v1`. */
-export const agentLabel = (instance: string | null): string =>
-  `${AGENT_LABEL}${instanceSuffix(instance)}`;
-
-/** The pidfile's basename — the unsupervised tier's record of its own bridge. */
-export const pidFileName = (instance: string | null): string => `collie${instanceSuffix(instance)}.pid`;
-
-/** The log basename, written by the unsupervised tier and read back by `collie logs`. */
-export const logFileName = (instance: string | null): string => `collie${instanceSuffix(instance)}.log`;
+/**
+ * The name a service definition carries, in the form 1.31.0 wrote (ADR 0194): the short word
+ * (`next` for `collie-next`), or null for `collie`, whose definition names no instance. An older
+ * build reads and matches exactly this after a roll back, so the marker and the value stay its form.
+ */
+const definitionName = (instance: string): string | null => storedInstanceValue(instance);
 
 export interface ServiceSpec {
   /** The Collie checkout. */
   root: string;
-  /** The instance suffix, or `null`. Names the unit, the label, the log and the argv marker. */
-  instance: string | null;
+  /** The instance's full name (`collie`, `collie-v1`). Names the unit, the label, the log and the argv marker. */
+  instance: string;
   /** The supervised program: `<root>/bin/collie`. */
   binary: string;
   configDir: string;
@@ -64,6 +76,13 @@ export interface ServiceSpec {
    * session the bridge dials, and a unit that dropped them would dial the `default` one.
    */
   core: { session: string; socket: string } | null;
+  /**
+   * The linked parts folder (M99 spec 09) when the CLI's is not the default `~/.config/collie/inside`
+   * (an absolute `XDG_CONFIG_HOME` or `COLLIE_PARTS_DIR` in the shell), else absent. A supervised
+   * bridge does not inherit the shell, so without this line `collie link` would write the record in
+   * one folder and the bridge read another.
+   */
+  partsDir?: string | null;
 }
 
 /**
@@ -83,21 +102,20 @@ export function serviceSpec(ctx: CliContext, tailscaleHosts = "", host: Host = H
     port: ctx.port,
     tailscaleHosts,
     core: coreOf(ctx),
+    partsDir: partsDirOf(ctx),
   };
+}
+
+/** The parts folder to pin in the unit, or null when it is the default one both sides resolve alone. */
+function partsDirOf(ctx: CliContext): string | null {
+  const root = partsRoot(ctx.env, ctx.home);
+  return root === defaultPartsRoot(ctx.home) ? null : root;
 }
 
 /** The core's pass-through, when this install drives herdr-core by name (`COLLIE_MUX`, written by `collie start` for an auto-pick too). */
 function coreOf(ctx: CliContext): ServiceSpec["core"] {
   if ((ctx.env.COLLIE_MUX ?? "").trim() !== HERDR_CORE_MUX) return null;
   return { session: (ctx.env.HC_SESSION ?? "").trim(), socket: (ctx.env.HC_SOCKET ?? "").trim() };
-}
-
-export function unitFilePath(home: string, instance: string | null = null): string {
-  return join(home, ".config", "systemd", "user", `${unitName(instance)}.service`);
-}
-
-export function agentFilePath(home: string, instance: string | null = null): string {
-  return join(home, "Library", "LaunchAgents", `${agentLabel(instance)}.plist`);
 }
 
 /**
@@ -107,11 +125,13 @@ export function agentFilePath(home: string, instance: string | null = null): str
  */
 export function bridgeCommand(spec: ServiceSpec): string[] {
   const argv = [spec.binary, "_exec-bridge"];
-  // A suffixed instance carries `--instance <name>`, and that is the ONLY reason the flag exists:
+  // A named instance carries `--instance <short word>`, and that is the ONLY reason the flag exists:
   // two instances out of one checkout share a binary path, so without it the pidfile predicate
   // ({@link isOurBridge}) could not tell one bridge from the other and `start` on the second could
   // kill the first. `_exec-bridge` ignores the argument — the instance travels in the environment.
-  if (spec.instance !== null) argv.push("--instance", spec.instance);
+  // `collie` carries none. Both are byte for byte what 1.31.0 wrote, so its matcher still finds them.
+  const marker = definitionName(spec.instance);
+  if (marker !== null) argv.push("--instance", marker);
   return argv;
 }
 
@@ -133,13 +153,17 @@ export function bridgeEnvironment(spec: ServiceSpec): EnvVars {
     HERDR_PLUGIN_CONFIG_DIR: spec.configDir,
     COLLIE_PLUGIN_ROOT: spec.root,
   };
-  // Only when there is one: an unsuffixed instance's unit and plist are unchanged by this knob's
+  // Only for a named instance: the first instance's unit and plist are unchanged by this knob's
   // existence. It is passed so the supervised process resolves the same context the CLI did —
-  // notably `collie logs` and the pidfile, which are named after the instance.
-  if (spec.instance !== null) env.COLLIE_INSTANCE = spec.instance;
+  // notably `collie logs` and the pidfile, which are named after the instance. The short word, as
+  // 1.31.0 wrote it: an older build started from this unit after a roll back must read it.
+  const stored = definitionName(spec.instance);
+  if (stored !== null) env.COLLIE_INSTANCE = stored;
   // Assigned, never unconditionally: see {@link ServiceSpec.tailscaleHosts} — an empty value written
   // here is a lockout, not a default, so nothing is written at all.
   if (spec.tailscaleHosts !== "") env.COLLIE_TAILSCALE_HOSTS = spec.tailscaleHosts;
+  // Only when moved: every unit of a default install stays as it was.
+  if (spec.partsDir !== undefined && spec.partsDir !== null) env.COLLIE_PARTS_DIR = spec.partsDir;
   // herdr-core only, so no other install's unit changes by this knob's existence. Each core variable
   // is written only when set, for the same reason the allowlist is: an empty value would replace a
   // session the operator chose with the default one.
@@ -172,7 +196,7 @@ export function bakedTailscaleHosts(text: string | null): string {
 export function systemdUnit(spec: ServiceSpec): string {
   const env = bridgeEnvironment(spec);
   return `[Unit]
-Description=Collie${spec.instance === null ? "" : ` (instance ${spec.instance})`}
+Description=Collie${definitionName(spec.instance) === null ? "" : ` (instance ${spec.instance})`}
 After=default.target
 # Never give up restarting — a phone-only operator can't run 'systemctl reset-failed'.
 StartLimitIntervalSec=0
@@ -244,6 +268,8 @@ ${envEntries}
     </dict>
     <key>ThrottleInterval</key>
     <integer>5</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>StandardOutPath</key>
     <string>${xmlEscape(join(spec.configDir, logFileName(spec.instance)))}</string>
     <key>StandardErrorPath</key>
@@ -315,11 +341,6 @@ export interface TaskOptions {
   conhost: string | null;
 }
 
-/** The task file Collie registers from, kept beside `.env` like the unit beside the user units. */
-export function taskFilePath(configDir: string, instance: string | null, host: Host = HOST): string {
-  return host.path.join(configDir, `${agentLabel(instance)}.task.xml`);
-}
-
 /**
  * The launcher's argv after the binary. Paths only, like {@link bridgeEnvironment}, because Task
  * Scheduler has no per-task environment: the values travel as `KEY=value` words that `_supervise`
@@ -328,7 +349,8 @@ export function taskFilePath(configDir: string, instance: string | null, host: H
  */
 export function superviseArgs(spec: ServiceSpec): string[] {
   const argv = ["_supervise"];
-  if (spec.instance !== null) argv.push("--instance", spec.instance);
+  const marker = definitionName(spec.instance);
+  if (marker !== null) argv.push("--instance", marker);
   for (const [k, v] of Object.entries(bridgeEnvironment(spec))) argv.push(`${k}=${v}`);
   return argv;
 }
@@ -403,7 +425,7 @@ export function taskXml(spec: ServiceSpec, opts: TaskOptions): string {
   const action = taskAction(spec, opts.conhost);
   return `<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Collie${spec.instance === null ? "" : ` (instance ${xmlAscii(spec.instance)})`}</Description>
+    <Description>Collie${definitionName(spec.instance) === null ? "" : ` (instance ${xmlAscii(spec.instance)})`}</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>

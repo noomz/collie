@@ -13,6 +13,11 @@
 // `collie mux list` reads the live bridges without dialling them. A record without them (a bridge of
 // an older build) still parses and reads as unknown. The emitter ignores all three.
 //
+// `inside` is optional too (M99 spec 01): `{ "wire": 1, "socket": "/abs/<stateDir>/inside/sock" }`, the
+// socket an inside part dials (bridge/inside/WIRE.md) and the wire version it speaks there. A part reads
+// this folder to find every live bridge of the machine, and dials only a socket whose version it speaks.
+// A record without it is a bridge that serves no inside wire. The emitter ignores it.
+//
 // and removes it on a clean stop. The emitter (`collie beacon emit`) reads the folder, deletes the
 // file of a bridge whose pid is gone or was reused, and writes the edge into every live target's
 // spool, hashing a prompt with that target's own salt. No live target: the emitter writes into its
@@ -23,6 +28,7 @@
 
 import { createHash } from "node:crypto";
 import { isAbsolute, join } from "node:path";
+import { DEFAULT_INSTANCE, isInstanceName, storedInstanceValue } from "../instance-name.ts";
 
 import { asJsonNumber, asJsonObject, asJsonString, parseJson, type JsonValue } from "../../web/src/lib/json.ts";
 
@@ -44,22 +50,51 @@ export interface HookTargetRecord {
   readonly bootedAt: number;
   /** The multiplexer the bridge drives, or null for a record written before M76 spec 02. */
   readonly mux: string | null;
-  /** The instance name (`default` for the host's first Collie), or null for an older record. */
+  /**
+   * The instance's full name (`collie`, `collie-next`), or null for an older record. The file keeps
+   * the form 1.31.0 wrote, `default` or the short word (`next`), so an older reader still reads it
+   * (ADR 0194); {@link recordInstanceName} reads it as the full name.
+   */
   readonly instance: string | null;
   /** The port the bridge listens on, or null for an older record. */
   readonly port: number | null;
+  /** The inside wire's socket and version, or null when the bridge serves none (M99 spec 01). */
+  readonly inside: HookTargetInside | null;
+  /** The linked parts folder the bridge reads (M99 spec 09), or null for an older record. `collie doctor` compares it. */
+  readonly parts?: string | null;
+}
+
+/** Where a bridge serves the inside wire, as its target file says. */
+export interface HookTargetInside {
+  /** The wire version spoken on the socket. */
+  readonly wire: number;
+  /** The socket's absolute path. */
+  readonly socket: string;
 }
 
 /** What a bridge says of itself in its target file, beyond the state dir and the pid. */
 export interface HookTargetIdentity {
   readonly mux?: string | undefined;
-  /** `null` is the host's first Collie, written as {@link HOOK_TARGET_DEFAULT_INSTANCE}. */
-  readonly instance?: string | null | undefined;
+  /** The full name (`collie`, `collie-next`); written in the 1.31.0 form ({@link HOOK_TARGET_DEFAULT_INSTANCE}, the short word). */
+  readonly instance?: string | undefined;
   readonly port?: number | undefined;
+  readonly inside?: HookTargetInside | undefined;
+  readonly parts?: string | undefined;
 }
 
-/** How the host's first, unnamed Collie is written into the `instance` field. */
+/** How the host's first Collie is written into the `instance` field, as 1.31.0 wrote it. */
 export const HOOK_TARGET_DEFAULT_INSTANCE = "default";
+
+/**
+ * An `instance` field (the internal form, ADR 0194) as a full name: `default` is `collie`, a short
+ * word is `collie-<word>`. A value that is none of these is kept as it is: the record is a report,
+ * and a reader shows what it says.
+ */
+export function recordInstanceName(value: string | null): string | null {
+  if (value === null) return null;
+  if (value === HOOK_TARGET_DEFAULT_INSTANCE) return DEFAULT_INSTANCE;
+  return isInstanceName(`${DEFAULT_INSTANCE}-${value}`) ? `${DEFAULT_INSTANCE}-${value}` : value;
+}
 
 /** The longest `mux` or `instance` value a record keeps. Longer is not a name. */
 const IDENTITY_NAME_MAX = 64;
@@ -97,9 +132,31 @@ export function parseHookTarget(text: string): HookTargetRecord | null {
     pidStartTime: start,
     bootedAt,
     mux: identityName(row.mux),
-    instance: identityName(row.instance),
+    instance: recordInstanceName(identityName(row.instance)),
     port: identityPort(row.port),
+    inside: insideField(row.inside),
+    parts: partsField(row.parts),
   };
+}
+
+/** The longest socket path a record keeps. A Unix socket path is far shorter on every platform. */
+const INSIDE_SOCKET_MAX = 1024;
+
+/** An optional `inside` field: a whole wire version and an absolute socket path, else null. */
+function insideField(value: JsonValue | undefined): HookTargetInside | null {
+  const row = asJsonObject(value);
+  if (row === undefined) return null;
+  const wire = asJsonNumber(row.wire);
+  const socket = asJsonString(row.socket);
+  if (wire === undefined || !Number.isInteger(wire) || wire < 1 || wire > 999) return null;
+  if (socket === undefined || socket.length === 0 || socket.length > INSIDE_SOCKET_MAX || !isAbsolute(socket)) return null;
+  return { wire, socket };
+}
+
+/** An optional `parts` field: an absolute folder path, else null. */
+function partsField(value: JsonValue | undefined): string | null {
+  const text = asJsonString(value);
+  return text === undefined || text.length === 0 || text.length > 4096 || !isAbsolute(text) ? null : text;
 }
 
 /** An optional name field: a short non-empty string, else null. A wrong type never fails the record. */
@@ -119,13 +176,17 @@ export interface HookTargetIdentityFields {
   mux?: string;
   instance?: string;
   port?: number;
+  inside?: { wire: number; socket: string };
+  parts?: string;
 }
 
 /** The fields of a record's JSON text that name the bridge. Absent ones are left out of the file. */
 export function identityFields(identity: HookTargetIdentity): HookTargetIdentityFields {
   const out: HookTargetIdentityFields = {};
   if (identity.mux !== undefined && identity.mux !== "") out.mux = identity.mux;
-  if (identity.instance !== undefined) out.instance = identity.instance ?? HOOK_TARGET_DEFAULT_INSTANCE;
+  if (identity.instance !== undefined) out.instance = storedInstanceValue(identity.instance) ?? HOOK_TARGET_DEFAULT_INSTANCE;
   if (identity.port !== undefined) out.port = identity.port;
+  if (identity.inside !== undefined) out.inside = { wire: identity.inside.wire, socket: identity.inside.socket };
+  if (identity.parts !== undefined) out.parts = identity.parts;
   return out;
 }

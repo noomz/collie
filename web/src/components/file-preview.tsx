@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Loader2 } from "lucide-react";
+import { Icon } from "@/components/icons/icon";
 
 import { MarkdownText, type ImageResolver, type LinkResolver } from "@/components/markdown-text";
 import { TokenLine } from "@/components/changes-view";
@@ -23,6 +23,7 @@ import { t, tn } from "@/lib/i18n";
 import { asJsonBoolean, asJsonObject, asJsonString, type JsonValue } from "@/lib/json";
 import { parseJsonTree } from "@/lib/json-tree";
 import { cn } from "@/lib/utils";
+import { FOCUS_RING_INSET, HOVER_FILL } from "@/components/ui/button";
 import type { FilesAt } from "@/lib/nav";
 import type { FileRead } from "@/lib/types";
 
@@ -55,7 +56,7 @@ export function FilesLoading() {
   useLocale();
   return (
     <div className="flex items-center justify-center gap-2 py-16 text-sm text-muted-foreground">
-      <Loader2 className="size-4 animate-spin" />
+      <Icon name="busy" className="size-4 animate-spin" />
       {t("files.loading")}
     </div>
   );
@@ -298,16 +299,15 @@ function JsonNode({ name, value, depth }: { name: string | null; value: JsonValu
     );
   }
   const count = isArray ? tn("files.json.items", rows.length) : tn("files.json.keys", rows.length);
-  const Chevron = open ? ChevronDown : ChevronRight;
   return (
     <div>
       <button
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
-        className="flex min-h-6 w-full items-start gap-1.5 text-left active:bg-muted/50"
+        className={cn("flex min-h-6 w-full items-start gap-1.5 text-left active:bg-muted/50", FOCUS_RING_INSET, HOVER_FILL)}
       >
-        <Chevron aria-hidden className="mt-1 size-3.5 shrink-0 text-muted-foreground" />
+        <Icon name={open ? "expand" : "disclosure"} aria-hidden className="mt-1 size-3.5 shrink-0 text-muted-foreground" />
         {label ?? <span className="text-muted-foreground">{brackets}</span>}
         {/* The count stays on the row open or folded, so folding repaints and moves nothing. */}
         <span className="text-muted-foreground">{count}</span>

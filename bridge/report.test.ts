@@ -1,7 +1,7 @@
 // Report a problem (ADR 0123): the screen a report carries, and `GET /api/report/context`. The handler
 // inside Bun.serve only gates and resolves the session; `reportContextRoute` is everything after it.
 
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,12 +13,17 @@ import { MASK } from "./redact.ts";
 import { REPORT_SCREEN_ROWS, reportScreen, type DoctorRowSource } from "./report.ts";
 import { HoldStore } from "./surface/holds.ts";
 import { RequestStore } from "./surface/requests.ts";
+import { DIALOG, FakePane, rig, useScratchDir } from "./surface/protocol.rig.ts";
+import { SilhouetteRing } from "./report-shape.ts";
+import { asJsonObject, parseJson } from "../web/src/lib/json.ts";
 import { reportContextRoute, type ReportMachine, type ReportRouteRuntime } from "./server.ts";
 
 // Placeholders only, never a real key. Joined at runtime so a secret scan of this file finds nothing.
 const OPENROUTER = `sk-or-v1-your-key-here-${"0".repeat(40)}`;
 const GITHUB = ["ghp_", "placeholder0000000000000000000000"].join("");
 const ESC = String.fromCharCode(27);
+
+useScratchDir();
 
 // The edge reads the platform from HOST; the route only passes it on.
 const MACHINE: ReportMachine = { collie: "1.24.1+abc1234", line: "edge", os: "linux", arch: "x64" };
@@ -31,7 +36,7 @@ interface FakeRuntime {
 
 type FakeMux = { -readonly [K in keyof ReportRouteRuntime["herdr"]]: ReportRouteRuntime["herdr"][K] };
 
-function runtime(screen: string, program = false): FakeRuntime {
+function runtime(screen: string, program = false, versions?: Readonly<Record<string, string>>): FakeRuntime {
   const reads: MuxGridRequest[] = [];
   const herdr: FakeMux = {
     mux: "herdr",
@@ -51,7 +56,10 @@ function runtime(screen: string, program = false): FakeRuntime {
     noteInput: () => {},
     pokeNow: () => {},
   };
-  return { rt: { engine, herdr }, reads };
+  // The Surface shadow's version cache, keyed `<pane> <agent>`: the panes it read a binary for. Absent: no shadow.
+  if (versions === undefined) return { rt: { engine, herdr }, reads };
+  const surface: NonNullable<ReportRouteRuntime["surface"]> = { cachedVersion: (pane, harness) => versions[`${pane} ${harness}`] ?? null };
+  return { rt: { engine, herdr, surface }, reads };
 }
 
 describe("reportScreen", () => {
@@ -79,7 +87,7 @@ describe("reportContextRoute (ADR 0123)", () => {
     const res = await reportContextRoute(rt, null, false, MACHINE, null);
     expect(res.status).toBe(200);
     const body = await res.json();
-    expect(body).toEqual({ collie: "1.24.1+abc1234", line: "edge", os: "linux", arch: "x64", mux: "herdr", harness: null, screenable: false });
+    expect(body).toEqual({ collie: "1.24.1+abc1234", line: "edge", os: "linux", arch: "x64", mux: "herdr", harness: null, harnessVersion: null, screenable: false });
     expect(reads).toEqual([]);
   });
 
@@ -120,8 +128,21 @@ describe("reportContextRoute (ADR 0123)", () => {
     const { rt } = runtime("claude ready");
     const body = await (await reportContextRoute(rt, "%1", false, MACHINE, null)).json();
     // The set of keys is the whole contract: a receipt's `binary` (an absolute local path) is not among them.
-    expect(Object.keys(body).toSorted()).toEqual(["arch", "collie", "harness", "line", "mux", "os", "screenable"]);
+    expect(Object.keys(body).toSorted()).toEqual(["arch", "collie", "harness", "harnessVersion", "line", "mux", "os", "screenable"]);
     expect(JSON.stringify(body)).not.toMatch(/\/(?:home|Users|root)\b/u);
+  });
+
+  test("names the pane's agent binary version from the shadow's cache, null when it has none (1.27.4)", async () => {
+    const { rt } = runtime("x", false, { "%1 claude": "2.1.316" });
+    expect((await (await reportContextRoute(rt, "%1", false, MACHINE, null)).json()).harnessVersion).toBe("2.1.316");
+    // A bare shell and the machine's half name no version, even with a cache.
+    expect((await (await reportContextRoute(rt, "%2", false, MACHINE, null)).json()).harnessVersion).toBeNull();
+    expect((await (await reportContextRoute(rt, null, false, MACHINE, null)).json()).harnessVersion).toBeNull();
+    // A cache that has not read this agent, and no shadow at all.
+    const unread = runtime("x", false, {});
+    expect((await (await reportContextRoute(unread.rt, "%1", false, MACHINE, null)).json()).harnessVersion).toBeNull();
+    const none = runtime("x");
+    expect((await (await reportContextRoute(none.rt, "%1", false, MACHINE, null)).json()).harnessVersion).toBeNull();
   });
 
   test("a program session has no screen: screenable is false and screen=1 is a 400", async () => {
@@ -138,6 +159,75 @@ describe("reportContextRoute (ADR 0123)", () => {
     const block = code.slice(at, at + 600);
     expect(block).toContain('browserGate("device-read")');
     expect(block).toContain('host.kind === "member"');
+  });
+});
+
+// ── The shape (amendment 2026-11-25) ────────────────────────────────────────
+
+const SILHOUETTE_MARKER = "wombatmarker";
+
+describe("reportContextRoute: shape=1", () => {
+  test("with no kept capture, blanks the screen now, in the bridge, and answers no row of it", async () => {
+    const screen = `${ESC}[1m${SILHOUETTE_MARKER}${ESC}[0m ready\nexport KEY=${OPENROUTER}\n~/${SILHOUETTE_MARKER}/a.ts\n> `;
+    const { rt, reads } = runtime(screen);
+    const res = await reportContextRoute(rt, "%1", false, MACHINE, null, { requests: [] });
+    expect(res.status).toBe(200);
+    const raw = await res.text();
+    expect(raw.toLowerCase()).not.toContain(SILHOUETTE_MARKER);
+    expect(raw).not.toContain(OPENROUTER);
+    const body = asJsonObject(parseJson(raw));
+    expect(body?.screen).toBeUndefined();
+    const silhouette = asJsonObject(body?.silhouette);
+    expect(silhouette?.at).toBe("report");
+    const variants = Array.isArray(silhouette?.variants) ? silhouette.variants : [];
+    expect(asJsonObject(variants[0])?.text).toEqual(["aaaaaaaaaaaa aaaaa", `aaaaaa AAA=aa-a${"•".repeat(OPENROUTER.length - 4)}`, "a".repeat(SILHOUETTE_MARKER.length + 7), ">"]);
+    expect(reads).toEqual([{ scope: "viewport", lines: 120, styling: "preserve" }]);
+  });
+
+  test("uses the capture Collie kept at the refusal of a listed send, and says so", async () => {
+    const silhouettes = new SilhouetteRing();
+    const sending = rig({ silhouettes });
+    sending.pane.dialog = DIALOG;
+    const refused = await sending.send("hello there");
+    const { rt, reads } = runtime("x");
+    const body = await (await reportContextRoute({ ...rt, name: "main", send: sending.protocol }, "%1", false, MACHINE, null, { requests: [refused.receipt?.requestId ?? ""] })).json();
+    expect(body.silhouette.at).toBe("refusal");
+    expect(reads).toEqual([]);
+  });
+
+  test("refuses a program session, no pane, and a bad request id, as screen=1 does", async () => {
+    const program = runtime("x", true);
+    expect((await reportContextRoute(program.rt, "%1", false, MACHINE, null, { requests: [] })).status).toBe(400);
+    expect((await reportContextRoute(runtime("x").rt, null, false, MACHINE, null, { requests: [] })).status).toBe(400);
+    expect((await reportContextRoute(runtime("x").rt, "%1", false, MACHINE, null, { requests: ["../x"] })).status).toBe(400);
+    expect(program.reads).toEqual([]);
+  });
+
+  test("a failure answers a fixed text and logs a fixed line, with no word of the screen", async () => {
+    const pane = new FakePane("claude");
+    pane.readGrid = async () => {
+      throw new Error(`a row said ${SILHOUETTE_MARKER}`);
+    };
+    const failing = rig({ pane });
+    const { rt } = runtime("x");
+    const warned: unknown[] = [];
+    const warn = spyOn(console, "warn").mockImplementation((...args: unknown[]) => void warned.push(...args));
+    try {
+      const res = await reportContextRoute({ ...rt, name: "main", send: failing.protocol }, "%1", false, MACHINE, null, { requests: [] });
+      expect(res.status).toBe(500);
+      expect(await res.text()).not.toContain(SILHOUETTE_MARKER);
+      expect(warned.map(String).join("\n")).not.toContain(SILHOUETTE_MARKER);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("the gate is the screen route's own: the shape is read in the same handler (by source)", () => {
+    const code = readFileSync(new URL("./server.ts", import.meta.url), "utf8");
+    const at = code.indexOf('pathname === "/api/report/context"');
+    const block = code.slice(at, at + 1200);
+    expect(block).toContain('browserGate("device-read")');
+    expect(block).toContain('searchParams.get("shape")');
   });
 });
 

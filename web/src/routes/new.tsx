@@ -1,17 +1,20 @@
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { useLocation } from "react-router";
-import { ArrowLeft, Check, History, Server } from "lucide-react";
+import { Icon } from "@/components/icons/icon";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Navigate, useLocation } from "react-router";
 
+import { PickCaption } from "@/components/accounts-meter";
 import { AgentIcon } from "@/components/agent-icon";
 import { RouteHeader } from "@/components/app-header";
 import { useCrew } from "@/components/crew-provider";
 import { CommandPicker } from "@/components/new-command-picker";
 import { FolderBrowse } from "@/components/new-space-browse";
+import { FolderComplete } from "@/components/new-space-complete";
 import { FolderSections } from "@/components/new-space-folders";
 import { NoPromptsBadge } from "@/components/no-prompts-badge";
 import { StatusArea } from "@/components/status-area";
 import { Button } from "@/components/ui/button";
 import { BottomBar } from "@/components/ui/bottom-bar";
+import { BottomSheet } from "@/components/ui/sheet";
 import { Collapse } from "@/components/ui/collapse";
 import { ListGroup } from "@/components/ui/list-group";
 import { Notice } from "@/components/ui/notice";
@@ -23,22 +26,27 @@ import { Switch } from "@/components/ui/switch";
 import { ToastViewport } from "@/components/ui/toast-viewport";
 import { useLocale } from "@/hooks/use-locale";
 import { useNav } from "@/hooks/use-nav";
+import { useWidthClass } from "@/hooks/use-width-class";
+import { withOver } from "@/lib/new-over";
 import { useNoPromptsGuard } from "@/hooks/use-no-prompts-guard";
 import { useSpaceActions } from "@/hooks/use-spaces";
 import { checkRun, clearRecentRuns, planWorktree, removeRecentRun, type StartWhat } from "@/lib/api";
+import { accountName, accountsKey, addedOf, useAccounts } from "@/lib/accounts";
 import { describeApiError, describeThrownError } from "@/lib/api-error-message";
 import { paneBranchName, startFromChoices } from "@/lib/branch-off";
 import { useFolders } from "@/lib/folders";
 import { writeRefusal } from "@/lib/host-health";
-import { HOST_TEXT_CLASSES, hostSlot, isMultiHost, leadHost } from "@/lib/hosts";
+import { HOST_TEXT_CLASSES, hostSlot, isMultiHost, leadHost, paneScope } from "@/lib/hosts";
 import { t } from "@/lib/i18n";
 import { launchersKey, useLaunchers } from "@/lib/launchers";
 import { mutate } from "@/lib/mutate";
+import { useRememberedAnswer } from "@/lib/remembered-shape";
 import { useMuxCapability } from "@/lib/mux-capability";
 import { homePath, newAddPath, readNewAt } from "@/lib/nav";
 import {
   NEW_PAGE_DOCS,
   agentChoice,
+  agentsInPickOrder,
   MAX_RUN_CHARS,
   commandOptions,
   branchAllowed,
@@ -70,6 +78,7 @@ import {
   whatKey,
   whatLabel,
   type CommandPick,
+  type LastStart,
   type Kind,
   type Offer,
   type OfferItem,
@@ -108,31 +117,50 @@ export function NewRoute() {
   const { search } = useLocation();
   useLocale();
   useHoldReload("new-page", true);
+  // On a large screen `/new` is New over the Dashboard (lib/new-over.ts): the address is kept, the page is not drawn.
+  const overDashboard = useWidthClass() === "expanded";
+  if (overDashboard) {
+    const at = readNewAt(search);
+    return <Navigate replace to={withOver(homePath({ host: at.machine, session: at.session }), `/new${search}`)} />;
+  }
   return <NewPage key={search} search={search} />;
 }
 
-function NewPage({ search }: { search: string }) {
+/**
+ * How the form is framed: `page`, the screen at `/new` (the phone, the tablet, Large-screen layout Off), or
+ * `dialog`, drawn over the screen it was called from on a large screen (components/new-over.tsx, ADR 0173).
+ * The fields, their words, order and behaviour are the same in both.
+ */
+export type NewFrame = "page" | "dialog";
+
+export function NewPage({ search, frame = "page", onClose }: { search: string; frame?: NewFrame; onClose?: () => void }) {
   useLocale();
   const nav = useNav();
   const data = useRootData();
   const at = useMemo(() => readNewAt(search), [search]);
   const asked: Scope = { host: at.machine, session: at.session };
   const { start, creatingSpace } = useSpaceActions();
-  // A pane's own folder and branch, read off the snapshot. A pane that is gone leaves the plain page.
-  const paneAgent =
-    at.pane === undefined ? undefined : [...data.agents, ...data.shellPanes].find((a) => a.paneId === at.pane);
-  const from = paneAgent === undefined ? undefined : { cwd: paneAgent.cwd, branch: paneBranchName(paneAgent) };
-  // `?beside=`: the pane whose space this agent starts in, as a new tab there (a large screen's "New agent
-  // in this space"). A pane that is gone leaves the plain page, which starts a new space as it always did.
-  const besidePane =
-    at.beside === undefined || from !== undefined
-      ? undefined
-      : [...data.agents, ...data.shellPanes].find((a) => a.paneId === at.beside);
-
   // ── Which machine ─────────────────────────────────────────────────────────────────────────────
   const { servers, health } = useCrew();
   const multiHost = isMultiHost(servers);
   const lead = leadHost(servers);
+
+  // A pane named in the address, found on the address's own machine: a crew's snapshot holds every
+  // machine, and each numbers its panes from `w1:p1`, so a paneId alone could be the lead's pane when
+  // a member's was meant (the New tab sheet's More options on a member's heading). Both sides are
+  // normalised the way `paneScope` addresses a pane, so the lead's own id and its absence match.
+  const addressedHost = paneScope({}, { host: at.machine }, servers).host;
+  const named = (paneId: string | undefined) =>
+    paneId === undefined
+      ? undefined
+      : [...data.agents, ...data.shellPanes].find((a) => a.paneId === paneId && paneScope({}, a, servers).host === addressedHost);
+  // A pane's own folder and branch, read off the snapshot. A pane that is gone leaves the plain page.
+  const paneAgent = named(at.pane);
+  const from = paneAgent === undefined ? undefined : { cwd: paneAgent.cwd, branch: paneBranchName(paneAgent) };
+  // `?beside=`: the pane whose space this agent starts in, as a new tab there (a large screen's "New agent
+  // in this space", a New tab sheet's More options). A pane that is gone leaves the plain page, which
+  // starts a new space as it always did.
+  const besidePane = from !== undefined ? undefined : named(at.beside);
   // A page opened from a pane stays on that pane's machine: a worktree is made where the pane's folder
   // is (ADR 0126), and a space is on one machine, so a tab in it cannot start on another.
   const [host, setHost] = useState<string | undefined>(() =>
@@ -167,11 +195,24 @@ function NewPage({ search }: { search: string }) {
     screenless: !chosenGrid.capable,
   });
   const home = loaded ? launchers.home : "";
+  // Accounts (M101) of the CHOSEN machine: a crew member's accounts are its own. A 404 or a failed read
+  // leaves `accounts.body` null, and the page below is exactly as it was.
+  const accounts = useAccounts(target);
+  const accountsLoaded = accounts.loadedFor === accountsKey(target);
   const { folders, star } = useFolders(target, true);
   const again = useMemo(() => readAgain(machineKey), [machineKey]);
   // Again counts only while the machine still offers what it started, and (for a worktree) can still make one.
   const usable = again !== null && loaded && offered(offer, again.what) ? again : null;
-  const againOffered = usable !== null && (usable.branch === null || offer.branchBlocked === null);
+  // CALM LOAD (row 3). The device already holds the record (`readAgain`, localStorage), so the row is
+  // drawn open on the FIRST frame from it, before the launcher read ends, and the page below it does not
+  // move when the read lands. The read can only CLOSE it (a start the machine no longer offers, a worktree
+  // it cannot make), through `Collapse`. Until then the row is drawn but cannot be tapped (`readyToUse`):
+  // every check that guards a tap needs the read's offer, and none of them is skipped.
+  const readyToUse = loaded;
+  // The words for what it started: the page's own label once the offer is in, and before that the label
+  // the record kept, so the line does not change when the read lands.
+  const againWhat = again === null ? "" : loaded ? whatLabel(again.what, offer, t("newPage.shell")) : again.label;
+  const againOffered = again !== null && (loaded ? usable !== null : true) && (again.branch === null || offer.branchBlocked === null);
 
   // ── The form ──────────────────────────────────────────────────────────────────────────────────
   // Agent or Command is a segment; each half keeps its own pick, so going back and forth loses neither.
@@ -188,6 +229,35 @@ function NewPage({ search }: { search: string }) {
   const command = commandChoice(offer, commandPick ?? keyToWhat(at.pick), usable);
   const what: StartWhat | null = whatFor(kind, agentItem, command, typedLine);
   const chosenItem = what === null ? undefined : itemOf(offer, what);
+  // The account pick (M101): only for a built-in agent started by id, and only where that agent has at
+  // least one ADDED account on this machine. A hand-written row, a starter and a shell never carry one.
+  // The pick is an id; one that is not among this agent's added accounts reads as Default, so a switch of
+  // agent or machine needs no reset.
+  const [accountPick, setAccountPick] = useState<string | null>(null);
+  const addedHere = accountsLoaded && kind === "agent" && !offer.startersOnly && what?.kind === "harness" ? addedOf(accounts.body, what.id) : [];
+  const accountsShown = addedHere.length > 0;
+  const accountRow = accountsShown ? (addedHere.find((a) => a.id === accountPick) ?? null) : null;
+  const accountDefault = accountsShown && what?.kind === "harness" ? accounts.body?.accounts.find((a) => a.harness === what.id && a.kind === "default") : undefined;
+  const accountId = accountRow?.id;
+  const accountCaptionRow = accountRow ?? accountDefault;
+  // CALM LOAD (row 17). The profiles are read after the first paint, so the pick used to open in the
+  // middle of the page. This device remembers one flag (lib/remembered-shape.ts): the last read on the
+  // front machine showed the pick for the agent the page had chosen. While the read is in flight and
+  // the flag is true, the pick's box is held open from the first frame for a built-in agent, an agent by
+  // id, which is what could carry profiles; the read then fills the box or closes it. Before the launcher
+  // read the agent is not known yet, so the one the address or Again names stands in for it. The flag is
+  // written only for the agent the page chose itself, never for one the person moved to on this visit,
+  // and only for the front machine: a crew member's profiles are its own, and one flag cannot speak for them.
+  const frontMachine = target.host === undefined && target.session === undefined;
+  const heldWhat: StartWhat | null = what ?? (loaded ? null : (keyToWhat(agentPick ?? at.pick) ?? again?.what ?? null));
+  const couldCarryProfiles = kind === "agent" && !offer.startersOnly && heldWhat?.kind === "harness";
+  const accountsRead = accountsLoaded && (accounts.status === "ready" || accounts.status === "unavailable");
+  const pickMemory = useRememberedAnswer(
+    "new-profile-pick",
+    frontMachine && accountsRead && agentPick === null && kind === "agent" && !offer.startersOnly && what?.kind === "harness" ? accountsShown : undefined,
+    target.host,
+  );
+  const accountsReserved = frontMachine && !accountsLoaded && pickMemory === true && couldCarryProfiles;
   // In a space, the folder starts as the space's own pane's: the bridge would take it when none is named.
   const [cwd, setCwd] = useState(() => from?.cwd ?? besidePane?.cwd ?? readAgain(machineKey)?.cwd ?? "");
   // Whether the person changed the Folder field on this visit. A Recent pick fills the folder with the
@@ -204,7 +274,32 @@ function NewPage({ search }: { search: string }) {
   const [folderTaps, setFolderTaps] = useState(0);
   function pickFolder(next: string) {
     editCwd(next);
+    setCompleting(false);
     setFolderTaps((n) => n + 1);
+  }
+  // The field completes only after the person typed in it on this visit (a folder the page filled in
+  // itself asks nothing), and steps aside while Browse is open, whose list already follows the field.
+  const [completing, setCompleting] = useState(false);
+  const [browsing, setBrowsing] = useState(false);
+  // What Tab puts in the field on a desktop keyboard: the first completion row's text. An extra; a tap is the way.
+  const firstCompletion = useRef<string | null>(null);
+  // Whether the suggestion list is open: the combobox's `aria-expanded`.
+  const [completionOpen, setCompletionOpen] = useState(false);
+  const completionId = useId();
+  const noteFirstCompletion = useCallback((text: string | null) => {
+    firstCompletion.current = text;
+    setCompletionOpen(text !== null);
+  }, []);
+  function typeCwd(next: string) {
+    editCwd(next);
+    setCompleting(true);
+  }
+  function tabCompletes(event: React.KeyboardEvent<HTMLInputElement>) {
+    if (event.key !== "Tab" || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+    const next = firstCompletion.current;
+    if (next === null || next === cwd) return;
+    event.preventDefault();
+    typeCwd(next);
   }
   useEffect(() => {
     if (folderTaps > 0) startButton.current?.focus({ preventScroll: true });
@@ -284,6 +379,10 @@ function NewPage({ search }: { search: string }) {
     else if (folderKind === "parent" && current.parentTarget !== undefined) {
       if (current.parentTarget.ok) targetPath = current.parentTarget.path;
       else branchProblem = describeApiError(current.parentTarget);
+    } else if (folderKind === "default" && current.defaultRefusal !== undefined) {
+      // The machine's "Worktree folder" setting broke since it was saved: no folder is promised, and a
+      // create would refuse it with these words.
+      branchProblem = describeApiError(current.defaultRefusal);
     } else if (folderKind === "default" && current.defaultTarget !== undefined) {
       targetPath = current.defaultTarget.path;
       if (current.defaultTarget.exists) {
@@ -303,7 +402,8 @@ function NewPage({ search }: { search: string }) {
 
 
   // ── The summary line ──────────────────────────────────────────────────────────────────────────
-  const shownWhat = what === null ? "" : summaryWhat(what, offer, t("newPage.shell"));
+  const baseWhat = what === null ? "" : summaryWhat(what, offer, t("newPage.shell"));
+  const shownWhat = accountRow === null ? baseWhat : t("accounts.new.summaryWhat", { what: baseWhat, account: accountRow.label });
   // The FULL path the bridge will use: a name with no leading / or ~ is a folder under home, and the
   // line says so before Start, so nothing is rewritten silently.
   const folderText = shortenHome(pinned ?? folderShown(cwd, home), home);
@@ -342,12 +442,13 @@ function NewPage({ search }: { search: string }) {
           what,
           cwd: showWhere ? cwd.trim() : "",
           branch: branchActive ? { name: branchName.trim(), base: JSON.stringify(base), folder: folderChoice } : null,
+          account: accountId,
         });
   const retrying = phase === "unknown" && lastAsk.current === fingerprint;
   const blocked = what === null || refusal !== undefined || !loaded || branchProblem !== null;
 
   /** Start `ask`. On `done` the phone has already moved to the new pane (`useSpaceActions`), so the page just remembers it. */
-  async function run(ask: { what: StartWhat; cwd: string; branch: boolean }, print: string) {
+  async function run(ask: { what: StartWhat; cwd: string; branch: boolean; account?: string }, print: string) {
     if (startingRef.current) return;
     startingRef.current = true;
     if (lastAsk.current !== print) requestId.current = mintRequestId();
@@ -359,6 +460,7 @@ function NewPage({ search }: { search: string }) {
       {
         what: ask.what,
         rowHarness: ask.what.kind === "row" && kindOf(ask.what, offer) === "agent" ? itemOf(offer, ask.what)?.harness : undefined,
+        account: ask.account,
         cwd: sendCwd,
         requestId: requestId.current,
         legacyShell: legacy,
@@ -369,14 +471,16 @@ function NewPage({ search }: { search: string }) {
     );
     startingRef.current = false;
     if (outcome.kind === "done") {
-      rememberAgain(machineKey, {
+      const last: LastStart = {
         what: ask.what,
         label: whatLabel(ask.what, offer, t("newPage.shell")),
         // A row with a fixed folder remembers none: Again runs it where the operator pinned it.
         cwd: itemOf(offer, ask.what)?.cwd !== undefined || !takesFolder(ask.what) ? null : (sendCwd ?? null),
         branch: ask.branch ? { folder: folderChoice } : null,
         at: Date.now(),
-      });
+      };
+      if (ask.account !== undefined) last.account = ask.account;
+      rememberAgain(machineKey, last);
       rememberKind(machineKey, kindOf(ask.what, offer));
       setPhase("idle");
       return;
@@ -391,7 +495,7 @@ function NewPage({ search }: { search: string }) {
   // to say whether it skips prompts: a history entry carries the bridge's answer from its first run, and
   // a typed line gets it from `checkRun` (`known`), asked BEFORE the first run (ADR 0095, amendment).
   const { guard, sheet: noPromptsSheet } = useNoPromptsGuard();
-  function begin(ask: { what: StartWhat; cwd: string; branch: boolean }, print: string, known?: { noPrompts: boolean }) {
+  function begin(ask: { what: StartWhat; cwd: string; branch: boolean; account?: string }, print: string, known?: { noPrompts: boolean }) {
     const item = itemOf(offer, ask.what);
     guard({
       item:
@@ -406,7 +510,7 @@ function NewPage({ search }: { search: string }) {
   }
 
   /** A typed line: ask the machine what it is (a read), then the same guard as every other start. */
-  async function checkThenBegin(ask: { what: StartWhat; cwd: string; branch: boolean }, print: string) {
+  async function checkThenBegin(ask: { what: StartWhat; cwd: string; branch: boolean; account?: string }, print: string) {
     if (ask.what.kind !== "run" || checkingRef.current) return;
     checkingRef.current = true;
     setChecking(true);
@@ -433,7 +537,7 @@ function NewPage({ search }: { search: string }) {
 
   function startNow() {
     if (blocked || what === null || busy) return;
-    const ask = { what, cwd: showWhere ? cwd.trim() : "", branch: branchActive };
+    const ask = { what, cwd: showWhere ? cwd.trim() : "", branch: branchActive, account: accountId };
     if (command.kind === "typed" && kind === "shell") void checkThenBegin(ask, fingerprint);
     else begin(ask, fingerprint);
   }
@@ -441,6 +545,9 @@ function NewPage({ search }: { search: string }) {
   /** Again: a plain start runs at once; a worktree start fills the form with a fresh name. */
   function useAgain() {
     if (again === null || busy) return;
+    // The account Again started with, while that machine still lists it for that agent (M101).
+    const againAccount = againAccountOf(again);
+    setAccountPick(againAccount ?? null);
     setKindPick(kindOf(again.what, offer));
     let typedAgain = false;
     if (kindOf(again.what, offer) === "agent") setAgentPick(whatKey(again.what));
@@ -458,10 +565,15 @@ function NewPage({ search }: { search: string }) {
       if (again.branch.folder.kind === "parent") setParentPick(again.branch.folder.parent);
       return;
     }
-    const print = startFingerprint({ machine: machineKey, what: again.what, cwd: again.cwd ?? "", branch: null });
-    const ask = { what: again.what, cwd: again.cwd ?? "", branch: false };
+    const print = startFingerprint({ machine: machineKey, what: again.what, cwd: again.cwd ?? "", branch: null, account: againAccount });
+    const ask = { what: again.what, cwd: again.cwd ?? "", branch: false, account: againAccount };
     if (typedAgain) void checkThenBegin(ask, print);
     else begin(ask, print);
+  }
+
+  function againAccountOf(last: { what: StartWhat; account?: string }): string | undefined {
+    if (last.account === undefined || last.what.kind !== "harness") return undefined;
+    return addedOf(accounts.body, last.what.id).some((a) => a.id === last.account) ? last.account : undefined;
   }
 
   function chooseKind(next: Kind) {
@@ -505,31 +617,10 @@ function NewPage({ search }: { search: string }) {
   }
   const backLabel = t("newPage.back");
 
-  return (
-    <div className="mx-auto flex min-h-0 w-full max-w-screen-sm flex-1 flex-col">
-      <RouteHeader
-        width="column"
-        override={
-          <>
-            <Button
-              variant="ghost"
-              size="icon"
-              // 44px, the tap floor every control in this row shares. size="icon" alone is 36px.
-              className="size-11"
-              onClick={() => nav.up(homePath({ host: at.machine, session: at.session }))}
-              aria-label={backLabel}
-            >
-              <ArrowLeft className="size-5" />
-            </Button>
-            <h1 className="min-w-0 truncate text-lg font-semibold tracking-tight">
-              {offer.startersOnly ? t("newPage.starters.title") : besidePane !== undefined ? t("newPage.title.inSpace") : t("home.new.label")}
-            </h1>
-          </>
-        }
-      />
-      {/* `relative` for the reason SettingsPage gives: an `sr-only` deep in the page would escape the
-          scroller and grow the document's own scrollbar. */}
-      <BandMain base={16} className="relative flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
+  // THE FORM'S PARTS, laid out by either frame (`NewFrame`): the page stacks them in one column, the large
+  // screen's dialog puts what and the worktree at the left, the folder at the right, the foot under both.
+  const whatPart = (
+    <>
         {multiHost && from === undefined && besidePane === undefined && (
           <MachineSelect
             chosen={chosen}
@@ -548,15 +639,13 @@ function NewPage({ search }: { search: string }) {
             <button
               type="button"
               onClick={useAgain}
-              disabled={busy}
+              disabled={busy || !readyToUse}
               className="flex min-h-14 w-full items-center gap-3 rounded-md border border-border bg-muted px-3 py-2 text-left transition-colors active:bg-muted/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
             >
-              <History className="size-5 shrink-0 text-muted-foreground" aria-hidden />
+              <Icon name="reuse-last" className="size-5 shrink-0 text-muted-foreground" aria-hidden />
               <span className="flex min-w-0 flex-1 flex-col">
                 <span className="truncate text-sm font-medium">
-                  {again.branch === null
-                    ? t("newPage.again", { what: whatLabel(again.what, offer, t("newPage.shell")) })
-                    : t("newPage.againBranch", { what: whatLabel(again.what, offer, t("newPage.shell")) })}
+                  {again.branch === null ? t("newPage.again", { what: againWhat }) : t("newPage.againBranch", { what: againWhat })}
                 </span>
                 <span className="truncate font-mono text-xs text-muted-foreground">
                   {shortenHome(again.cwd ?? (home || "~"), home)}
@@ -592,6 +681,7 @@ function NewPage({ search }: { search: string }) {
               disabled={busy}
             />
           ) : kind === "agent" ? (
+            <>
             <Select
               aria-label={t("newPage.kind.agent")}
               value={agentItem?.key ?? ""}
@@ -600,12 +690,42 @@ function NewPage({ search }: { search: string }) {
               onChange={(event) => setAgentPick(event.target.value)}
             >
               {agentItem === null && <option value="" disabled aria-label={t("newPage.kind.agent")} />}
-              {offer.agents.map((a) => (
+              {agentsInPickOrder(offer.agents).map((a) => (
                 <option key={a.key} value={a.key} disabled={a.unavailable !== null}>
                   {optionText(a, t("newPage.shell"))}
                 </option>
               ))}
             </Select>
+            <Collapse open={accountsShown || accountsReserved}>
+              {accountsReserved ? (
+                // The box the pick will fill, with nothing live in it: the same 44px select and the caption's
+                // one-line floor (a border, `p-3` and one 16px row), until the read says what to draw.
+                <div data-slot="account-pick-reserved" aria-hidden className="flex flex-col gap-2 pt-2">
+                  <div className="h-11 rounded-lg border border-border" />
+                  <div className="rounded-md border border-border p-3">
+                    <div className="h-4" />
+                  </div>
+                </div>
+              ) : accountsShown ? (
+                <div data-slot="account-pick" className="flex flex-col gap-2 pt-2">
+                  <Select
+                    aria-label={t("accounts.new.label")}
+                    value={accountRow?.id ?? accountDefault?.id ?? ""}
+                    lead={<Icon name="mod-icon-user" className="size-4" aria-hidden />}
+                    onChange={(event) => setAccountPick(event.target.value)}
+                  >
+                    {accountDefault !== undefined && <option value={accountDefault.id}>{accountName(accountDefault)}</option>}
+                    {addedHere.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {accountName(a)}
+                      </option>
+                    ))}
+                  </Select>
+                  {accountCaptionRow !== undefined && <PickCaption row={accountCaptionRow} />}
+                </div>
+              ) : null}
+            </Collapse>
+            </>
           ) : (
             <CommandPicker
               options={commandOptions(offer, t("newPage.shell.option"))}
@@ -675,13 +795,23 @@ function NewPage({ search }: { search: string }) {
           )}
         </div>
 
+    </>
+  );
+  const wherePart = (
+    <>
         {showWhere ? (
           <div className="flex flex-col gap-2">
             <label className="flex flex-col gap-1">
               <span className="text-xs font-medium text-muted-foreground">{t("newPage.where")}</span>
               <input
                 value={cwd}
-                onChange={(e) => editCwd(e.target.value)}
+                onChange={(e) => typeCwd(e.target.value)}
+                onKeyDown={tabCompletes}
+                role="combobox"
+                aria-expanded={completionOpen}
+                aria-controls={completionOpen ? completionId : undefined}
+                aria-autocomplete="list"
+                autoComplete="off"
                 placeholder={t("space.new.dir.placeholder")}
                 autoCapitalize="none"
                 autoCorrect="off"
@@ -689,14 +819,20 @@ function NewPage({ search }: { search: string }) {
                 className="h-11 rounded-md border border-border bg-background px-3 font-mono text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
               />
             </label>
+            {/* The field's completion: a list attached to the field, the matching folders on the chosen machine, tapped, never keyed. */}
+            <FolderComplete value={cwd} active={completing && !browsing} scope={target} onPick={typeCwd} onFirst={noteFirstCompletion} listId={completionId} />
             <FolderSections folders={folders} onUse={pickFolder} onStar={(f, s) => void star(f, s)} />
             {/* Browse (#467): the sub-folders of what the field holds, on the chosen machine. */}
-            <FolderBrowse value={cwd} home={home} scope={target} onNavigate={editCwd} onUse={pickFolder} />
+            <FolderBrowse value={cwd} home={home} scope={target} onNavigate={editCwd} onUse={pickFolder} onOpenChange={setBrowsing} />
           </div>
         ) : pinned !== undefined ? (
           <p className="text-xs text-muted-foreground">{t("newPage.where.pinned", { folder: shortenHome(pinned, home) })}</p>
         ) : null}
 
+    </>
+  );
+  const branchPart = (
+    <>
         <Collapse open={branchShown}>
           {branchShown ? (
             <BranchBlock
@@ -720,11 +856,10 @@ function NewPage({ search }: { search: string }) {
             />
           ) : null}
         </Collapse>
-      </BandMain>
-
-      {/* The foot: what Start will do, in one line, then Start. A sibling UNDER the scroller, so it
-          stays above the keyboard (the viewport resizes with it) and clear of the home indicator. */}
-      <BottomBar className="flex flex-col gap-2 px-4">
+    </>
+  );
+  const summaryPart = (
+    <>
         {/* One reserved cell holds the summary and, when a Start was refused, the refusal in its
             place, in the same box, so neither moves anything (DESIGN.md §2). Two summary lines are
             reserved, so a longer sentence moves nothing either. */}
@@ -758,6 +893,10 @@ function NewPage({ search }: { search: string }) {
             </p>
           ) : null}
         </Collapse>
+    </>
+  );
+  const startPart = (
+    <>
         <Button ref={startButton} onClick={startNow} disabled={blocked || busy} aria-busy={busy || undefined} className="h-11">
           {/* All three words share one reserved box, so the button keeps its width (DESIGN.md §2). */}
           <OneOf
@@ -770,8 +909,10 @@ function NewPage({ search }: { search: string }) {
             ]}
           />
         </Button>
-      </BottomBar>
-
+    </>
+  );
+  const tailPart = (
+    <>
       {/* The status line, for what this page publishes itself (a folder star that failed, a worktree
           whose agent did not start). Every other route with writes mounts one; this one did not, so
           its statuses were published to nothing and showed up on the next screen. Lifted above the
@@ -782,6 +923,75 @@ function NewPage({ search }: { search: string }) {
 
       {/* "Start without prompts?", the one question before a launcher that skips permission prompts. */}
       {noPromptsSheet}
+    </>
+  );
+  const title = offer.startersOnly ? t("newPage.starters.title") : besidePane !== undefined ? t("newPage.title.inSpace") : t("home.new.label");
+
+  if (frame === "dialog") {
+    return (
+      <>
+        <BottomSheet open onClose={onClose ?? (() => nav.up(homePath({ host: at.machine, session: at.session })))} title={title} size="form" className="max-w-[880px]">
+          {/* At the left, what to start and the worktree it may start in; at the right, the folder. The foot spans
+              both: what Start will do, then Start. Each column scrolls on its own, the foot stays in view. */}
+          <div data-slot="new-dialog" className="flex min-h-0 flex-1 flex-col">
+            <div className="flex min-h-0 flex-1">
+              <div data-slot="new-dialog-what" className="relative flex w-[340px] shrink-0 flex-col gap-4 overflow-y-auto overscroll-contain border-r border-rule p-4">
+                {whatPart}
+                {branchPart}
+              </div>
+              <div data-slot="new-dialog-where" className="relative flex min-w-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain p-4">
+                {wherePart}
+              </div>
+            </div>
+            <div data-slot="new-dialog-foot" className="flex shrink-0 items-center gap-4 border-t border-band-rule bg-band-ground px-4 py-3">
+              <div className="flex min-w-0 flex-1 flex-col gap-1">{summaryPart}</div>
+              <div className="flex w-[200px] shrink-0 flex-col [&>button]:w-full">{startPart}</div>
+            </div>
+          </div>
+        </BottomSheet>
+        {tailPart}
+      </>
+    );
+  }
+
+  return (
+    <div className="mx-auto flex min-h-0 w-full max-w-screen-sm flex-1 flex-col">
+      <RouteHeader
+        width="column"
+        override={
+          <>
+            <Button
+              variant="ghost"
+              size="icon"
+              // 44px, the tap floor every control in this row shares. size="icon" alone is 36px.
+              className="size-11"
+              onClick={() => nav.up(homePath({ host: at.machine, session: at.session }))}
+              aria-label={backLabel}
+            >
+              <Icon name="back" className="size-5" />
+            </Button>
+            <h1 className="min-w-0 truncate text-lg font-semibold tracking-tight">
+              {title}
+            </h1>
+          </>
+        }
+      />
+      {/* `relative` for the reason SettingsPage gives: an `sr-only` deep in the page would escape the
+          scroller and grow the document's own scrollbar. */}
+      <BandMain base={16} className="relative flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
+        {whatPart}
+        {wherePart}
+        {branchPart}
+      </BandMain>
+
+      {/* The foot: what Start will do, in one line, then Start. A sibling UNDER the scroller, so it
+          stays above the keyboard (the viewport resizes with it) and clear of the home indicator. */}
+      <BottomBar className="flex flex-col gap-2 px-4">
+        {summaryPart}
+        {startPart}
+      </BottomBar>
+
+      {tailPart}
     </div>
   );
 }
@@ -857,7 +1067,7 @@ function MachineSelect({
         <span className="text-xs font-medium text-muted-foreground">{t("space.new.host.label")}</span>
         <Select
           value={chosen ?? ""}
-          lead={<Server className={cn("size-4", slot === null ? "text-muted-foreground" : HOST_TEXT_CLASSES[slot])} />}
+          lead={<Icon name="machine" className={cn("size-4", slot === null ? "text-muted-foreground" : HOST_TEXT_CLASSES[slot])} />}
           onChange={(event) => onChoose(event.target.value)}
         >
           {servers.map((s) => {
@@ -877,7 +1087,7 @@ function MachineSelect({
   );
 }
 
-interface BranchBlockProps {
+export interface BranchBlockProps {
   on: boolean;
   /** Why the switch cannot be turned on here, or `null`. */
   blocked: Unavailable | null;
@@ -900,7 +1110,7 @@ interface BranchBlockProps {
 }
 
 /** "New worktree": the switch, then the name, where it starts, and where its folder goes. */
-function BranchBlock(p: BranchBlockProps) {
+export function BranchBlock(p: BranchBlockProps) {
   const switchId = useId();
   const noteId = useId();
   // The machine's own sentence is said beside the machine select, so it is not said twice here.
@@ -1045,7 +1255,7 @@ function StarterRows({
             >
               <span className="min-w-0 flex-1 truncate">{optionText(item, t("newPage.shell"))}</span>
               <span aria-hidden className="flex size-4 shrink-0 items-center justify-center">
-                {on && <Check className="size-4" />}
+                {on && <Icon name="selected" className="size-4" />}
               </span>
             </button>
           );

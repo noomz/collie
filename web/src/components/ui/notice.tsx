@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import { useId } from "react";
-import { X } from "lucide-react";
+import { Icon } from "@/components/icons/icon";
 
 import { cn } from "@/lib/utils";
 
@@ -146,6 +146,50 @@ export const NOTICE_ACTION_TAP =
  * It lives here rather than at the call sites because the 24px is the strip floor's derivation.
  */
 export const NOTICE_ACTION = `h-6 gap-1 px-2 text-xs ${NOTICE_ACTION_TAP}`;
+
+/**
+ * A bordered action button in the caution tone that stands OUTSIDE a Notice: the Send Protocol's
+ * offers under the composer (`send-offer-strip.tsx`). Pass it as `className` to `ui/button.tsx`,
+ * `<Button variant="outline" size="sm" className={cn(CAUTION_ACTION, CAUTION_ACTION_TAP)}>`.
+ *
+ * It is the one place a caution tint is written outside {@link TONE}, because Tailwind reads only
+ * whole class names as text, so a `hover:` variant of the table's `bg-status-working/15` cannot be
+ * derived from it by string work. Keep the two in step: `status-working` is the caution tone's token,
+ * and the tint under a press is the table's `/15`. The edge is `/60`, not the table's `/40`: a notice
+ * edge sits on its own tint, while this edge is the only thing that makes a transparent button a
+ * button. Drawn 32px (`h-8`), as wide as its word. `shadow-none`, `hover:text-` and `bg-transparent`
+ * cancel what the `outline` variant brings (a shadow, the accent hover ink, the page ground).
+ */
+export const CAUTION_ACTION =
+  "h-8 px-3 text-sm font-medium shadow-none border-status-working/60 bg-transparent text-status-working hover:bg-status-working/15 hover:text-status-working active:bg-status-working/15";
+
+/**
+ * The 44px tap floor for the 32px button above, bought as HIT area. Same technique and same trap as
+ * {@link NOTICE_ACTION_TAP}: the inset resolves against the PADDING box, 1px inside the `ui/button.tsx`
+ * border that DESIGN.md §2 reserves. Padding box of an `h-8` button: 32 - 2 = 30px. 30 + 2 x 7 = 44px.
+ * So `-inset-y-[7px]`, not `-inset-y-1.5` (6px, which would measure 42). Vertical only: the offers are
+ * as wide as a word, never under 44px, and sit `gap-x-2` apart. Wrapped rows stand `gap-y-3.5` (14px) apart, so two 7px reaches meet and never overlap. Under an `overflow: hidden` ancestor the
+ * reach is eaten; `ui/collapse.tsx` drops its clip once it has opened (`settled`).
+ */
+export const CAUTION_ACTION_TAP = "relative before:absolute before:inset-x-0 before:-inset-y-[7px] before:content-['']";
+
+/** The caution tone's ink, for a title that names a caution outside a Notice (the draft offers' modal). */
+export const CAUTION_ACCENT = TONE.caution.accent;
+
+/**
+ * The caution colours of {@link CAUTION_ACTION} with no size: a tall, full-width choice button that
+ * holds a label and a line under it (the draft offers' modal, send-offer-modal.tsx). The caller gives
+ * the box. Keep it in step with {@link CAUTION_ACTION}.
+ */
+export const CAUTION_CHOICE =
+  "shadow-none border-status-working/60 bg-transparent text-status-working hover:bg-status-working/15 hover:text-status-working active:bg-status-working/15";
+
+/**
+ * The same floor for a 32px square ghost icon button (the offers' ✕): 30px padding box, 7px out on
+ * all four sides is 44 by 44. Safe only because it is LAST in its row, with nothing to its right, and
+ * 7px is inside the row's 8px gap on its left.
+ */
+export const ACTION_ICON_TAP = "relative before:absolute before:-inset-[7px] before:content-['']";
 
 /**
  * A strip is a full-bleed one-liner of viewport chrome, and it NEVER wraps — by contract, not by
@@ -316,7 +360,7 @@ export function Notice({
                 "before:-inset-x-[11px]",
               )}
             >
-              <X className="size-3.5" />
+              <Icon name="dismiss" className="size-3.5" />
             </button>
           ) : null}
         </div>

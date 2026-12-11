@@ -1,12 +1,17 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, createEvent, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createRef } from "react";
 
-import { SessionStream, type QueuedCardAction } from "./session-stream";
+import { SessionStream, type QueuedCardAction, type QueuedCardResult } from "./session-stream";
 import type { ChatFeed } from "@/hooks/use-chat-window";
 import type { ChatMessageListHandle } from "@/components/ui/chat/chat-message-list";
 import { EMPTY_CHAT_WINDOW, type ChatWindow } from "@/lib/chat-window";
+import type { ChatItem } from "@/lib/chat-items";
 import type { ChatEntry } from "@/lib/types";
+import { BLOCK_HOLD_MS } from "./stream-block";
+import { USER_WELL, USER_WELL_HUG, USER_WELL_META, USER_WELL_TIME } from "./user-well";
+import { clockTimeOf } from "@/lib/format";
+import { CHAT_LOOK_BEFORE, ChatLookContext } from "@/lib/chat-look";
 
 // The pane view's second body. The load-bearing behaviours: the two empty answers are never drawn
 // alike, a pane with nothing to read says nothing until it has actually asked, older turns come off
@@ -70,6 +75,23 @@ function renderStream(
 }
 
 describe("SessionStream", () => {
+  it("draws the 1.29 look by default and carries no chat-look marker class into the app's markup", () => {
+    const { container } = renderStream(
+      feedOf({
+        status: { kind: "live" },
+        entries: [
+          entry("u", BASE, "a question", { role: "user" }),
+          entry("a", BASE + 1, "an answer with `code`\n\n```\nblock\n```"),
+        ],
+      }),
+    );
+    expect(container.querySelector("[class*='chat-look-mark']")).toBeNull();
+    expect(Array.from(container.querySelectorAll("*")).some((el) => Array.from(el.classList).some((c) => c.startsWith("chat-look-mark")))).toBe(false);
+    // The hug well, and a code block on the neutral ground at 12px.
+    expect(screen.getByText("a question").parentElement).toHaveClass("w-fit");
+    expect(container.querySelector("pre")).toHaveClass("bg-muted", "text-xs");
+  });
+
   it("draws the turns it holds, oldest first", () => {
     renderStream(
       feedOf({
@@ -120,10 +142,11 @@ describe("SessionStream", () => {
   });
 
   // #508: the bridge refused to guess between two Muse sessions in one folder. The empty Chat says
-  // why and how to fix it, on a new pane too, since nothing will appear on its own.
+  // why and how to fix it, on a new pane too, since nothing will appear on its own. The remedy names
+  // no resume command: pi's `--resume` is only a picker, and its flags are `--session`/`--session-id` (#780).
   it("names a shared folder and its remedy under the empty state, and only when the bridge says so", () => {
     const line =
-      "Two Muse sessions share this folder, so Collie cannot tell which one is this pane's. Start the agent with its resume command and session id, then Collie reads the right one.";
+      "Two Muse sessions share this folder, so Collie cannot tell which one is this pane's. Start the agent with the flag that names its session id, then Collie reads the right one.";
     for (const starting of [false, true]) {
       const r = renderStream(
         feedOf({ status: { kind: "unavailable", reason: "no-session", detail: "shared-folder" } }),
@@ -432,7 +455,7 @@ describe("SessionStream", () => {
           parts: [
             exec(1, "ls"),
             exec(2, "pwd"),
-            exec(3, 'collie walky send bluefin/w6:p3 "Merged."'),
+            exec(3, 'collie walky send lodge/w6:p3 "Merged."'),
             exec(4, "git status"),
             exec(5, "git log"),
           ],
@@ -684,7 +707,7 @@ describe("SessionStream — Send now", () => {
 // Rows from Collie's own receipts: still waiting (no button at all, one sentence), or given back to the
 // input box by a Stop (Send and Discard). The journal's own queue card is the "Send now" block above.
 describe("SessionStream — queued sends from the receipts", () => {
-  function renderReceipts(window: Partial<ChatWindow>, onReturned?: (requestId: string, action: QueuedCardAction) => Promise<boolean>) {
+  function renderReceipts(window: Partial<ChatWindow>, onReturned?: (requestId: string, action: QueuedCardAction, text: string) => Promise<QueuedCardResult>) {
     const listRef = createRef<ChatMessageListHandle>();
     return render(
       <SessionStream
@@ -731,7 +754,7 @@ describe("SessionStream — queued sends from the receipts", () => {
     expect(container.querySelector("[data-slot='stream-queued-receipts']")).toBeNull();
   });
 
-  it("an unconfirmed card says Collie cannot tell, and offers Discard alone, which asks to dismiss", async () => {
+  it("an unconfirmed card says Collie cannot tell, and offers Discard and Send again, Discard asking to dismiss", async () => {
     const onReturned = vi.fn(async () => true);
     const { container } = renderReceipts({ queuedSends: [LOST] }, onReturned);
     const card = container.querySelector("[data-slot='stream-unconfirmed']")!;
@@ -740,18 +763,48 @@ describe("SessionStream — queued sends from the receipts", () => {
       "Collie cannot tell where this message went. Check the agent.",
       "where did it go",
     ]);
-    expect(card.querySelectorAll("button")).toHaveLength(1);
+    // Discard first, Send again on its right, as on the "cannot tell" card.
+    expect([...card.querySelectorAll("button")].map((button) => button.textContent)).toEqual(["Discard", "Send again"]);
     const discard = screen.getByRole("button", { name: "Discard this card. Nothing is sent to the agent." });
     expect(discard).toHaveTextContent("Discard");
     await userEvent.click(discard);
-    expect(onReturned).toHaveBeenCalledWith("req-lost-00001", "dismiss");
+    expect(onReturned).toHaveBeenCalledWith("req-lost-00001", "dismiss", "where did it go");
   });
 
-  it("a returned run is one card with its joined text and one pair of buttons", () => {
-    const run = { requestId: "req-run-000001", state: "returned", text: "alpha one\nbeta two" } as const;
+  it("cannot tell: an unconfirmed card's Send again hands the row's id and its own text over, once, and waits while it runs", async () => {
+    let finish: (done: QueuedCardResult) => void = () => undefined;
+    const onReturned = vi.fn(() => new Promise<QueuedCardResult>((resolve) => (finish = resolve)));
+    renderReceipts({ queuedSends: [LOST] }, onReturned);
+    const again = screen.getByRole("button", { name: "Send again" });
+    await userEvent.click(again);
+    expect(onReturned).toHaveBeenCalledWith("req-lost-00001", "sendAgain", "where did it go");
+    expect(again).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Discard this card. Nothing is sent to the agent." })).toBeDisabled();
+    await userEvent.click(again);
+    expect(onReturned).toHaveBeenCalledTimes(1);
+    await act(async () => finish(true));
+  });
+
+  it("cannot tell: a Send again that finds the card gone says nothing was sent again, and the buttons come back", async () => {
+    const onReturned = vi.fn(async (): Promise<QueuedCardResult> => "gone");
+    renderReceipts({ queuedSends: [LOST] }, onReturned);
+    await userEvent.click(screen.getByRole("button", { name: "Send again" }));
+    expect(await screen.findByText("This message is not waiting any more, so nothing was sent again.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Send again" })).toBeEnabled();
+  });
+
+  it("cannot tell: a card whose text the bridge masked offers no Send again, because the dots are not the message", () => {
+    renderReceipts({ queuedSends: [{ requestId: "req-mask-00001", state: "unconfirmed", text: "use the key sk-o••••••••" }] }, vi.fn(async () => true));
+    expect(screen.getByRole("button", { name: "Discard this card. Nothing is sent to the agent." })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
+  });
+
+  it("a returned run is one card with its joined text and one row of buttons", () => {
+    const run = { requestId: "req-run-000001", state: "returned", text: "alpha one\nbeta two", whole: true } as const;
     const { container } = renderReceipts({ queuedSends: [run] }, vi.fn(async () => true));
     expect(container.querySelectorAll("[data-slot='stream-returned']")).toHaveLength(1);
-    expect(container.querySelectorAll("[data-slot='stream-returned'] button")).toHaveLength(2);
+    // Discard, Edit, Send (ADR 0122, the 2026-11-22 addendum).
+    expect(container.querySelectorAll("[data-slot='stream-returned'] button")).toHaveLength(3);
     expect(screen.getByText(/alpha one/u)).toHaveTextContent("alpha one beta two");
   });
 
@@ -775,7 +828,7 @@ describe("SessionStream — queued sends from the receipts", () => {
     const send = screen.getByRole("button", { name: "Send this message from the agent's box" });
     const discard = screen.getByRole("button", { name: "Discard this message from the agent's box" });
     await userEvent.click(send);
-    expect(onReturned).toHaveBeenCalledWith("req-back-00001", "submit");
+    expect(onReturned).toHaveBeenCalledWith("req-back-00001", "submit", "second message");
     expect(send).toBeDisabled();
     expect(discard).toBeDisabled();
     await userEvent.click(discard);
@@ -784,7 +837,7 @@ describe("SessionStream — queued sends from the receipts", () => {
     await act(async () => finish(false));
     expect(send).not.toBeDisabled();
     await userEvent.click(discard);
-    expect(onReturned).toHaveBeenLastCalledWith("req-back-00001", "discard");
+    expect(onReturned).toHaveBeenLastCalledWith("req-back-00001", "discard", "second message");
   });
 
   it("draws nothing on a window that is not live", () => {
@@ -879,7 +932,7 @@ describe("SessionStream — the prompt pin", () => {
       return DOMRect.fromRect({ x: 0, y: index * step - scrolled, width: 390, height: 100 });
     });
   }
-  const prompt = (uuid: string, seq: number, text: string) => entry(uuid, seq, text, { role: "user" });
+  const prompt = (uuid: string, seq: number, text: string, ts = "2026-09-30T10:00:00.000Z") => entry(uuid, seq, text, { role: "user", ts });
 
   afterEach(() => vi.restoreAllMocks());
 
@@ -893,6 +946,110 @@ describe("SessionStream — the prompt pin", () => {
     );
     const pin = document.querySelector('[data-slot="prompt-pin"]');
     expect(pin).toHaveTextContent("fix the flaky test");
+  });
+
+  it("the pin leans right in the same well as the resting turn, so the message does not move when it sticks", () => {
+    layOut(250);
+    renderStream(
+      feedOf({
+        status: { kind: "live" },
+        entries: [prompt("p1", BASE, "fix the flaky test"), entry("a", BASE + 1, "one"), entry("b", BASE + 2, "two"), entry("c", BASE + 3, "three")],
+      }),
+    );
+    const pin = document.querySelector<HTMLElement>('[data-slot="prompt-pin"]')!;
+    // The resting turn: the well that holds the same words in the thread.
+    const resting = screen.getAllByText("fix the flaky test").map((el) => el.closest<HTMLElement>("[data-block]")).find((el) => el !== null)!;
+    const well = resting.querySelector<HTMLElement>(".ml-auto")!;
+    // Side, width cap and hairline sit on the button; the wash and the padding on the well inside it
+    // (the button's own ground stays opaque, so the thread does not show through the tint).
+    for (const cls of USER_WELL_HUG.split(" ")) {
+      expect(well).toHaveClass(cls);
+      expect(pin).toHaveClass(cls);
+    }
+    const inner = pin.querySelector<HTMLElement>(":scope > span")!;
+    for (const cls of USER_WELL.split(" ")) {
+      expect(well).toHaveClass(cls);
+      expect([pin, inner].some((el) => el.classList.contains(cls))).toBe(true);
+    }
+    expect(pin).not.toHaveClass("w-full");
+    // No prompt icon: the resting turn has none, and it would push the words right.
+    expect(pin.querySelector("svg")).toBeNull();
+    // The pin sits beside the scrollport, so the chat font size tokens ride on its wrapper.
+    expect(pin.parentElement?.style.getPropertyValue("--text-sm")).toBe("14px");
+  });
+
+  describe("the time on the pin", () => {
+    const TS = "2026-09-30T10:07:00.000Z";
+    // An empty `ts` is a prompt with no time: the resting turn draws none, and so must the pin.
+    const stampedFeed = (ts: string) =>
+      feedOf({
+        status: { kind: "live" },
+        entries: [prompt("p1", BASE, "fix the flaky test", ts), entry("a", BASE + 1, "one"), entry("b", BASE + 2, "two"), entry("c", BASE + 3, "three")],
+      });
+    const pinOf = () => document.querySelector<HTMLElement>('[data-slot="prompt-pin"]')!;
+    const restingMeta = () => {
+      const resting = screen.getAllByText("fix the flaky test").map((el) => el.closest<HTMLElement>("[data-block]")).find((el) => el !== null)!;
+      return resting.querySelector<HTMLElement>("p > span.float-right");
+    };
+
+    it("shows the resting turn's time, in the same element classes, under the 1.29 look", () => {
+      layOut(250);
+      renderStream(stampedFeed(TS));
+      const expected = clockTimeOf(TS);
+      expect(expected).not.toBe("");
+      const resting = restingMeta()!;
+      expect(resting).toHaveTextContent(expected);
+      const time = pinOf().querySelector<HTMLElement>('[data-slot="prompt-pin-time"]')!;
+      expect(time).toHaveTextContent(expected);
+      // Same classes as the resting turn's small print, and inside the well, not a row of its own.
+      for (const cls of USER_WELL_META.split(" ")) expect(time).toHaveClass(cls);
+      expect(resting.className).toBe(USER_WELL_META);
+      expect(time.firstElementChild).toHaveClass(USER_WELL_TIME);
+      expect(pinOf().querySelector(":scope > span")!.contains(time)).toBe(true);
+      // The fixed two-line height holds.
+      expect(pinOf()).toHaveClass("h-14");
+    });
+
+    it("shows none under the look before 1.29", () => {
+      layOut(250);
+      const listRef = createRef<ChatMessageListHandle>();
+      render(
+        <ChatLookContext.Provider value={CHAT_LOOK_BEFORE}>
+          <SessionStream feed={stampedFeed(TS)} address="w1:p1" working={false} showToolCalls showCompactions={false} fontSize={14} listRef={listRef} agent="muse" />
+        </ChatLookContext.Provider>,
+      );
+      expect(pinOf()).toBeInTheDocument();
+      expect(pinOf().querySelector('[data-slot="prompt-pin-time"]')).toBeNull();
+      expect(pinOf()).not.toHaveTextContent(clockTimeOf(TS));
+    });
+
+    it("shows none for a prompt with no time, as the resting turn does", () => {
+      layOut(250);
+      renderStream(stampedFeed(""));
+      expect(restingMeta()).toBeNull();
+      expect(pinOf()).toBeInTheDocument();
+      expect(pinOf().querySelector('[data-slot="prompt-pin-time"]')).toBeNull();
+    });
+  });
+
+  it("the look before 1.29 keeps the pin full width with its icon", () => {
+    layOut(250);
+    const feed = feedOf({
+      status: { kind: "live" },
+      entries: [prompt("p1", BASE, "fix the flaky test"), entry("a", BASE + 1, "one"), entry("b", BASE + 2, "two"), entry("c", BASE + 3, "three")],
+    });
+    const listRef = createRef<ChatMessageListHandle>();
+    render(
+      <ChatLookContext.Provider value={CHAT_LOOK_BEFORE}>
+        <SessionStream feed={feed} address="w1:p1" working={false} showToolCalls showCompactions={false} fontSize={14} listRef={listRef} agent="muse" />
+      </ChatLookContext.Provider>,
+    );
+    const pin = document.querySelector<HTMLElement>('[data-slot="prompt-pin"]')!;
+    expect(pin).toHaveClass("w-full");
+    expect(pin).not.toHaveClass("ml-auto");
+    expect(pin).not.toHaveClass("w-fit");
+    expect(pin.querySelector("svg")).not.toBeNull();
+    expect(pin.parentElement?.style.getPropertyValue("--text-sm")).toBe("");
   });
 
   it("pins nothing while the prompt itself is the top block", () => {
@@ -1131,5 +1288,198 @@ describe("SessionStream — the prompt pin", () => {
       }),
     );
     expect(document.querySelector('[data-slot="prompt-pin"]')).toBeNull();
+  });
+});
+
+// THE WAY IN TO A BLOCK'S ACTIONS (M90 spec 02): a `⋯` button, and the hold and the right click as second ways.
+// What is pinned down: it is a real button that opens, a tap on the text does not, and a block that is growing,
+// that cannot be pinned, or that sits where Pin may not be offered gets no way in at all.
+describe("SessionStream pins", () => {
+  afterEach(() => vi.useRealTimers());
+
+  const feed = (entries: ChatEntry[]) => feedOf({ status: { kind: "live" }, entries });
+  const two = feed([entry("u", BASE, "do it", { role: "user" }), entry("a", BASE + 1, "done")]);
+
+  function renderPins(over: { feed?: ChatFeed; pins?: React.ComponentProps<typeof SessionStream>["pins"]; working?: boolean }) {
+    const listRef = createRef<ChatMessageListHandle>();
+    return render(
+      <SessionStream
+        feed={over.feed ?? two}
+        address="w1:p1"
+        working={over.working ?? false}
+        showToolCalls
+        showCompactions={false}
+        fontSize={14}
+        listRef={listRef}
+        agent="muse"
+        pins={over.pins}
+      />,
+    );
+  }
+
+  const opened = (): [ReturnType<typeof vi.fn<(item: ChatItem) => void>>, { pinned: ReadonlyMap<string, string>; onActions: (item: ChatItem) => void }] => {
+    const onActions = vi.fn<(item: ChatItem) => void>();
+    return [onActions, { pinned: new Map(), onActions }];
+  };
+
+  it("opens the actions from the ⋯ of a block, with that block's item", async () => {
+    const [onActions, pins] = opened();
+    renderPins({ pins });
+    const buttons = screen.getAllByRole("button", { name: "Message actions" });
+    expect(buttons).toHaveLength(2);
+    await userEvent.click(buttons[1]!);
+    expect(onActions).toHaveBeenCalledOnce();
+    expect(onActions.mock.calls[0]![0]).toMatchObject({ id: "a:0", kind: "reply", text: "done" });
+  });
+
+  it("opens the block's sheet on a hold, after the hold's own delay and not before", () => {
+    vi.useFakeTimers();
+    const [onActions, pins] = opened();
+    const { container } = renderPins({ pins });
+    const block = container.querySelectorAll<HTMLElement>("[data-block]")[1]!;
+    fireEvent.pointerDown(block, { button: 0, clientX: 10, clientY: 10, pointerType: "touch" });
+    act(() => vi.advanceTimersByTime(BLOCK_HOLD_MS - 1));
+    expect(onActions).not.toHaveBeenCalled();
+    act(() => vi.advanceTimersByTime(1));
+    expect(onActions).toHaveBeenCalledOnce();
+    expect(onActions.mock.calls[0]![0]).toMatchObject({ id: "a:0" });
+  });
+
+  it("opens on a right click when no text is selected, and takes the native menu away", () => {
+    const [onActions, pins] = opened();
+    const { container } = renderPins({ pins });
+    const block = container.querySelectorAll<HTMLElement>("[data-block]")[0]!;
+    const menu = createEvent.contextMenu(block);
+    fireEvent(block, menu);
+    expect(menu.defaultPrevented).toBe(true);
+    expect(onActions).toHaveBeenCalledOnce();
+  });
+
+  it("leaves the native menu to the browser when text of the block is selected", () => {
+    const [onActions, pins] = opened();
+    const { container } = renderPins({ pins });
+    const block = container.querySelectorAll<HTMLElement>("[data-block]")[1]!;
+    const text = within(block).getByText("done");
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    window.getSelection()?.removeAllRanges();
+    window.getSelection()?.addRange(range);
+    const menu = createEvent.contextMenu(block);
+    fireEvent(block, menu);
+    window.getSelection()?.removeAllRanges();
+    expect(menu.defaultPrevented).toBe(false);
+    expect(onActions).not.toHaveBeenCalled();
+  });
+
+  it("does not open on a tap on the text, and a hold cut short opens nothing", () => {
+    vi.useFakeTimers();
+    const [onActions, pins] = opened();
+    const { container } = renderPins({ pins });
+    const block = container.querySelectorAll<HTMLElement>("[data-block]")[1]!;
+    fireEvent.pointerDown(block, { button: 0, clientX: 10, clientY: 10 });
+    act(() => vi.advanceTimersByTime(100));
+    fireEvent.pointerUp(block);
+    fireEvent.click(within(block).getByText("done"));
+    act(() => vi.advanceTimersByTime(BLOCK_HOLD_MS));
+    expect(onActions).not.toHaveBeenCalled();
+  });
+
+  it("does not turn a hold into a pin when the finger moves off: a scroll is not a hold", () => {
+    vi.useFakeTimers();
+    const [onActions, pins] = opened();
+    const { container } = renderPins({ pins });
+    const block = container.querySelectorAll<HTMLElement>("[data-block]")[1]!;
+    fireEvent.pointerDown(block, { button: 0, clientX: 10, clientY: 10 });
+    fireEvent.pointerMove(block, { clientX: 10, clientY: 80 });
+    act(() => vi.advanceTimersByTime(BLOCK_HOLD_MS));
+    expect(onActions).not.toHaveBeenCalled();
+  });
+
+  it("marks a pinned block with the pin glyph, named, and no other block", () => {
+    const { container } = renderPins({ pins: { pinned: new Map([["a:0", "p1"]]), onActions: vi.fn() } });
+    const blocks = container.querySelectorAll<HTMLElement>("[data-block]");
+    expect(within(blocks[1]!).getByRole("img", { name: "Pinned" })).toBeInTheDocument();
+    expect(within(blocks[0]!).queryByRole("img", { name: "Pinned" })).toBeNull();
+  });
+
+  it("still draws the mark where no way in is offered, and no ⋯", () => {
+    renderPins({ pins: { pinned: new Map([["a:0", "p1"]]) } });
+    expect(screen.getByRole("img", { name: "Pinned" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Message actions" })).toBeNull();
+  });
+
+  it("offers nothing without a pins prop: the stream is exactly what it was", () => {
+    const { container } = renderPins({});
+    expect(screen.queryByRole("button", { name: "Message actions" })).toBeNull();
+    expect(container.querySelector("[data-slot='pin-mark']")).toBeNull();
+  });
+
+  it("does not offer a reply that is still being written, and offers it once it settles", () => {
+    const writing = feed([entry("a", BASE, "typing", { partial: true })]);
+    const [, pins] = opened();
+    const view = renderPins({ feed: writing, pins, working: true });
+    expect(screen.queryByRole("button", { name: "Message actions" })).toBeNull();
+    view.unmount();
+    renderPins({ feed: writing, pins, working: false });
+    expect(screen.getAllByRole("button", { name: "Message actions" })).toHaveLength(1);
+  });
+
+  it("does not offer the compaction marker, and does offer a tool card", () => {
+    const withImage = feed([
+      entry("c", BASE, "the recap", { role: "summary" }),
+      entry("t", BASE + 1, "", { parts: [{ kind: "tool", name: "Bash", summary: "ls", id: "toolu_1", result: { text: "a b" } }] }),
+    ]);
+    const [, pins] = opened();
+    renderPins({ feed: withImage, pins });
+    expect(screen.getAllByRole("button", { name: "Message actions" })).toHaveLength(1);
+  });
+
+  it("does not offer a tool call that is still running, and does once it has a result", () => {
+    const running = feed([entry("t", BASE, "", { parts: [{ kind: "tool", name: "Bash", summary: "ls", id: "toolu_1" }] })]);
+    const [, pins] = opened();
+    const view = renderPins({ feed: running, pins });
+    expect(screen.queryByRole("button", { name: "Message actions" })).toBeNull();
+    view.unmount();
+    const done = feed([entry("t", BASE, "", { parts: [{ kind: "tool", name: "Bash", summary: "ls", id: "toolu_1", result: { text: "a" } }] })]);
+    renderPins({ feed: done, pins });
+    expect(screen.getAllByRole("button", { name: "Message actions" })).toHaveLength(1);
+  });
+
+  it("does not offer the last reply while the agent works, though no item says `partial`, and offers it once it is idle", () => {
+    const [, pins] = opened();
+    const view = renderPins({ pins, working: true });
+    // The person's line is offered, the reply being written is not.
+    expect(screen.getAllByRole("button", { name: "Message actions" })).toHaveLength(1);
+    expect(screen.getByText("do it").closest("[data-block]")!.querySelector("[data-slot='block-more']")).not.toBeNull();
+    view.unmount();
+    renderPins({ pins, working: false });
+    expect(screen.getAllByRole("button", { name: "Message actions" })).toHaveLength(2);
+  });
+
+  it("offers a reply that a later block has followed, though the agent still works", () => {
+    const later = feed([
+      entry("a", BASE, "first thought"),
+      entry("t", BASE + 1, "", { parts: [{ kind: "tool", name: "Bash", summary: "ls", id: "toolu_1", result: { text: "a" } }] }),
+    ]);
+    const [, pins] = opened();
+    renderPins({ feed: later, pins, working: true });
+    expect(screen.getAllByRole("button", { name: "Message actions" })).toHaveLength(2);
+  });
+
+  it("gives a folded run of steps no way in: it has no one text to keep", () => {
+    const steps = feed(
+      ["1", "2", "3"].map((n, i) => entry(`t${n}`, BASE + i, "", { parts: [{ kind: "tool", name: "Bash", summary: `ls ${n}`, id: `toolu_${n}` }] })),
+    );
+    const [, pins] = opened();
+    renderPins({ feed: steps, pins });
+    expect(screen.queryByRole("button", { name: "Message actions" })).toBeNull();
+  });
+
+  it("draws the way in with no box of its own: the block's own classes are the ones it always had, plus `relative`", () => {
+    const { container } = renderPins({ pins: opened()[1] });
+    const block = container.querySelector("[data-block]")!;
+    expect(block.className).toContain("-m-3 p-3");
+    expect(block.className).toContain("relative");
+    expect(screen.getAllByRole("button", { name: "Message actions" })[0]!.className).toContain("absolute");
   });
 });

@@ -36,6 +36,7 @@
 // and the session's scratchpad path), and adds a `context` digest of the system blocks and the tool
 // definitions. pi's and omp's summaries are unchanged, so their cassettes keep their digests.
 import { createHash } from "node:crypto";
+import { hostname, userInfo } from "node:os";
 
 import { asJsonObject, asJsonString, parseJson, type JsonObject, type JsonValue } from "../../../src/lib/json";
 
@@ -154,6 +155,9 @@ export interface LegMeta {
 export const VOLATILE: readonly { readonly name: string; readonly re: RegExp }[] = [
   // A walky talky message id (bridge/walky/types.ts WALKY_ID), and a send id (SEND_ID).
   { name: "walky", re: /wt_[a-z0-9]{12}(?:-[0-9a-f]{8})?/gu },
+  // An ask id (web/src/lib/hill/wire.ts HILL_ASK_ID_RE): `collie walky ask` prints it, the reminder lists it,
+  // and the agent closes it with `collie walky cancel <id>` (case 38).
+  { name: "ask", re: /\bak_[a-z0-9]{12}\b/gu },
   // A walky talky pane address with its instance token (bridge/walky/address.ts): the pane id is
   // Herdr's and depends on the order panes opened in, the token is random.
   // Never inside a path: `/usr/local/bin` is not a pane.
@@ -162,7 +166,7 @@ export const VOLATILE: readonly { readonly name: string; readonly re: RegExp }[]
   { name: "uuid", re: /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gu },
   { name: "time", re: /\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/gu },
   { name: "clock", re: /\b\d{1,2}:\d{2}:\d{2}\b/gu },
-  // The rig's bridge and stub listen on 127.0.0.1:18700-18799 (rig-lib.ts PORT_LO..PORT_HI).
+  // The rig's bridge and stub listen on 127.0.0.1:18700-18799 (rig-lib.ts `rigPortRange`; COLLIE_RIG_BASE_PORT moves it).
   { name: "port", re: /\b127\.0\.0\.1:\d{2,5}\b/gu },
 ];
 
@@ -172,6 +176,53 @@ export const VOLATILE: readonly { readonly name: string; readonly re: RegExp }[]
  * version keys the cassette folder already.
  */
 const CLAUDE_BILLING = /cc_version=[^;\s"\\]*/gu;
+
+/**
+ * The paragraphs Claude Code adds to its system prompt only under a live login, never under the dummy login of
+ * a replay, as the sha256 (hex) of each paragraph's text: a recording made live holds them and its replay does
+ * not, so the context digest leaves them out on both sides (withoutLiveOnly). A paragraph is a run of a system
+ * block's text between blank lines.
+ * - 2.1.332 on Sonnet (case 38), first seen 2026-11-28: a paragraph the live login adds and a replay never gets,
+ *   at the end of the last system block. Haiku sessions of the same run never got it.
+ */
+export const LIVE_ONLY_PARAGRAPHS: ReadonlySet<string> = new Set(["97215b261ddf9763e4a3525a65fa96f3ce17b10117d64ad07e5418ddf48811d0"]);
+
+/**
+ * Context digests a live login gave where the dummy login of a replay gives another one for the same request,
+ * when the live-only text cannot be named (LIVE_ONLY_PARAGRAPHS needs its sha256, and a cassette keeps only the
+ * digest): the recorded digest to the replay's. matchKeyOf reads a context through it on both sides, so an entry
+ * recorded with the live digest matches a replay with the dummy one, and no other digest. The prompt, the tail
+ * and the tool names are still compared.
+ * - 2.1.336 on Sonnet (case 38), recorded 2026-12-04 on Herdr: every turn has `5f7fdad4d28cc59d`. A replay on
+ *   Herdr and on herdr-core sends `38798d7b5b3d3ee1`, the context 2.1.334 sent live on 2026-12-02, and its turn 0
+ *   digest is the 2.1.334 recording's. The Haiku cases of the same recording run replay with no alias. Claude
+ *   Code 2.1.336 still has the 2.1.332 paragraph, and none of its other model guidance sections, alone or two
+ *   together, turns the replay digest into the live one: the extra text is most likely served to the live login.
+ */
+export const LIVE_ONLY_CONTEXTS: ReadonlyMap<string, string> = new Map([["5f7fdad4d28cc59d", "38798d7b5b3d3ee1"]]);
+
+/** The context a summary is matched on: a live-only digest read as the replay's ({@link LIVE_ONLY_CONTEXTS}). */
+export function matchContext(context: string | undefined, live: ReadonlyMap<string, string> = LIVE_ONLY_CONTEXTS): string | undefined {
+  return context === undefined ? undefined : (live.get(context) ?? context);
+}
+
+/** The `system` value with each paragraph in {@link LIVE_ONLY_PARAGRAPHS} dropped from its text blocks. */
+export function withoutLiveOnly(system: JsonValue, live: ReadonlySet<string> = LIVE_ONLY_PARAGRAPHS): JsonValue {
+  const drop = (text: string): string =>
+    text
+      .split("\n\n")
+      .filter((paragraph) => !live.has(createHash("sha256").update(paragraph).digest("hex")))
+      .join("\n\n");
+  const s = asJsonString(system);
+  if (s !== undefined) return drop(s);
+  const blocks = asJsonArray(system);
+  if (blocks === undefined) return system;
+  return blocks.map((block) => {
+    const b = asJsonObject(block);
+    const text = asJsonString(b?.text);
+    return b === undefined || text === undefined ? block : Object.assign({}, b, { text: drop(text) });
+  });
+}
 
 /** The address and pane classes after a JSON line or tab escape (volatileValues). */
 const ESCAPED = new Map([
@@ -196,9 +247,30 @@ function marksOf(text: string): string[] {
 /** Each mark as a standalone word: never inside a longer word or an id. */
 const markRe = (mark: string): RegExp => new RegExp(`(?<![A-Za-z0-9_])${mark}(?![A-Za-z0-9])`, "gu");
 
+/**
+ * The optional subject of a walky header line (bridge/walky/types.ts `formatHeader`): `about "<subject>"`
+ * sits right after the sender's quoted label (and the word `outside`), before ` reply to <id>`, the nudge
+ * mark's colon or the end of the line. A subject is free text a model chooses, so a header with one and
+ * the same header without it are the same prompt. A subject holds only the characters of
+ * `SUBJECT_CHAR_CLASS` (web/src/lib/walky-subject.ts), never a quote, a backslash or a newline, so it is
+ * one quoted run and the pattern spells that class out. The fold starts at a line that begins with the
+ * header and takes only that part. A body line that starts with `[walky-talky` was given a leading space
+ * by `escapeBody`, so no body line matches.
+ */
+const WALKY_SUBJECT = /^(\[walky-talky \S+\] from (?:agent \S+(?: on \S+)? in |operator )"[^"\n]*"(?: outside)?) about "[A-Za-z0-9 .,_/#+'?%@=-]+"(?= reply to |:|$)/gmu;
+
+/**
+ * The text with the subject of each walky header line folded away. normalizeText does it for a prompt as
+ * it is stored or read, and matchKeyOf does it again on both sides of a compare, because a cassette
+ * recorded before this fold keeps its subject in the stored prompt.
+ */
+export function foldWalkySubject(text: string): string {
+  return text.replace(WALKY_SUBJECT, "$1");
+}
+
 /** Replace every literal (longest first), then every volatile value by its class marker. */
 export function normalizeText(text: string, literals: readonly Literal[] = []): string {
-  let out = replaceLiterals(text, literals);
+  let out = foldWalkySubject(replaceLiterals(text, literals));
   const marks = marksOf(out);
   for (const { name, re } of VOLATILE) out = out.replace(re, `<${name}>`);
   for (const mark of marks) out = out.replace(markRe(mark), "<mark>");
@@ -358,7 +430,7 @@ function withoutCacheControl(value: JsonValue): JsonValue {
 
 /** The `anthropic` vendor's context digest: the system blocks and the tool definitions, normalised. */
 function contextOf(body: JsonObject, literals: readonly Literal[]): string {
-  const text = JSON.stringify([withoutCacheControl(body.system ?? null), withoutCacheControl(body.tools ?? [])]).replace(CLAUDE_BILLING, "cc_version=<build>");
+  const text = JSON.stringify([withoutCacheControl(withoutLiveOnly(body.system ?? null)), withoutCacheControl(body.tools ?? [])]).replace(CLAUDE_BILLING, "cc_version=<build>");
   return shortHash(normalizeText(text, literals));
 }
 
@@ -402,6 +474,32 @@ export function summarize(path: string, raw: string, literals: readonly Literal[
   return { ...withContext, beneathQueued: { prompt: beforePrompt, tail } };
 }
 
+/** How Claude Code opens a hook's context in the `role: system` item it adds after the prompt (2.1.331). */
+const HOOK_CONTEXT = /^(UserPromptSubmit|SessionStart) hook additional context: (Collie: [\s\S]*)$/u;
+
+/**
+ * The reminders of open asks (.adr/0178) that ride on the newest prompt of a Claude Code request: each
+ * `role: system` item after the last prompt whose text is a hook's context that starts with `Collie: `, as
+ * `<event>: <text>`, cut to 400 characters. Claude Code puts a hook's context there, and the summary leaves
+ * `role: system` items out, so a recording never matches on it: this is how the stub sees it (case 38). Never
+ * stored in a cassette. Any other body: none.
+ */
+export function promptReminders(raw: string): string[] {
+  const body = asJsonObject(parseJson(raw));
+  const items = list(body?.messages).flatMap((item) => {
+    const o = asJsonObject(item);
+    return o === undefined ? [] : [o];
+  });
+  const at = items.findLastIndex((o) => asJsonString(o.role) === "user" && isPrompt(o));
+  return items.slice(at + 1).flatMap((o) => {
+    if (asJsonString(o.role) !== "system") return [];
+    return texts(o.content).flatMap((text) => {
+      const m = HOOK_CONTEXT.exec(text.trim());
+      return m?.[1] === undefined || m[2] === undefined ? [] : [`${m[1]}: ${m[2]}`.slice(0, 400)];
+    });
+  });
+}
+
 /** The summary as a cassette stores it: without the live-only `beneathQueued`. */
 export function withoutQueued(summary: RequestSummary): RequestSummary {
   const { beneathQueued: _beneath, ...stored } = summary;
@@ -440,13 +538,48 @@ const SESSION_REMINDER = /^<system-reminder>\nToday: [^\n]*\n<\/system-reminder>
 const LEADING_REMINDERS = /^(?:<system-reminder>\n(?:(?!<\/system-reminder>)[\s\S])*<\/system-reminder>\n)+/u;
 
 /**
- * What a request is matched on: its digest with the session reminders left out of the prompt (omp's and
- * Claude's). Computed from a stored entry's summary and from a live request alike, so the cassettes keep
- * their digests.
+ * Claude Code's record of a local slash command (`/model` from the picker cases 1 and 22): the
+ * `<command-name>`, `<command-message>` and `<command-args>` lines and the command's
+ * `<local-command-stdout>`. Claude puts them in front of the NEXT prompt it sends, whichever case that
+ * is: in a run where case 8 sends the nudge it rides that nudge, and in a run where case 8 fails before
+ * pi sends it, it rides case 6's prompt instead (2026-11-14, Claude Code 2.1.325). The match key leaves
+ * the leading blocks out, the same way as the reminders.
+ */
+const LEADING_LOCAL_COMMANDS = /^(?:\s*<(command-name|command-message|command-args|local-command-stdout|local-command-stderr|local-command-caveat)>(?:(?!<\/\1>)[\s\S])*<\/\1>)+\s*/u;
+
+/**
+ * Claude Code's mark of a turn the person stopped (`[Request interrupted by user]`, and `... for tool use` when
+ * a tool call was open, a question card cleared with Escape). Claude puts it in front of the NEXT prompt,
+ * whichever case that is, so it says how the case before ended, not what this request asks: case 3 red in the
+ * live run of Claude Code 2.1.339 (2026-12-08) left its card up, the rig cleared it with Escape, and case 4's
+ * recorded prompt opens with the mark; in the replay case 3 passes and case 4's prompt has none. The match key
+ * leaves it out like the local commands. Only in front of a prompt: a mark with no prompt behind it stays.
+ */
+const LEADING_INTERRUPT = /^\s*\[Request interrupted by user(?: for tool use)?\]\s*(?=\S)/u;
+
+/** A prompt with its leading session blocks (omp's reminder, Claude's reminders, local commands and interrupt marks) left out. */
+function withoutLeadingBlocks(prompt: string): string {
+  let rest = prompt.replace(SESSION_REMINDER, "");
+  for (let i = 0; i < 8; i++) {
+    const next = rest.replace(LEADING_REMINDERS, "").replace(LEADING_LOCAL_COMMANDS, "").replace(LEADING_INTERRUPT, "");
+    if (next === rest) return rest;
+    rest = next;
+  }
+  return rest;
+}
+
+/**
+ * What a request is matched on: its digest with the session blocks left out of the prompt (omp's and
+ * Claude's), the subject of a walky header folded away, and a live-only context read as the replay's
+ * (matchContext). Computed from a stored entry's summary and from a live request alike (every compare,
+ * matchTurn, matchTurnAcross and matchSide, goes through it), so the cassettes keep their digests and a
+ * recording that holds a subject matches a prompt without one, and the reverse.
  */
 export function matchKeyOf(summary: RequestSummary): string {
-  const prompt = summary.prompt.replace(SESSION_REMINDER, "").replace(LEADING_REMINDERS, "");
-  return prompt === summary.prompt ? digestOf(summary) : digestOf({ ...summary, prompt });
+  const prompt = foldWalkySubject(withoutLeadingBlocks(summary.prompt));
+  const context = matchContext(summary.context);
+  if (prompt === summary.prompt && context === summary.context) return digestOf(summary);
+  return digestOf(context === undefined ? { ...summary, prompt } : { ...summary, prompt, context });
 }
 
 // ── server-sent events ───────────────────────────────────────────────────────────────────────────
@@ -774,6 +907,60 @@ export function forbiddenIn(text: string): string[] {
   const out: string[] = [];
   text.split("\n").forEach((line, i) => {
     for (const { name, re } of FORBIDDEN) if (re.test(line)) out.push(`line ${String(i + 1)}: ${name}`);
+  });
+  return out;
+}
+
+// ── this machine's own names ─────────────────────────────────────────────────────────────────────
+
+/**
+ * Names that every CI runner, container or image shares: they say nothing about a person, and they are
+ * ordinary words in a cassette's text, so the personal-name guard leaves them alone.
+ */
+const GENERIC_NAMES: ReadonlySet<string> = new Set([
+  "root", "runner", "runneradmin", "ubuntu", "admin", "administrator", "user", "users", "build", "builder", "buildkite",
+  "github", "docker", "node", "nobody", "localhost", "test", "tester", "jenkins", "circleci", "vagrant", "codespace",
+  "default", "guest", "agent", "worker", "debian", "fedora", "linux", "macos", "windows",
+]);
+
+/** The shortest name the guard looks for: a shorter one is a common word or an initial. */
+const MIN_NAME_LENGTH = 4;
+
+/**
+ * The names of this machine that a cassette must never carry: the user name the OS gives the process and
+ * the host name's first label (the recorder masks the host as `{{host}}`, and `collie walky who` prints
+ * it). Read at run time and never written down. Both are parameters so a test can inject a made-up name.
+ * A name under four characters, or on the short list of generic runner and image names (GENERIC_NAMES), is
+ * left out: on a CI runner the user is `runner`, an ordinary word in a recording. A machine with no passwd
+ * entry for its uid (`null`) has no user name to leak.
+ */
+export function personalNames(user: string | null = osUserName(), host: string = hostname()): string[] {
+  const first = host.split(".")[0] ?? "";
+  const names = [user ?? "", first].map((name) => name.trim().toLowerCase());
+  return [...new Set(names.filter((name) => name.length >= MIN_NAME_LENGTH && !GENERIC_NAMES.has(name)))];
+}
+
+function osUserName(): string | null {
+  try {
+    return userInfo().username;
+  } catch {
+    // os.userInfo throws when the uid has no passwd entry (a container run as a random uid).
+    return null;
+  }
+}
+
+const escapeRe = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+
+/**
+ * The lines of a text that hold one of `names` as a whole word, ignoring case, as `line N: <what>`. The
+ * finding says what kind of name it is and never prints the name. `names` come from personalNames.
+ */
+export function personalIn(text: string, names: readonly string[]): string[] {
+  if (names.length === 0) return [];
+  const re = new RegExp(`(?<![A-Za-z0-9_])(?:${names.map(escapeRe).join("|")})(?![A-Za-z0-9_])`, "iu");
+  const out: string[] = [];
+  text.split("\n").forEach((line, i) => {
+    if (re.test(line)) out.push(`line ${String(i + 1)}: the user name or host name of the machine that runs this check`);
   });
   return out;
 }

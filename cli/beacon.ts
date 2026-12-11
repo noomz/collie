@@ -5,9 +5,10 @@ import { isAbsolute, join, posix } from "node:path";
 
 import { BEACON_DIR_MODE, beaconFileName, beaconKey, beaconsDir, EDGE_FILE, EDGE_MAX_AGE_MS, EDGE_SPOOL_MAX, edgesDir } from "../bridge/beacon/paths.ts";
 import { HOOK_TARGET_FILE, HOOK_TARGETS_MAX, hookTargetsDir, parseHookTarget, type HookTargetRecord } from "../bridge/beacon/hook-targets.ts";
-import { edgeModelOf } from "../bridge/beacon/parse.ts";
-import { procStatPath, startTimeProbe, type StartTimeCommand } from "../bridge/beacon/liveness.ts";
+import { AGENT_SESSION_ID, edgeModelOf, edgeSourceOf } from "../bridge/beacon/parse.ts";
+import { procStatPath, readStartTimeWith, startTimeProbe, type StartTimeCommand } from "../bridge/beacon/liveness.ts";
 import { HOST } from "../bridge/host.ts";
+import { win32ProcessInfo, win32StartTime } from "../bridge/win32-process.ts";
 import {
   BEACON_SCHEMA_VERSION,
   EDGE_SCHEMA_VERSION,
@@ -23,7 +24,7 @@ import { loadProfiles } from "../web/src/lib/surface/profile.ts";
 import { takeContextReading, takeSessionStart } from "./context-reading.ts";
 import { agentHolds, agentSettingsPath, managedSettingsPath, projectSettingsPaths } from "./hold-entry.ts";
 import type { JsonObject, JsonValue } from "../bridge/json.ts";
-import type { CliContext, Environment } from "./context.ts";
+import type { CliContext } from "./context.ts";
 import { EXIT } from "./io.ts";
 import { privateDir } from "./private-dir.ts";
 import type { Files } from "./sys.ts";
@@ -48,7 +49,8 @@ export { privateDir };
 // `SessionEnd` runs on a 1.5 s default budget, which sets the shape of the work: one environment
 // read, one parse, one probe for the pid's start time, one atomic write. No network, and nothing that
 // can block on another process. The probe is a `/proc` read on Linux; on macOS, which has no `/proc`,
-// it is one `ps` run (about 20 ms) with a 1 s timeout (`bridge/beacon/liveness.ts`, M80 spec 11).
+// it is one `ps` run (about 20 ms) with a 1 s timeout (`bridge/beacon/liveness.ts`, M80 spec 11); on
+// Windows it is an in-process kernel32 call (issue 798).
 //
 // ── THE PAYLOAD, AS CAPTURED (2026-08-20, `claude -p` under a throwaway CLAUDE_CONFIG_DIR) ─────────
 //
@@ -65,8 +67,8 @@ export { privateDir };
 // without either, and `idle_prompt` fires ~60 s after a response in an INTERACTIVE session only.
 // Their field lists are the documented ones (code.claude.com/docs/en/hooks.md, read 2026-08-20), and
 // this verb reads neither: `hook_event_name` and `session_id` are the only fields it touches, plus the
-// context-reading fields below (`transcript_path`, `source`, `model`, `context_tokens`). `model` also
-// rides on the `SessionStart` edge, so the pane names its model before its first turn (below).
+// context-reading fields below (`transcript_path`, `source`, `context_tokens`). `model` rides on the
+// `SessionStart` edge, so the pane names its model before its first turn (below).
 // `agent_id` (present only for a SUBAGENT's events) was absent from every captured payload, which is
 // the case the gate below is for.
 //
@@ -79,14 +81,18 @@ export { privateDir };
 // (Ubuntu, Debian) the shell forks the command and waits, so `process.ppid` is the shell, which is
 // gone as soon as `collie` exits (issue 689). {@link agentPidOf} climbs past such a shell to the first
 // ancestor that is not one, and falls back to `process.ppid` whenever it cannot read a process.
+// Windows has no exec: Claude Code runs a hook through Git Bash (`bash.exe`, and Git's `bin\bash.exe`
+// may itself be a launcher that starts `usr\bin\bash.exe`), and a shell there waits as the hook's
+// parent instead of replacing itself, so the climb matters on Windows too (issue 798).
 
 // ── THE CONTEXT READING (.adr/0115, amended 2026-10-24) ───────────────────────────────────────────
 //
 // Besides the beacon and the edge, this verb notes the session's context use for the dots above the
-// belt, with no statusLine (`cli/context-reading.ts` has the whole rule):
+// belt, against the window the wrapped statusLine stated (`cli/context-reading.ts` has the whole rule;
+// with no stated window there is no context dot):
 //
-//  - `SessionStart` reads `source`, `model` and `context_tokens`: the window the model names, a context
-//    that is unknown after a compact or a clear, a context known at once after a resume or a fork.
+//  - `SessionStart` reads `source` and `context_tokens`: a context that is unknown after a compact or
+//    a clear, a context known at once after a resume or a fork.
 //  - `Stop` and the tool event (`PostToolUse`, registered by `--hold-permissions`) read the END of the
 //    transcript, `transcript_path` in the payload, for the token counts of the last assistant line.
 //    The path is a hint to check: an absolute `.jsonl` file under the Claude config root once every
@@ -94,102 +100,10 @@ export { privateDir };
 //
 // A refusal, a missing file and a full disk are all "no reading", and exit 0 as everywhere in this verb.
 
-/** The marker namespace of a Herdr pane, which is the Herdr adapter's registry key. */
-const HERDR_NAMESPACE = "herdr";
-
-/**
- * The marker namespace of a herdr-core terminal, which is that adapter's registry key. A literal, not
- * an import, because this verb runs on every hook event and must stay a handful of module loads;
- * `cli/beacon.test.ts` pins it to the adapter's own constant.
- */
-export const HERDR_CORE_NAMESPACE = "herdr-core";
-
-/**
- * Where a multiplexer's pane identity lives in the environment of a process running inside it.
- *
- * THE GATE IS THIS TABLE, and it is consulted BEFORE stdin is read. An agent in a plain terminal has
- * none of these variables, so it costs one process spawn and no file — which is what makes the
- * global hook install (`cli/hooks.ts`) affordable.
- *
- * `pane` is stored RAW, exactly as `BeaconMarker` requires: `%7` for tmux, a bare integer for zellij.
- * Any prefixing a multiplexer's Collie ids need (zellij's `terminal_`) belongs to that adapter's
- * matcher at the join (M11/03) — the emitter cannot know which multiplexer this Collie drives, and a
- * value rewritten here could never be un-rewritten there.
- */
-interface MuxEnvMarker {
-  /** The mux registry's own key (`bridge/mux/registry.ts`) — tmux, zellij. */
-  readonly namespace: string;
-  /** The variable holding the pane id. Its absence is what "not in this multiplexer" means. */
-  readonly paneVar: string;
-  /** The variable holding the addressing space — see {@link BeaconMarker.scope}. */
-  readonly scopeVar: string;
-  /** The scope value inside that variable, for a variable that carries more than the scope. */
-  scopeOf(raw: string): string;
-}
-
-const MUX_ENV_MARKERS: readonly MuxEnvMarker[] = [
-  {
-    namespace: "tmux",
-    paneVar: "TMUX_PANE",
-    // `$TMUX` is `<socket-path>,<server-pid>,<session-index>` and only the first field is the server
-    // socket — which is what `BeaconMarker.scope` is defined to hold. The server pid changes nothing
-    // about which panes exist, so carrying it would make the scope differ from the one the adapter
-    // addresses tmux with.
-    scopeVar: "TMUX",
-    scopeOf: (raw) => raw.split(",")[0] ?? raw,
-  },
-  {
-    namespace: "tern",
-    paneVar: "TERN_PANE",
-    scopeVar: "TERN_PANE_SOCKET",
-    scopeOf: (raw) => raw,
-  },
-  {
-    namespace: "zellij",
-    paneVar: "ZELLIJ_PANE_ID",
-    // zellij pane ids are per-session integers, so the session name IS the addressing space.
-    scopeVar: "ZELLIJ_SESSION_NAME",
-    scopeOf: (raw) => raw,
-  },
-  {
-    // Herdr exports its own wire id (`w54:pW`) and the socket of the server that owns the pane
-    // (M56 spec 11). Herdr names its agents itself, so a Herdr marker never names a pane's agent: it
-    // places the hook edges on a Herdr pane, and nothing else.
-    namespace: HERDR_NAMESPACE,
-    paneVar: "HERDR_PANE_ID",
-    scopeVar: "HERDR_SOCKET_PATH",
-    scopeOf: (raw) => raw,
-  },
-  {
-    // The new Herdr core exports the terminal's address and the socket of the core that owns it
-    // (M74 spec 04, probed 2026-10-29 on hc 0.1.14). A core terminal started from inside the Herdr
-    // TUI inherits that TUI's variables too, so a pane can carry both markers; each names only its own.
-    namespace: HERDR_CORE_NAMESPACE,
-    paneVar: "HC_TERMINAL_ID",
-    scopeVar: "HC_TERMINAL_SOCKET",
-    scopeOf: (raw) => raw,
-  },
-];
-
-/**
- * Every multiplexer this process can see itself inside — a LIST, because nesting is real (tmux inside
- * zellij and the other way round) and the emitter cannot know which one Collie is driving.
- *
- * A namespace whose scope variable is missing is skipped rather than given a default: without the
- * addressing space, `%7` from another tmux server would join to this pane's agent.
- */
-export function readEnvMarkers(env: Environment): BeaconMarker[] {
-  const markers: BeaconMarker[] = [];
-  for (const source of MUX_ENV_MARKERS) {
-    const pane = env[source.paneVar]?.trim();
-    const rawScope = env[source.scopeVar]?.trim();
-    if (!pane || !rawScope) continue;
-    const scope = source.scopeOf(rawScope).trim();
-    if (scope === "") continue;
-    markers.push({ namespace: source.namespace, scope, pane });
-  }
-  return markers;
-}
+// The marker table moved to `bridge/beacon/env-markers.ts` (M99 spec 01), so the inside wire reads
+// the same table. Re-exported here: every verb that reads markers imports them from this module.
+export { HERDR_CORE_NAMESPACE, readEnvMarkers } from "../bridge/beacon/env-markers.ts";
+import { HERDR_NAMESPACE, readEnvMarkers } from "../bridge/beacon/env-markers.ts";
 
 /**
  * One Claude Code hook event, and what it says the agent is doing.
@@ -267,7 +181,15 @@ export const BEACON_HARNESS = "claude";
  * Collie configured (.adr/0024's argument for carrying an id rather than the payload's
  * `transcript_path`). A value that never leaves this shape can never leave that root either.
  */
-const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+const SESSION_ID = AGENT_SESSION_ID;
+
+/**
+ * The payload's `session_id`, pattern-checked as {@link SESSION_ID} says, or null. The one reader of a
+ * hook payload's session: the context reading, the edge, the beacon and `beacon codex-hook` all ask it.
+ */
+export function sessionIdOf(payload: JsonObject): string | null {
+  return readField(payload, "session_id", SESSION_ID);
+}
 
 /** The parsed payload as an object, or null. A payload that is not an object tells us nothing. */
 function asObject(value: JsonValue): JsonObject | null {
@@ -312,6 +234,8 @@ export interface PidProbeDeps {
   readonly platform?: NodeJS.Platform;
   /** Runs a probe command: its stdout, or null when it failed. Defaults to {@link runStartTimeCommand}. */
   readonly run?: (command: StartTimeCommand, pid: number) => string | null;
+  /** The in-process read on Windows (issue 798). Defaults to kernel32's `win32StartTime`. */
+  readonly native?: (pid: number) => number | null;
 }
 
 /**
@@ -339,8 +263,13 @@ export interface ProcessInfo {
   readonly ppid: number;
 }
 
-/** Names of the shells a hook command may run through (`comm`, so no path). */
-const SHELL_COMMS: ReadonlySet<string> = new Set(["sh", "dash", "bash", "zsh", "ksh", "ash", "busybox"]);
+/**
+ * Names of the shells a hook command may run through (`comm`, so no path). On Windows the reader
+ * reports the executable's name in lower case without `.exe`, so Git's `bash.exe`, `cmd.exe` and
+ * PowerShell meet the same list. None of these replaces itself with the command on Windows: there is
+ * no exec, so the shell waits as the hook's parent and is gone with it (issue 798).
+ */
+export const SHELL_COMMS: ReadonlySet<string> = new Set(["sh", "dash", "bash", "zsh", "ksh", "ash", "busybox", "cmd", "powershell", "pwsh"]);
 
 /** How many shells {@link agentPidOf} climbs past. `sh -c` under a wrapper is two at most; the third is slack. */
 const SHELL_HOPS_MAX = 3;
@@ -388,11 +317,16 @@ export function parsePsProcess(text: string): ProcessInfo | null {
   return comm === "" ? null : { comm, ppid: Number(match[1]) };
 }
 
-/** Linux and macOS' process reader; any other platform, and any failure, is null (no climb). */
-export function readProcessInfo(pid: number): ProcessInfo | null {
+/**
+ * The process reader of Linux, macOS and Windows (kernel32, `bridge/win32-process.ts`, which reports a
+ * parent only when it started no later than the child); any other platform, and any failure, is null
+ * (no climb).
+ */
+export function readProcessInfo(pid: number, platform: NodeJS.Platform = HOST.platform): ProcessInfo | null {
   try {
-    if (HOST.platform === "linux") return parseProcStatProcess(readFileSync(procStatPath(pid), "utf8"));
-    if (HOST.platform !== "darwin") return null;
+    if (platform === "win32") return win32ProcessInfo(pid);
+    if (platform === "linux") return parseProcStatProcess(readFileSync(procStatPath(pid), "utf8"));
+    if (platform !== "darwin") return null;
     const text = execFileSync("/bin/ps", ["-o", "ppid=,comm=", "-p", String(pid)], {
       encoding: "utf8",
       env: { LC_ALL: "C" },
@@ -405,24 +339,64 @@ export function readProcessInfo(pid: number): ProcessInfo | null {
   }
 }
 
+/** Linux's per-process argument list: every argument, each ended by a NUL. */
+export const procCmdlinePath = (pid: number): string => `/proc/${pid}/cmdline`;
+
+/** `/proc/<pid>/cmdline` as the argument list, or null when it holds none (a kernel thread, a zombie). */
+export function parseProcCmdline(text: string): string[] | null {
+  const args = text.split("\u0000").filter((arg) => arg !== "");
+  return args.length === 0 ? null : args;
+}
+
+/**
+ * One `ps -o args=` line as the argument list, or null when it is empty. `ps` joins the arguments
+ * with spaces, so they are split on white space: a program path with a space in it comes back in two
+ * parts and then names no program, which every caller reads as "not the process I look for".
+ */
+export function parsePsArgs(text: string): string[] | null {
+  const args = text.trim().split(/\s+/u).filter((arg) => arg !== "");
+  return args.length === 0 ? null : args;
+}
+
+/**
+ * The arguments a process runs with: `/proc/<pid>/cmdline` on Linux, one `ps -ww -o args=` run on
+ * macOS (about 20 ms, the same bound as the start-time probe). Any other platform, and any failure, is
+ * null. Read by `collie beacon codex-hook` (cli/codex-hook.ts), which must tell a Codex window from
+ * Codex's shared app-server before it names a pane's session.
+ */
+export function readProcessArgs(pid: number): string[] | null {
+  try {
+    if (HOST.platform === "linux") return parseProcCmdline(readFileSync(procCmdlinePath(pid), "utf8"));
+    if (HOST.platform !== "darwin") return null;
+    const text = execFileSync("/bin/ps", ["-ww", "-o", "args=", "-p", String(pid)], {
+      encoding: "utf8",
+      env: { LC_ALL: "C" },
+      timeout: 1000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return parsePsArgs(text);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The pid's start time, from the platform's probe (`bridge/beacon/liveness.ts`): the stat file on
  * Linux, one `ps -o lstart=` run on macOS (`darwin`), where there is no stat file (M80 spec 11,
- * issue 647).
+ * issue 647), and kernel32's creation time on Windows (issue 798).
  *
  * It is not optional in the record (`BeaconRecord.pidStartTime`) and it must not be faked: a beacon
  * carrying a start time no probe will ever return reads as EXPIRED for its whole life, which would
  * present a working agent as a dead one. So an unreadable start time means NO BEACON — the reader's
- * honest answer to an absent file is already the right one. That is every host other than Linux and
- * macOS (Windows among them), and any probe that failed.
+ * honest answer to an absent file is already the right one. That is every host other than Linux,
+ * macOS and Windows, and any probe that failed.
  */
 export function readPidStartTime(deps: Pick<BeaconEmitDeps, "files" | "pidProbe">, pid: number): number | null {
-  const probe = startTimeProbe(deps.pidProbe?.platform ?? HOST.platform);
-  const stat = deps.files.read(probe.stat.path(pid));
-  if (stat !== null) return probe.stat.parse(stat);
-  if (probe.command === null) return null;
-  const text = (deps.pidProbe?.run ?? runStartTimeCommand)(probe.command, pid);
-  return text === null ? null : probe.command.parse(text);
+  return readStartTimeWith(startTimeProbe(deps.pidProbe?.platform ?? HOST.platform), pid, {
+    readText: (path) => deps.files.read(path),
+    native: deps.pidProbe?.native ?? win32StartTime,
+    run: deps.pidProbe?.run ?? runStartTimeCommand,
+  });
 }
 
 /**
@@ -432,7 +406,7 @@ export function readPidStartTime(deps: Pick<BeaconEmitDeps, "files" | "pidProbe"
  * this one, never half of either. The temp name carries the pid so two hooks firing at once in two
  * panes cannot collide on it.
  */
-function writeBeacon(deps: BeaconEmitDeps, stateDir: string, record: BeaconRecord): void {
+export function writeBeacon(deps: Pick<BeaconEmitDeps, "files">, stateDir: string, record: BeaconRecord): void {
   const dir = beaconsDir(stateDir);
   const key = beaconKey(record.markers);
   const temp = join(dir, `.${key}.${record.pid}.tmp`);
@@ -480,6 +454,12 @@ const NOTIFICATION_TYPE = /^[a-z_]{1,64}$/u;
 export type EdgeTargetDeps = Pick<BeaconEmitDeps, "ctx" | "files" | "uid" | "pidProbe">;
 
 /**
+ * What {@link liveHookTargets} alone reads: where the registry is, the disk and the pid probe. Narrower
+ * than {@link EdgeTargetDeps}, so the bridge can walk the registry too (bridge/walky/siblings.ts).
+ */
+export type HookTargetsDeps = Omit<EdgeTargetDeps, "ctx"> & { readonly ctx: Pick<CliContext, "env" | "home"> };
+
+/**
  * Write one edge file into a state dir's spool (M56 spec 11): a temp name, then a rename, so the
  * bridge never reads half of one. A spool at {@link EDGE_SPOOL_MAX} files first loses its edges older
  * than {@link EDGE_MAX_AGE_MS}, which no bridge would take anyway; still full, it takes nothing more,
@@ -525,7 +505,7 @@ export function unwrapPrompt(prompt: string): string {
  * worth nothing to a reader without it. No salt (the Send Protocol never ran) means no hash. The
  * prompt text itself is never written anywhere.
  */
-export function promptHashOf(deps: BeaconEmitDeps, stateDir: string, payload: JsonObject): string | null {
+export function promptHashOf(deps: Pick<BeaconEmitDeps, "files">, stateDir: string, payload: JsonObject): string | null {
   const prompt = asJsonString(payload.prompt);
   if (prompt === undefined || prompt.length === 0) return null;
   const salt = deps.files.read(join(stateDir, "sends", ".salt"))?.trim();
@@ -550,7 +530,7 @@ export function edgeStateDirs(deps: EdgeTargetDeps): string[] {
  * dead or reused pid's file is deleted. Read by the emitter ({@link edgeStateDirs}) and by `collie
  * mux list`, so both agree on what "live" means. A registry folder that is not private reads as empty.
  */
-export function liveHookTargets(deps: EdgeTargetDeps): HookTargetRecord[] {
+export function liveHookTargets(deps: HookTargetsDeps): HookTargetRecord[] {
   const live: HookTargetRecord[] = [];
   const registry = hookTargetsDir(deps.ctx.env, deps.ctx.home);
   if (!privateDir(deps, registry)) return live;
@@ -569,24 +549,24 @@ export function liveHookTargets(deps: EdgeTargetDeps): HookTargetRecord[] {
 }
 
 /** True when every marker is a Herdr one: Herdr names its agents itself, so no beacon is written. */
-function herdrOnly(markers: readonly BeaconMarker[]): boolean {
+export function herdrOnly(markers: readonly BeaconMarker[]): boolean {
   return markers.every((marker) => marker.namespace === HERDR_NAMESPACE);
 }
 
 /** The session's context use from its transcript, if the payload names a session and a transcript. Never throws. */
 function takeReading(deps: BeaconEmitDeps, payload: JsonObject, stateDirs: () => string[]): void {
-  const session = readField(payload, "session_id", SESSION_ID);
+  const session = sessionIdOf(payload);
   if (session === null) return;
   takeContextReading(deps, { session, transcriptPath: asJsonString(payload.transcript_path), harness: BEACON_HARNESS }, stateDirs, (deps.now ?? Date.now)());
 }
 
-/** What a `SessionStart` says about the window and the context. Never throws. */
+/** What a `SessionStart` says about the context. Never throws. */
 function takeStart(deps: BeaconEmitDeps, payload: JsonObject, stateDirs: () => string[]): void {
-  const session = readField(payload, "session_id", SESSION_ID);
+  const session = sessionIdOf(payload);
   if (session === null) return;
   takeSessionStart(
     deps,
-    { session, harness: BEACON_HARNESS, source: asJsonString(payload.source), model: asJsonString(payload.model), contextTokens: asJsonNumber(payload.context_tokens) },
+    { session, harness: BEACON_HARNESS, source: asJsonString(payload.source), contextTokens: asJsonNumber(payload.context_tokens) },
     stateDirs,
     (deps.now ?? Date.now)(),
   );
@@ -674,6 +654,12 @@ export async function cmdBeaconEmit(deps: BeaconEmitDeps): Promise<number> {
     // turn: Claude Code writes no transcript until the first message or local command (seen on
     // 2.1.310). Bounded and raw; a name that is not one adds no field and still writes the edge.
     const model = registration.event === "SessionStart" ? edgeModelOf(payload.model) : null;
+    // How the session began rides on the start edge too (`startup`, `resume`, `clear`, `compact`, `fork`), so
+    // the bridge can tell a new conversation from one with a past. A short word only; nothing else of the payload.
+    const source = registration.event === "SessionStart" ? edgeSourceOf(payload.source) : null;
+    // The agent session rides on every edge of the session's own, so the bridge knows which conversation the
+    // pane runs now (the reminder of open asks answers only it, .adr/0178). Pattern-checked; none, no field.
+    const agentSession = sessionIdOf(payload);
     for (const stateDir of stateDirs()) {
       try {
         const record: EdgeRecord = {
@@ -688,7 +674,9 @@ export async function cmdBeaconEmit(deps: BeaconEmitDeps): Promise<number> {
           promptHash: promptHashOf(deps, stateDir, payload),
           holds,
         };
-        writeEdge(deps, stateDir, model === null ? record : { ...record, model });
+        const withModel = model === null ? record : { ...record, model };
+        const withSource = source === null ? withModel : { ...withModel, source };
+        writeEdge(deps, stateDir, agentSession === null ? withSource : { ...withSource, session: agentSession });
       } catch {
         // No edge for this target. The screen still reads the pane on its own poll.
       }
@@ -696,7 +684,7 @@ export async function cmdBeaconEmit(deps: BeaconEmitDeps): Promise<number> {
 
     // A Herdr pane gets edges only: Herdr names the agent and its session on its own wire.
     if (status === null || herdrOnly(markers)) return EXIT.OK;
-    const session = readField(payload, "session_id", SESSION_ID);
+    const session = sessionIdOf(payload);
     if (session === null) return EXIT.OK;
 
     // The beacon follows the edge: one per bridge that took the edge, so a bridge of another

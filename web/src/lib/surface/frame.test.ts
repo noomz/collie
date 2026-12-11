@@ -160,7 +160,10 @@ const DRAWS_THE_SAME_BOX = (name: string): boolean =>
   name.startsWith("pi--omo-") ||
   name.startsWith("hermes--") ||
   name === "pi--prose-quoted-omo-dialog-above-editor.txt" ||
-  name === "pi--v130-gentle-draft-wrapped.txt";
+  name === "pi--v130-gentle-draft-wrapped.txt" ||
+  // An extension's editor with `❯` in column 0 between pi's own rules (issue 722).
+  name.startsWith("pi--v150-gentle-quiet-") ||
+  name.startsWith("pi--v130-quiet-prompt-");
 
 describe("non-Claude fixtures", () => {
   it("yield null with the Claude profile, except the harnesses that draw the same box", () => {
@@ -319,8 +322,13 @@ function perturbations(rows: readonly StyledLine[], frame: Frame): Perturbation[
     { name: "box moved down one row", rows: at(frame.top, blankRow()), mustFind: true },
     { name: "a blank row under the box", rows: at(frame.bottom + 1, blankRow()), mustFind: true },
     { name: "top edge dropped", rows: without(frame.top), mustFind: false },
-    { name: "bottom edge dropped", rows: without(frame.bottom), mustFind: false },
-    { name: "one more status row", rows: at(frame.bottom + 1, styled(plainRun("  one more status row"))), mustFind: true },
+    // A sign-in field that wraps (`secret.wrap`, Claude Code's first run) is open: its last row is its
+    // last row of text, so a read without it shows a shorter mask. Left out here; the Send Protocol
+    // counts the mask's characters (secret-field.ts), so such a read never passes for the typed text.
+    ...(frame.secret?.wrap === true && frame.bottom > frame.interior.prompt ? [] : [{ name: "bottom edge dropped", rows: without(frame.bottom), mustFind: false }]),
+    // Claude's `/login` sign-in field (`secret`) runs to the end of the screen: Claude draws nothing
+    // under its `Esc to cancel`, so a row there is not its screen and losing the field is the safe read.
+    { name: "one more status row", rows: at(frame.bottom + 1, styled(plainRun("  one more status row"))), mustFind: frame.secret === undefined },
     { name: `re-wrapped at ${String(cols)} columns`, rows: rewrap(rows, frame, cols), mustFind: false },
   ];
   if (frame.top > 0) list.push({ name: "box moved up one row", rows: without(frame.top - 1), mustFind: true });
@@ -371,6 +379,8 @@ describe("perturbed fixtures", () => {
       const rows = fixtureRows(fixture);
       const dropped = [...rows.slice(0, pinned.bottom), ...rows.slice(pinned.bottom + 1)];
       const result = findInputFrame(dropped, IDLE);
+      // A wrapping sign-in field's last row is text, not an edge (see `perturbations`).
+      if (result?.secret?.wrap === true) continue;
       if (result !== null) expect(squash(result.interior.text), fixture).toBe(squash(pinned.text));
     }
   });
@@ -506,6 +516,21 @@ describe("findInputFrame", () => {
     }
   });
 
+  it("marks Claude Code's `Resend your message to try again` hint by its exact text on a plain-text read (herdr-core, 2.1.328)", () => {
+    // The text comes from the profile (`idle.placeholders.texts`), a whole-text match: other words and the
+    // same words with more typed after them are a draft.
+    const hint = "Resend your message to try again";
+    const live = findInputFrame(plainRows([RULE, `❯\u00a0${hint}`, RULE, "  ⏸ manual mode on · ? for shortcuts"]), IDLE)!;
+    expect(live.interior.text).toBe(hint);
+    expect(live.placeholder).toBe(true);
+    expect(live.anchorsHit).toContain("placeholder-text");
+    for (const draft of ["Resend your note to try again", `${hint} now please`, `please ${hint}`, "Resend your message"]) {
+      const frame = findInputFrame(plainRows([RULE, `❯\u00a0${draft}`, RULE]), IDLE)!;
+      expect(frame.placeholder, draft).toBe(false);
+      expect(frame.interior.text, draft).toBe(draft);
+    }
+  });
+
   it("counts the `Try \"…\"` shape only on a read with no styling: a typed one on a coloured read stays a draft", () => {
     // tmux, zellij and the Herdr TUI hand out colour. Typed text is default ink there, with no colour or
     // flag of its own, but the prompt marker and the rules carry colour, so the read is styled and the
@@ -621,6 +646,53 @@ describe("findInputFrame", () => {
     expect(frame.volatile.status).toBeNull();
     expect(frame.volatile.footer).toBeNull();
     expect(frame.volatile.named).toEqual([]);
+  });
+
+  // Issue 885: Claude Code 2.1.333 with a statusLine that prints an empty line (or has not printed yet)
+  // leaves one blank row under the bottom rule, with the mode row and the agents panel under it.
+  it("walks one blank row under the edge over the agents panel when only the mode row stands under it (issue 885)", () => {
+    const frame = findInputFrame(fixtureRows("claude--v2-1-333-agents-panel-statusline-gap--w120.txt"), IDLE)!;
+    expect([frame.top, frame.bottom]).toEqual([31, 33]);
+    expect(frame.volatile.status).toEqual({ first: 35, last: 35 });
+    expect(frame.volatile.footer).toEqual({ first: 37, last: 39 });
+    expect(frame.volatile.named.map((hit) => [hit.row, hit.name])).toEqual([
+      [37, "agents-panel-main"],
+      [38, "agents-panel-agent"],
+      [39, "agents-panel-agent"],
+    ]);
+    const panel = ["", "  ● main", "  ◯ general-purpose  Running a script     32s · ↓ 28.3k tokens"];
+    for (const mode of ["  ⏸ manual mode on · ↓ to manage", "  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent", "  ? for shortcuts"]) {
+      const built = findInputFrame(lines(RULE, "❯ ", RULE, "", mode, ...panel), IDLE)!;
+      expect(built.volatile.status, mode).toEqual({ first: 4, last: 4 });
+      expect(built.volatile.named.map((hit) => hit.name), mode).toEqual(["agents-panel-main", "agents-panel-agent"]);
+    }
+  });
+
+  it("the gap under the edge holds only for the profile that names it, one row, and the mode row alone", () => {
+    const panel = ["", "  ● main", "  ◯ general-purpose  Running a script     32s · ↓ 28.3k tokens"];
+    const fails = (idle: typeof IDLE, ...under: string[]): void => {
+      const frame = findInputFrame(lines(RULE, "❯ ", RULE, ...under, ...panel), idle)!;
+      expect(frame.volatile.status, under.join(" / ")).toBeNull();
+      expect(frame.volatile.footer, under.join(" / ")).toBeNull();
+      expect(frame.volatile.named, under.join(" / ")).toEqual([]);
+    };
+    // A profile without the gap walks as before.
+    const { edgeGap: _gap, ...noGap } = IDLE.volatile.below;
+    fails({ ...IDLE, volatile: { ...IDLE.volatile, below: noGap } }, "", "  ⏸ manual mode on · ↓ to manage");
+    // Two blank rows are more than the profile allows.
+    fails(IDLE, "", "", "  ⏸ manual mode on · ↓ to manage");
+    // A popup or a dialog after the blank row is no mode row.
+    fails(IDLE, "", " ❯ 1. Yes", "   2. No");
+    fails(IDLE, "", "  Do you want to proceed?", " ❯ 1. Yes", "   2. No", "  ⏸ manual mode on · ↓ to manage");
+    fails(IDLE, "", "  ❯ /help                Show help and available commands", "    /debug               Turn on debug logging");
+    // A person's statusline text after the blank row is not named either: only the mode row is.
+    fails(IDLE, "", "  CTX:8% [model] ~/project", "  ⏸ manual mode on · ↓ to manage");
+    // The panel focused, or an agent picked in it: the keys go to the panel, so the gap does not hold.
+    fails(IDLE, "", "  ↑/↓ to select");
+    fails(IDLE, "", "  enter to view · x to stop · ctrl+x ctrl+k to stop all agents");
+    // A mode row with a hint the pattern does not list, or a dialog's own key row.
+    fails(IDLE, "", "  ⏸ manual mode on · press x to stop everything");
+    fails(IDLE, "", "  Enter to confirm · Esc to cancel");
   });
 
   it("names a run only when it opens with the list's first entry and keeps the list's order", () => {

@@ -1,12 +1,12 @@
 import type { ReactNode } from "react";
 import { hasWindow } from "@/lib/env";
-import { Plug } from "lucide-react";
 
 import { Card } from "@/components/ui/card";
 import { useLocale } from "@/hooks/use-locale";
 import { t } from "@/lib/i18n";
 import { usePairing } from "@/lib/pairing";
 import type { BridgeStatus, DeviceAuth } from "@/lib/types";
+import { Icon } from "@/components/icons/icon";
 
 // A small read-only diagnostics panel for Settings: where this client is connected, whether it's a
 // secure context (PWA/push need one), the live bridge status, and — when per-device auth is on —
@@ -18,6 +18,7 @@ export function ConnectionInfo({
   device,
   build,
   redact,
+  denied = false,
 }: {
   bridge: BridgeStatus | undefined;
   device: DeviceAuth | undefined;
@@ -25,6 +26,8 @@ export function ConnectionInfo({
   build?: string;
   /** Whether the bridge masks secrets (from /api/config); omitted while loading, offline, or on an older bridge. */
   redact?: boolean;
+  /** The snapshot read was refused (401/403): this browser's access is then unknown, not "paired". */
+  denied?: boolean;
 }) {
   useLocale();
   const { token, refused } = usePairing();
@@ -33,7 +36,7 @@ export function ConnectionInfo({
   // Pairing is always on (ADR 0086), so "is this device paired" is part of its access. No token, or a
   // refusal latched since the last proof, is the answer here: an unpaired phone gets no snapshot, and
   // the header gate's `device` field it would have carried is then absent, not "off".
-  const d = deviceLabel(device, paired);
+  const d = deviceLabel(device, paired, denied);
   const m = maskingLabel(redact);
   const secure = hasWindow() && window.isSecureContext;
   const host = hasWindow() ? window.location.host : "—";
@@ -41,7 +44,7 @@ export function ConnectionInfo({
   return (
     <Card className="gap-0 py-0">
       <div className="flex items-center gap-3 p-4 pb-3">
-        <Plug className="size-5 shrink-0 text-muted-foreground" />
+        <Icon name="connection" className="size-5 shrink-0 text-muted-foreground" />
         <div>
           <div className="font-medium">{t("settings.connection.title")}</div>
           <p className="text-sm text-muted-foreground">{t("settings.connection.description")}</p>
@@ -127,9 +130,14 @@ function bridgeLabel(bridge: BridgeStatus | undefined, paired: boolean): StatusL
 // with no device header, i.e. the on-host loopback operator. Pairing comes first: it is always
 // enforced, and an unpaired device has no other access to describe. With the proxy's header gate off
 // (or not yet known), a paired device's access is its pairing.
-function deviceLabel(device: DeviceAuth | undefined, paired: boolean): StatusLine {
+function deviceLabel(device: DeviceAuth | undefined, paired: boolean, denied: boolean): StatusLine {
   if (!paired) {
     return { text: t("settings.connection.device.notPaired"), tone: "text-status-working" };
+  }
+  // The snapshot that would carry `device` was refused, so its absence means "unknown", and a token in
+  // storage is not proof the bridge accepts it.
+  if (denied && !device) {
+    return { text: t("settings.connection.device.denied"), tone: "text-status-working" };
   }
   if (!device || !device.enforced) {
     return { text: t("settings.connection.device.paired"), tone: "text-status-done" };

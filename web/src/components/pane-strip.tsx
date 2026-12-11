@@ -1,12 +1,19 @@
 import { useRef, useState } from "react";
-import { TerminalSquare } from "lucide-react";
+import { Icon } from "@/components/icons/icon";
 
 import { cn } from "@/lib/utils";
 import { useTabLook, type TabLook } from "@/lib/tab-look";
 import { LabelledStrip, STRIP_TAP_TARGET } from "@/components/ui/labelled-strip";
 import { StatusDot } from "@/components/status-badge";
 import { PaneActionsSheet } from "@/components/pane-actions-sheet";
+import { sendMove } from "@/components/move-rows";
+import { canReorder } from "@/lib/order-move";
+import { useHostWriteBlock } from "@/components/crew-provider";
+import { useOrder } from "@/hooks/use-order";
+import { useReorderDrag } from "@/hooks/use-reorder-drag";
 import { useLongPress } from "@/hooks/use-long-press";
+import { CrossfadeText } from "@/components/ui/crossfade-text";
+import { paneRowKey } from "@/lib/hosts";
 import { paneName } from "@/lib/pane-name";
 import { paneOrdinals } from "@/lib/pane-ordinal";
 import { shownStatus } from "@/lib/triage";
@@ -15,6 +22,7 @@ import type { Scope } from "@/lib/scope";
 import { t } from "@/lib/i18n";
 import { useLocale } from "@/hooks/use-locale";
 import { useRevealActive } from "@/hooks/use-reveal-active";
+import { useWidthClass } from "@/hooks/use-width-class";
 
 interface PaneStripProps {
   /** The panes that share the current tab (agents + shells), in stable order. */
@@ -31,6 +39,8 @@ interface PaneStripProps {
   onRenamed?: () => void;
   /** Navigate/refresh after a close (Home if it's the open pane). Enables long-press with onRenamed. */
   onClosed?: (paneId: string) => void;
+  /** Revalidate after a pane of the row is marked seen or unseen. */
+  onSeenChange?: (paneId: string, seen: boolean) => void;
   /** Every pane of the herd, for the sheet's Pin to top row (lib/pins.ts reads it on a pin). */
   herd?: readonly AgentView[];
 }
@@ -71,16 +81,37 @@ export function PaneStrip({
   savedCopy,
   onRenamed,
   onClosed,
+  onSeenChange,
   herd,
 }: PaneStripProps) {
   useLocale();
   const look = useTabLook();
+  const phone = useWidthClass() === "compact";
   const [sheetPane, setSheetPane] = useState<AgentView | null>(null);
   // Actions need both callbacks wired (revalidate on rename, navigate on close); without them the
   // pills stay plain tap-to-switch — long-press is inert.
   const actionsEnabled = !!onRenamed && !!onClosed;
   const scrollerRef = useRef<HTMLDivElement>(null);
-  useRevealActive(scrollerRef, currentPaneId);
+  // HOLD, THEN DRAG a pill to another place in the row (ADR 0202): Collie's own order of the panes in a tab, where
+  // the panes' machine takes `POST /api/order` and this device may write to it.
+  const paneHost = panes[0]?.host;
+  const order = useOrder(paneHost);
+  const hostBlock = useHostWriteBlock(paneHost);
+  const canMove = canReorder({ route: order, writable: actionsEnabled && readOnly !== true && savedCopy !== true && hostBlock === undefined });
+  const paneIds = panes.map((p) => p.paneId);
+  const reorder = useReorderDrag({
+    axis: "x",
+    enabled: canMove && panes.length > 1,
+    scroller: () => scrollerRef.current,
+    onMove: (id, before) => sendMove({ level: "pane", id, before }, scope, onRenamed),
+    // The pill's menu opens at the lift of a still hold (hooks/use-row-hold.ts), the sheet a hold has always opened.
+    onMenu: (id) => {
+      const pane = panes.find((p) => p.paneId === id);
+      if (pane !== undefined && actionsEnabled) setSheetPane(pane);
+    },
+  });
+  // The pane screen remounts for every pane it opens: the memory key keeps this row where it stood.
+  useRevealActive(scrollerRef, currentPaneId, `panes:${panes[0]?.host ?? ""}:${panes[0]?.workspaceId ?? ""}:${panes[0]?.tabId ?? ""}`);
 
   if (panes.length < 2) return null;
 
@@ -131,11 +162,14 @@ export function PaneStrip({
       >
         {/* `px-4` moves the gutter from the scroller onto the track, so the track covers the
             gutters too and the scroll width keeps both of them. */}
-        <div className="flex w-max min-w-full shrink-0 items-center gap-2 px-4 py-px">
+        {/* THE PHONE'S ROW IS 44px (ADR 0171): a 32px pill and 6px of air above and below it, and the pill's reach is
+            the row, top edge to bottom edge, so it meets the tab row's 44px and reaches nothing under it. */}
+        <div {...reorder} data-order-axis="x" className={cn("flex w-max min-w-full shrink-0 items-center gap-2 px-4", phone ? "py-1.5" : "py-px")}>
           {panes.map((p) => (
             <PanePill
               key={p.paneId}
               look={look}
+              phone={phone}
               pane={p}
               active={p.paneId === currentPaneId}
               onSelect={onSelect}
@@ -159,7 +193,12 @@ export function PaneStrip({
           savedCopy={savedCopy}
           onRenamed={onRenamed}
           onClosed={onClosed}
+          // The open pane's pill opens the open pane's menu (no Mark as unseen: opening a pane marks it seen).
+          row={sheetPane?.paneId === currentPaneId ? "open-pane" : "pane-pill"}
+          paneOpen={sheetPane?.paneId === currentPaneId}
+          onSeenChange={onSeenChange}
           herd={herd}
+          {...(canMove ? { move: { ids: paneIds, axis: "x" as const } } : {})}
         />
       )}
     </>
@@ -168,6 +207,7 @@ export function PaneStrip({
 
 function PanePill({
   look,
+  phone,
   pane,
   active,
   ordinal,
@@ -177,6 +217,8 @@ function PanePill({
 }: {
   /** The theme's tab look (lib/tab-look.ts). */
   look: TabLook;
+  /** The phone's 44px row: a 32px pill whose reach is the row (ADR 0171). */
+  phone: boolean;
   pane: AgentView;
   active: boolean;
   /** This pane's 1-based place in the row, given only when a neighbour reads the same (pane-ordinal.ts). */
@@ -208,6 +250,7 @@ function PanePill({
       type="button"
       onClick={onClick}
       {...longPress}
+      data-order-key={pane.paneId}
       aria-current={active ? "true" : undefined}
       // A numbered pill states its own name, because the number is a separate text node and the
       // accessible name computation would otherwise run the two together as "claude2". A pill with
@@ -239,22 +282,27 @@ function PanePill({
         // (see the row's comment in PaneStrip above).
         STRIP_TAP_TARGET,
         "flex h-6 min-w-11 shrink-0 select-none [-webkit-touch-callout:none] items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-transparent px-2.5 text-[11px] font-medium transition-colors before:-inset-y-[2px] active:scale-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring",
+        // THE PHONE (ADR 0171): a 32px pill in 12px type. The reach resolves against the padding box, 1px inside the
+        // border, so 7px puts it on the 44px row's top and bottom edge: 1 + 30 + 1 + 2x6 of air.
+        phone && "h-8 text-[12px] before:-inset-y-[7px]",
         look === "folder"
           ? // The folder look: a tinted, ringed cell for the open pane, a `secondary` cell for the rest.
             active
             ? "bg-[color-mix(in_oklab,var(--tab-active)_14%,var(--background))] font-semibold text-foreground ring-1 ring-inset ring-tab-active"
             : "bg-secondary text-muted-foreground hover:bg-secondary/70"
           : active
-            ? "bg-primary text-primary-foreground"
+            ? cn("bg-primary text-primary-foreground", onTapActive !== undefined && "hover:bg-primary/90")
             : "bg-muted text-muted-foreground hover:bg-muted/70",
       )}
     >
       {isShell ? (
-        <TerminalSquare className="size-3.5 shrink-0" />
+        <Icon name="shell-pane" className="size-3.5 shrink-0" />
       ) : (
         <StatusDot status={shownStatus(pane)} live className="size-2.5" />
       )}
-      <span>{name}</span>
+      <span>
+        <CrossfadeText text={name} identity={paneRowKey(pane)} />
+      </span>
       {/* The number is part of the pill's own text, not a decoration beside it: a screen reader
           hearing two pills called "claude" is in exactly the trouble the eye is. */}
       {ordinal !== undefined && (

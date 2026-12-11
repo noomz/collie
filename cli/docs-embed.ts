@@ -17,6 +17,8 @@
 // lands in `docs/` without a line below. The root contributor specifications are deliberately not
 // here: the largest of them is 194 KB on its own, and an agent that needs them has the checkout.
 
+import api from "../docs/api.md" with { type: "text" };
+import asks from "../docs/asks.md" with { type: "text" };
 import changes from "../docs/changes.md" with { type: "text" };
 import claudeCodeOnYourPhone from "../docs/claude-code-on-your-phone.md" with { type: "text" };
 import commands from "../docs/commands.md" with { type: "text" };
@@ -31,16 +33,28 @@ import durableSdk from "../docs/durable-sdk.md" with { type: "text" };
 import durableWire from "../docs/durable-wire.md" with { type: "text" };
 import fiveMinuteInstall from "../docs/five-minute-install.md" with { type: "text" };
 import install from "../docs/install.md" with { type: "text" };
+import keyboardShortcuts from "../docs/keyboard-shortcuts.md" with { type: "text" };
+import localDoor from "../docs/local-door.md" with { type: "text" };
+import herdr from "../docs/herdr.md" with { type: "text" };
+import mcp from "../docs/mcp.md" with { type: "text" };
 import multiplexers from "../docs/multiplexers.md" with { type: "text" };
+import rex from "../docs/rex.md" with { type: "text" };
 import security from "../docs/security.md" with { type: "text" };
 import sessions from "../docs/sessions.md" with { type: "text" };
 import terminology from "../docs/terminology.md" with { type: "text" };
+import tmux from "../docs/tmux.md" with { type: "text" };
+import tokens from "../docs/tokens.md" with { type: "text" };
 import themes from "../docs/themes.md" with { type: "text" };
+import themesReference from "../docs/themes-reference.md" with { type: "text" };
+import tricks from "../docs/tricks.md" with { type: "text" };
+import tricksAuthoring from "../docs/tricks-authoring.md" with { type: "text" };
+import tricksReference from "../docs/tricks-reference.md" with { type: "text" };
 import troubleshooting from "../docs/troubleshooting.md" with { type: "text" };
 import upgrading from "../docs/upgrading.md" with { type: "text" };
 import voiceAndPush from "../docs/voice-and-push.md" with { type: "text" };
 import walkyTalky from "../docs/walky-talky.md" with { type: "text" };
 import windows from "../docs/windows.md" with { type: "text" };
+import zellij from "../docs/zellij.md" with { type: "text" };
 
 // The agent-facing brief, which is not one of the pages: it is hand-written, it carries two
 // placeholder tokens `cli/docs.ts` fills at print time, and `collie skill` prints it alone.
@@ -57,7 +71,11 @@ import WALKY_TALKY_SKILL_TEXT from "./skills/walky-talky.md" with { type: "text"
  */
 const WALKY_TALKY_SKILL_TEMPLATE = WALKY_TALKY_SKILL_TEXT.replaceAll("\r\n", "\n");
 
-export { SKILL_TEMPLATE, WALKY_TALKY_SKILL_TEMPLATE };
+// The brief `collie theme skill` prints for an agent that writes a theme (`cli/theme-skill.ts`). Its
+// one placeholder takes sections of `docs/themes.md` at print time.
+import THEME_SKILL_TEMPLATE from "./theme-skill.md" with { type: "text" };
+
+export { SKILL_TEMPLATE, THEME_SKILL_TEMPLATE, WALKY_TALKY_SKILL_TEMPLATE };
 
 export interface DocPage {
   /** The file stem, which is the name an operator types: `crew` for `docs/crew.md`. */
@@ -102,6 +120,31 @@ export const DOC_PAGES: readonly DocPage[] = [
     name: "configure",
     purpose: "The `.env`, your own commands, keys, quick replies, typefaces and language",
     text: configure,
+  },
+  {
+    name: "keyboard-shortcuts",
+    purpose: "Drive Collie from a keyboard: the prefix, every action and its keys, and shortcuts.toml",
+    text: keyboardShortcuts,
+  },
+  {
+    name: "local-door",
+    purpose: "The socket a program of your own user uses with no pairing: its path, routes, ids and refusals",
+    text: localDoor,
+  },
+  {
+    name: "tokens",
+    purpose: "Client tokens for your own programs: mint, the levels, list, revoke, off, and the limit",
+    text: tokens,
+  },
+  {
+    name: "api",
+    purpose: "The API over HTTP a client token calls: every route and its level, the events wait, and collie api",
+    text: api,
+  },
+  {
+    name: "mcp",
+    purpose: "The MCP server for an agent's client: a token with --out, the config for each client, the three tools, the quote marks",
+    text: mcp,
   },
   {
     name: "commands",
@@ -155,13 +198,53 @@ export const DOC_PAGES: readonly DocPage[] = [
   },
   {
     name: "multiplexers",
-    purpose: "Pointing Collie at Herdr, tern, tmux, zellij or tuios, and what each terminal can answer",
+    purpose: "Pointing Collie at Herdr, the Herdr core, tern, tmux, zellij, tuios or rex, and what each terminal can answer",
     text: multiplexers,
+  },
+  {
+    name: "herdr",
+    purpose: "Herdr and the Herdr core with herdr-app: setting it up, what works, what looks different, the Collie panel",
+    text: herdr,
+  },
+  {
+    name: "tmux",
+    purpose: "tmux with Collie: setting it up, the binary and socket notes, the window-size crash case, and getting your windows back after a reboot",
+    text: tmux,
+  },
+  {
+    name: "zellij",
+    purpose: "zellij with Collie: setting it up, sessions, XDG_RUNTIME_DIR, what it cannot do, and what to do after a reboot",
+    text: zellij,
+  },
+  {
+    name: "rex",
+    purpose: "Rex with Collie, an experiment: setting it up, which agents Rex names, what works, and what works differently",
+    text: rex,
   },
   {
     name: "walky-talky",
     purpose: "Messages between agent sessions: who, send, reply, inbox, receipts, the phone, the skill and limits",
     text: walkyTalky,
+  },
+  {
+    name: "asks",
+    purpose: "The open questions of all your sessions: collie walky ask, how you answer and send, the reminder, Clear, Here, Quiet and Away, proposals",
+    text: asks,
+  },
+  {
+    name: "tricks",
+    purpose: "How tricks work: where a trick can show, the two kinds, the parts, three examples, trust, adding one, and troubleshooting",
+    text: tricks,
+  },
+  {
+    name: "tricks-authoring",
+    purpose: "Write a trick: the folder, one program trick, one agent view, proposing it, several tricks in one repository",
+    text: tricksAuthoring,
+  },
+  {
+    name: "tricks-reference",
+    purpose: "Every place, part, manifest key, limit and command of a trick, complete, generated from the code",
+    text: tricksReference,
   },
   {
     name: "voice-and-push",
@@ -172,6 +255,11 @@ export const DOC_PAGES: readonly DocPage[] = [
     name: "themes",
     purpose: "Pick, import, export and write a theme: colours, shape, look and terminal palette",
     text: themes,
+  },
+  {
+    name: "themes-reference",
+    purpose: "Every key, colour token, shape word, palette key, typeface, character and glyph set of a theme file, complete, generated from the code",
+    text: themesReference,
   },
   {
     name: "security",
@@ -204,6 +292,19 @@ export const DOC_PAGES: readonly DocPage[] = [
  * prints lists the name to learn, not the name to unlearn.
  */
 export const DOC_PAGE_ALIASES = { pack: "crew" } as const satisfies Readonly<Record<string, string>>;
+
+/**
+ * Pages that were renamed with no alias, each with the page that took its place. `collie docs hill` fails as
+ * any unknown page does, and the error line adds `hill is now asks` so a reader finds the new name. Nothing
+ * here prints a page: a name that is only a removed one stays unknown.
+ */
+export const RENAMED_DOC_PAGES = { hill: "asks" } as const satisfies Readonly<Record<string, string>>;
+
+/** The one line that names the new page of a renamed one, or undefined for a name that was never a page. */
+export function renamedDocPageLine(name: string): string | undefined {
+  const now = Object.entries(RENAMED_DOC_PAGES).find(([old]) => old === name)?.[1];
+  return now === undefined ? undefined : `${name} is now ${now}`;
+}
 
 function isDocPageAlias(name: string): name is keyof typeof DOC_PAGE_ALIASES {
   return name in DOC_PAGE_ALIASES;

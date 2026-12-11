@@ -1,10 +1,12 @@
-import { Inbox, KeyRound, Plus, WifiOff } from "lucide-react";
-import { useEffect, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 
 import { clockTime } from "@/lib/format";
 import { useMuxCapability } from "@/lib/mux-capability";
 import { SectionHeader } from "@/components/section-header";
 import { ListGroup } from "@/components/ui/list-group";
+import { Collapse } from "@/components/ui/collapse";
+import { ToggleButton } from "@/components/ui/toggle-button";
+import { SessionFilterEmpty, SessionFilterField } from "@/components/session-filter-field";
 import {
   groupPanesByWorkspace,
   resolveIsolatedPrefKeys,
@@ -12,25 +14,51 @@ import {
   type WorkspaceGroup,
 } from "@/lib/pane-groups";
 import { StatusCounts, StatusSummaryLine } from "@/components/status-counts";
-import { ATTENTION, bucketOf, triage, worstTriage } from "@/lib/triage";
+import { ATTENTION, bucketOf, needsYou, triage, worstTriage } from "@/lib/triage";
 import { groupHost, pinnedRows, shownGroups, stripEntries } from "@/lib/dash-view";
+import { SpaceLanding } from "@/components/space-landing";
+import { peekSpaceLanding } from "@/lib/space-landing";
 import type { AgentView, BridgeStatus, ServerSummary, SessionSummary, TabView, WorkspaceView } from "@/lib/types";
-import { paneRowKey, paneScope } from "@/lib/hosts";
+import { hostKey, paneRowKey, paneScope } from "@/lib/hosts";
+import { useReorderDrag } from "@/hooks/use-reorder-drag";
+import { canPlace, canReorder, type SpaceMove } from "@/lib/order-move";
+import { usePaneRelations } from "@/hooks/use-pane-relation";
 import { machinesHiddenFrom } from "@/lib/hidden-machines";
 import { pinMatcher, type Pin } from "@/lib/pins";
 import { inRankOrder, type PaneOrder } from "@/lib/pane-order";
+import {
+  byScore,
+  filterOffered,
+  matchPanes,
+  PANE_FILTER,
+  type PaneField,
+  type PaneFilterHidden,
+  type PaneFilterLevel,
+  type PaneFilterOrder,
+  type PaneMatch,
+} from "@/lib/pane-filter";
+import { DASH_FILTER_ENTRY, useDashFilter, type DashFilterControl, type DashFilterEntry } from "@/lib/dash-filter";
 import { NeedsYouSwitch } from "@/components/needs-you-switch";
 import { PaneOrderSelect, WorkspaceFilter } from "@/components/dash-selects";
 import { useFrozenRanks } from "@/hooks/use-frozen-ranks";
 import { showsPinHint, usePinHintRetired } from "@/lib/pin-hint";
-import type { Scope } from "@/lib/scope";
+import { scopeKey, type Scope } from "@/lib/scope";
+import { besideOf, type NewTabTarget } from "@/hooks/use-new-tab-or-sheet";
 import { tabCreateKey } from "@/hooks/use-spaces";
+import { MachineRun, ListColumns, SpaceGrid, WaitingBand, WideSpace } from "@/components/wide-dashboard";
+import { machineRuns, SPACE_WIDTH, waitingPanes } from "@/lib/wide-dashboard";
 import { AgentCard } from "./agent-card";
+import { PlaceTreeRows, type TreeMarks } from "./place-tree";
 import { PinHint } from "./pin-hint";
 import { WorkspaceNewTab } from "./workspace-new-tab";
 import { t } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { useStillList, useStillWhileTouched } from "@/hooks/use-still-list";
+import { SUMMARY_LINE_TAP_TARGET } from "@/components/ui/tap-target";
 import { useLocale } from "@/hooks/use-locale";
+import { Icon } from "@/components/icons/icon";
+import { PairWithPhone } from "@/components/pair-with-phone";
+import { Card } from "@/components/ui/card";
 
 interface AgentListProps {
   agents: AgentView[];
@@ -70,6 +98,8 @@ interface AgentListProps {
    * pairing rather than a lost connection: the bridge answered, it asked to be paired.
    */
   notPaired?: boolean;
+  /** The bridge refused this browser for a reason other than pairing ("Access refused"). */
+  refused?: boolean;
   /** When the stale data was fetched, for the "last seen HH:MM" half of the disconnected placeholder. */
   lastSeenAt?: number;
   /**
@@ -118,6 +148,11 @@ interface AgentListProps {
    * of it (M55). Omit and the lead's primary session is asked, as before.
    */
   scope?: Scope;
+  /**
+   * The snapshot's session registry, so a row's own address (`paneScope`) names its session as its composer does,
+   * for the pencil of an unsent draft (ui/draft-mark.tsx). Omit and the heading's `newTab.sessions` is read.
+   */
+  sessions?: readonly SessionSummary[] | undefined;
   /** Pick a hidden machine's "Show <machine>'s panes" option: show that machine again. */
   onShowMachine?: (host: string) => void;
   /**
@@ -156,14 +191,59 @@ interface AgentListProps {
    * Dashboard; withheld, it is not, and the list keeps whatever `order` says.
    */
   onOrderChange?: (order: PaneOrder) => void;
-  /** A hold on a pane row: open that pane's actions sheet. Omit and the rows have no hold. */
-  onHold?: (pane: AgentView) => void;
+  /**
+   * A hold on a pane row: open that pane's actions sheet. Omit and the rows have no hold. `movable` is the row's own
+   * answer to `canReorder` (lib/order-move.ts), the one the drag read: the sheet offers Move entries only then.
+   */
+  onHold?: (pane: AgentView, movable: boolean) => void;
+  /**
+   * A drop that moves a pane among the panes of its tab (ADR 0202): in front of `before`, or to the end. Given only
+   * where the device may write and the machine takes `POST /api/order`; the rows take the drag only in place order.
+   */
+  onMove?: (pane: AgentView, move: SpaceMove) => Promise<boolean | void> | void;
+  /**
+   * A drop that puts a pane under another one of its space, or a child out to the roots (`parent: null`) (ADR 0205).
+   * Given only where the device may write; the rows take the drop only in place order, and each only where its own
+   * machine says `paneRelation` 2 or more. Return `false` on refusal so the block slides back.
+   */
+  onParent?: (pane: AgentView, parent: AgentView | null) => Promise<boolean | void> | void;
+  /**
+   * The unseen mark is a control (components/seen-mark-target.tsx): a tap on a row's mark marks that session seen,
+   * and this runs after the bridge took it. Given only where the device may write; absent, the mark is a picture.
+   */
+  onSeen?: () => void;
   /**
    * After a pin or unpin moved a row: scroll that row into view and focus it in its new place, once
    * per new object. A row the act took off the list (an idle pane unpinned with the needs-you switch on) hands focus to
    * the summary line instead, never to `body`.
    */
   reveal?: { rowKey: string } | null;
+  /**
+   * The session filter (M97, README decisions 7, 10, 11, 12): how its field is reached (`button`, a
+   * magnifier in the control bar that opens it, or `always`), and the three switches of the playground
+   * round (`PANE_FILTER`): how a term matches, whether a query keeps the list's order, whether a field the
+   * row does not draw is searched. Props so the round can draw the variants side by side; the app passes none.
+   */
+  filterEntry?: DashFilterEntry;
+  filterLevel?: PaneFilterLevel;
+  filterOrder?: PaneFilterOrder;
+  filterHidden?: PaneFilterHidden;
+  /**
+   * Who holds the query and the field's open state. Omit and the list reads the module store of
+   * `lib/dash-filter.ts`, one entry per host scope, so a query survives a visit to a session and back and
+   * dies with the page. A caller that owns it (the playground round) passes its own.
+   */
+  filter?: DashFilterControl;
+  /**
+   * The dashboard on a large screen (ADR 0158): the groups are drawn as a grid of `columns` fixed Space
+   * columns under a band of the sessions that need you, and the control block is one row across the grid.
+   * Filters, the freeze, the still list, pins and the order behave as on the phone. The route gives it on the
+   * Dashboard tab in the `expanded` width class with Large-screen layout not Off, and `columns` comes from the
+   * measured width (`spaceColumns`). Absent, the list is the phone's column, byte for byte.
+   */
+  wide?: { columns: number; tail?: ReactNode };
+  /** The large screen's Files view: the space filter is capped at 320px rather than spanning the bar. */
+  narrowFilter?: boolean;
 }
 
 /** What a workspace heading's "+" needs from the route (AgentListProps.newTab). */
@@ -174,14 +254,30 @@ export interface HeadingNewTab {
   sessions?: readonly SessionSummary[] | undefined;
   /** The tab creates in flight, keyed by `tabCreateKey` (hooks/use-spaces.ts). */
   creating: ReadonlySet<string>;
-  onNewTab: (workspaceId: string, at: Scope) => void;
+  /** The heading's tap, after its machine's refusal: `useNewTabOrSheet`'s `request` (M91). */
+  onNewTab: (target: NewTabTarget) => void;
 }
 
 /** A module-level empty list: a fresh `[]` default per render is a new reference for nothing. */
 const NO_PANES: AgentView[] = [];
+/** The keys of the panes that needed you in the list as it was held (agents and shells each held on their own). */
+function frozenNeedsKeys(...lists: (readonly AgentView[] | null)[]): ReadonlySet<string> {
+  const keys = new Set<string>();
+  for (const list of lists) for (const p of list ?? NO_PANES) if (needsYou(p)) keys.add(paneRowKey(p));
+  return keys;
+}
+const NO_TABS: readonly TabView[] = [];
+const NO_WORKSPACES: readonly WorkspaceView[] = [];
+/** A tab's identity across machines: the tab id alone repeats from one machine to the next. */
+const tabRowKey = (tab: TabView): string => `${tab.host ?? ""}\u0000${tab.tabId}`;
+const workspaceRowKey = (w: WorkspaceView): string => `${w.host ?? ""}\u0000${w.workspaceId}`;
 const NO_KEYS: readonly string[] = [];
+const NO_SCOPE: Scope = {};
 const NO_PINS: readonly Pin[] = [];
 const NO_MACHINES: readonly string[] = [];
+
+/** The Dashboard row draws the name, the branch, the space (a pinned row's line 2) and the tab as text. */
+const DASH_DRAWN: ReadonlySet<PaneField> = new Set<PaneField>(["name", "branch", "space", "tab"]);
 
 /** The heading's mark, for the worst URGENT status inside the group; none when quiet. */
 function urgentMark(g: WorkspaceGroup): "blocked" | undefined {
@@ -258,6 +354,11 @@ function revealElement(el: HTMLElement): void {
 // A PIN IS ONE MORE PLACE, THE ONE THE OPERATOR CHOSE (ADR 0070). A pinned pane leads every tab in a
 // Pinned group under the summary line, and leaves its workspace group, so it is still listed once.
 // It moves when the operator pins or unpins it, and never because of a state.
+/** The list a pane row moves in (ADR 0202): its whole space, on its machine, in its session. */
+function orderGroupOf(pane: AgentView): string {
+  return `${hostKey(pane)}|${pane.session ?? ""}|${pane.workspaceId}`;
+}
+
 export function AgentList({
   agents,
   shellPanes = NO_PANES,
@@ -269,6 +370,7 @@ export function AgentList({
   onFirstStart,
   error = false,
   notPaired = false,
+  refused = false,
   lastSeenAt,
   stale = false,
   tabs,
@@ -282,6 +384,7 @@ export function AgentList({
   hiddenMachines = NO_MACHINES,
   addressedHost,
   scope: viewScope,
+  sessions: registry,
   onShowMachine,
   needsYouOnly = false,
   onNeedsYouOnlyChange,
@@ -290,17 +393,68 @@ export function AgentList({
   order = "place",
   onOrderChange,
   onHold,
+  onMove,
+  onParent,
+  onSeen,
   reveal = null,
+  filterEntry = DASH_FILTER_ENTRY,
+  filterLevel = PANE_FILTER.level,
+  filterOrder = PANE_FILTER.order,
+  filterHidden = PANE_FILTER.hidden,
+  filter: filterOwn,
+  wide,
+  narrowFilter = false,
 }: AgentListProps) {
   useLocale();
+  // THE FILTER'S QUERY (M97): the module store by default, so it outlives this route (a session opens by
+  // remounting it) and is never stored on the device. Read above the early return, like every hook here.
+  const stored = useDashFilter(scopeKey(viewScope));
+  const filter = filterOwn ?? stored;
+  // The `button` entry asks for the keyboard when the person taps the magnifier: the field mounts a
+  // moment later (Collapse), so the ask waits in a ref for the input's own ref callback.
+  const focusAsked = useRef(false);
+  const inputEl = useRef<HTMLInputElement | null>(null);
+  const fieldRef = useCallback((el: HTMLInputElement | null) => {
+    inputEl.current = el;
+    if (el === null || !focusAsked.current) return;
+    focusAsked.current = false;
+    el.focus({ preventScroll: true });
+  }, []);
+  // The summary line's jump to an urgent row the query hid: the query is cleared first, and the jump runs
+  // in the commit that has the rows back.
+  const afterClear = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    if (filter.query !== "" || afterClear.current === null) return;
+    const jump = afterClear.current;
+    afterClear.current = null;
+    jump();
+  });
   // THE FREEZE (ADR 0071 point 3, taken up by the dashboard 2026-10-05). Read once on mount, on an
   // order change, on a tap of the segment already selected, and when the page becomes visible again;
   // never on a poll. Above the early return, because a hook cannot sit behind one. It ranks the whole
   // herd, not what the filters leave, so a filter changing never needs a new reading.
   const { ranks, reread } = useFrozenRanks(order, [...agents, ...shellPanes], { rereadOnVisible: true });
+  // THE LIST, HELD STILL UNDER A FINGER (hooks/use-still-list.ts). While a finger is down on this list, and 300ms
+  // after, a pane that arrived or left waits to be drawn, so no row slides out from under a thumb. Every pane
+  // that is drawn is the LIVE copy, so a status or an attention mark still changes in place; the summary
+  // line and the counts below read the live herd and are never held. Untouched, these ARE `agents` and
+  // `shellPanes`, the same arrays.
+  const listRoot = useRef<HTMLDivElement | null>(null);
+  const stillAgents = useStillList(agents, paneRowKey, listRoot);
+  const stillShells = useStillList(shellPanes, paneRowKey, listRoot);
+  const listAgents = stillAgents.items;
+  const listShells = stillShells.items;
+  // A row's PLACE is read from the tab and the workspace it sits in (tabs in the multiplexer's tab order,
+  // workspaces by number), so those two lists are held with the panes: a pane held through its tab's removal must keep the place it was
+  // drawn at, not fall to the fallback sort of a tab the live list no longer has.
+  const heldTabs = useStillWhileTouched(tabs ?? NO_TABS, tabRowKey, listRoot);
+  const heldWorkspaces = useStillWhileTouched(workspaces ?? NO_WORKSPACES, workspaceRowKey, listRoot);
   // Whether the multiplexer can say which agent a pane holds. Read unconditionally — a hook cannot
   // sit behind the early return below, and the answer is only consulted in the empty branch.
   const agentDetection = useMuxCapability("agentDetection", viewScope);
+  // What each row's own machine says of the relation contract (ADR 0205): a row takes a drop onto it, and a child moves by
+  // hand, only where it is 2 or more. Above the early return, like every hook here.
+  const relationOf = usePaneRelations([...agents, ...shellPanes].map((p) => p.host));
   // Whether this device retired the pin hint (lib/pin-hint.ts). Read here for the same
   // reason: above the early return.
   const pinHintRetired = usePinHintRetired();
@@ -313,8 +467,29 @@ export function AgentList({
     const target = document.getElementById(rowDomId(reveal.rowKey)) ?? document.getElementById(SUMMARY_ID);
     if (target) revealElement(target);
   }, [reveal]);
+  // The large screen's sticky command row hands its height to the scroller as `scroll-padding-top`, so focus and
+  // `scrollIntoView` stop below it. Read above the early return, like every hook here.
+  const [commandRow, setCommandRow] = useState<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const scroller = commandRow?.closest<HTMLElement>('[data-slot="home-scroller"]');
+    if (commandRow === null || scroller === null || scroller === undefined) return;
+    const write = () => {
+      scroller.style.scrollPaddingTop = `${commandRow.offsetHeight}px`;
+    };
+    write();
+    if (globalThis.ResizeObserver === undefined) return;
+    const observer = new ResizeObserver(write);
+    observer.observe(commandRow);
+    return () => {
+      observer.disconnect();
+      scroller.style.scrollPaddingTop = "";
+    };
+  }, [commandRow]);
   // A herd with nothing but bare shells in it is still something to show, and "No agents running."
   // is then true rather than empty — so the placeholder waits for BOTH lists to be empty.
+  // On a large screen the route centres an empty state in the window (ADR 0158, addendum 2026-11-21), so the
+  // phone's tall top air would only push it off the middle.
+  const emptyPad = wide === undefined ? "py-24" : "py-6";
   if (agents.length === 0 && shellPanes.length === 0) {
     if (!emptyState) return null;
     // "No agents running." is a claim about the herd, and only the bridge can make it. A stale render
@@ -325,35 +500,41 @@ export function AgentList({
       // The strip above the list is the link to the pair form; this names what to run on the host
       // first. The command stays literal, never translated, as on the pair form itself.
       return (
-        <div className="flex flex-col items-center justify-center gap-3 px-4 py-24 text-muted-foreground">
-          <KeyRound className="size-7" />
+        <div className={cn("flex flex-col items-center justify-center gap-3 px-4 text-muted-foreground", emptyPad)}>
+          <Icon name="pairing" className="size-7" />
           <span className="text-sm font-medium text-foreground">{t("settings.devices.pair.title")}</span>
           <code className="font-mono text-[13px]">collie pair</code>
+          {/* Or, with no terminal at hand, a paired phone lets this browser in (ADR 0139). */}
+          <PhonePairingCard />
         </div>
       );
     }
     if (error) {
       return (
-        <div className="flex flex-col items-center justify-center gap-3 px-4 py-24 text-muted-foreground">
-          <WifiOff className="size-7" />
+        <div className={cn("flex flex-col items-center justify-center gap-3 px-4 text-muted-foreground", emptyPad)}>
+          <Icon name="offline" className="size-7" />
           <span className="text-sm">
             {lastSeenAt === undefined
               ? t("home.empty.disconnected")
               : t("home.empty.disconnectedAt", { time: clockTime(lastSeenAt) })}
           </span>
+          {/* Refused, not offline (the "Access refused" strip above): the phone block is offered here
+              too. When the bridge refuses this browser before pairing, the block says pairing cannot
+              fix it rather than leaving the operator to guess (ADR 0139). */}
+          {refused && <PhonePairingCard />}
         </div>
       );
     }
     if (bridge === "connected" && onFirstStart !== undefined) {
       return (
-        <div className="flex flex-col gap-3 px-4 py-6">
+        <div className={cn("flex flex-col gap-3 px-4 py-6", wide !== undefined && "mx-auto w-96")}>
           <button
             type="button"
             onClick={onFirstStart}
             className="flex w-full flex-col items-start gap-3 rounded-md border border-border bg-card px-4 py-6 text-left shadow-sm transition-colors active:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
           >
             <span className="flex size-12 items-center justify-center rounded-md bg-primary text-primary-foreground">
-              <Plus className="size-6" aria-hidden />
+              <Icon name="new-agent" className="size-6" aria-hidden />
             </span>
             <span className="text-lg font-semibold text-foreground">{t("newPage.first.title")}</span>
             <span className="text-sm text-muted-foreground">{t("newPage.first.body")}</span>
@@ -367,8 +548,8 @@ export function AgentList({
       );
     }
     return (
-      <div className="flex flex-col items-center justify-center gap-3 px-4 py-24 text-muted-foreground">
-        <Inbox className="size-7" />
+      <div className={cn("flex flex-col items-center justify-center gap-3 px-4 text-muted-foreground", emptyPad)}>
+        <Icon name="empty-state" className="size-7" />
         <span className="text-sm">
           {bridge === "connected" ? t("home.empty.noAgents") : t("home.empty.waiting")}
         </span>
@@ -388,15 +569,49 @@ export function AgentList({
   }
 
   // ONE PASS, NOTHING MOVES (2026-09-16, after four arrangements on the phone and a counsel).
-  // Every pane stays in its workspace, in the multiplexer's own order: workspaces by number, tabs by
-  // number, panes by id. A status change never moves a row or a group, because the operator finds a
-  // pane by where it sits, and the urgent sections that used to pull a pane to the top broke exactly
+  // Every pane stays in its workspace, in the multiplexer's own order: workspaces by number, tabs in the
+  // multiplexer's tab order (a moved tab keeps its number), panes by their position in the tab. A status
+  // change never moves a row or a group, because the operator finds a pane by where it sits, and the urgent sections that used to pull a pane to the top broke exactly
   // that. Urgency is a MARK now, never a position: a full-row wash, a lit heading, a lit chip, and
   // the one summary line. Push and the badge carry the alarm; this screen answers "where".
+  // HOLD, THEN DRAG a row across its whole space (ADR 0202), in place order only: a row's list is its space on
+  // its machine and in its session, so a drop never crosses a space (`data-order-group`). Within one group a pane id is
+  // unique, so the row's key is the pane id and `data-order-tab` carries its tab for pane vs tab moves.
+  // `onMove` is given only where the machine takes the route and this device may write (routes/home.tsx, `canReorder`).
+  const movable = onMove !== undefined && order === "place";
+  const paneOfKey = (key: string, group: string | undefined) => [...agents, ...shellPanes].find((p) => p.paneId === key && orderGroupOf(p) === group);
+  // A drop that changes the tree (ADR 0205) is a second thing a hold-and-drag does, so the drag is on for it too.
+  const parentable = onParent !== undefined && order === "place";
+  const reorder = useReorderDrag({
+    axis: "y",
+    enabled: movable || parentable,
+    scroller: () => (document.scrollingElement instanceof HTMLElement ? document.scrollingElement : null),
+    onSpaceMove: (key, move, group) => {
+      const pane = paneOfKey(key, group);
+      return pane === undefined ? undefined : onMove?.(pane, move);
+    },
+    onParent: (key, parent, group) => {
+      const pane = paneOfKey(key, group);
+      const target = parent === null ? null : paneOfKey(parent, group);
+      return pane === undefined || target === undefined ? false : onParent?.(pane, target);
+    },
+    // A row that can move opens its menu from the list's hold (hooks/use-row-hold.ts): at the lift of a still hold.
+    onMenu: (key, group) => {
+      const pane = paneOfKey(key, group);
+      if (pane !== undefined) onHold?.(pane, true);
+    },
+  });
   const all = triage(agents);
   const attention = all.filter((s) => ATTENTION.has(s.key) && s.agents.length > 0);
-  const groupScope = { order: "fixed" as const, tabs, servers, workspaces, scope: viewScope, sessions: newTab?.sessions };
-  const groups = groupPanesByWorkspace(agents, shellPanes, groupScope);
+  const groupScope = {
+    order: "fixed" as const,
+    tabs: tabs === undefined ? undefined : heldTabs,
+    servers,
+    workspaces: workspaces === undefined ? undefined : heldWorkspaces,
+    scope: viewScope,
+    sessions: newTab?.sessions,
+  };
+  const groups = groupPanesByWorkspace(listAgents, listShells, groupScope);
   if (groups.length === 0) return null;
   // A stale key (a workspace since closed) filters nothing: an isolation nobody can see is dropped,
   // and when every key is stale the list shows everything. An isolated orphan worktree whose root
@@ -432,13 +647,65 @@ export function AgentList({
   // What the body draws. Needs you narrows the rows, a pinned pane leaves its group, and a group left
   // empty is dropped; the group itself rides along whole, so its heading keeps counting every pane
   // (lib/dash-view.ts).
-  const drawn = shownGroups(shown, needsYouOnly, isPinned);
+  // While the list is held, WHO NEEDS YOU is what the finger found: a pane whose status just changed keeps its
+  // row (showing the live status) and a pane that just began to need you waits, so the switch never takes a row
+  // out from under the thumb. Untouched, it is the live `needsYou`.
+  const frozenNeeds = needsYouOnly && (stillAgents.frozen !== null || stillShells.frozen !== null) ? frozenNeedsKeys(stillAgents.frozen, stillShells.frozen) : null;
+  const drawn = shownGroups(shown, needsYouOnly, isPinned, frozenNeeds === null ? undefined : (p) => frozenNeeds.has(paneRowKey(p)));
   // THE RANKED LIST (ADR 0071, rule 2 of "The dashboard takes the setting"): Activity and Cache fold
   // the workspace groups into one list. The filters above (needs you, isolate, hide, hidden machines,
   // pins) have already run, so they decide WHICH rows and never their order; shells are in these
   // groups already and are ranked with everything else, as in the switcher.
   const rankedRows = ranked && !renderBody ? inRankOrder(drawn.flatMap((d) => d.rows), ranks) : NO_PANES;
   const firstUrgentRow = rankedRows.find((p) => ATTENTION.has(bucketOf(p)));
+
+  // ── THE FILTER (M97) ──────────────────────────────────────────────────────────────────────────────
+  // It narrows what the controls above already narrowed: the workspace select, hidden machines and the
+  // needs-you switch have run, so `baseRows` is the list the eye would see with no query (the Pinned rows
+  // plus the rows of the groups left), and the query keeps the rows that match. Pinned and the workspace
+  // groups keep their order and lose the rows that do not match; a group left empty goes with its heading,
+  // which still counts every pane of its workspace. In a ranked order the one list is filtered in place;
+  // `best` instead draws one flat list, best match first. With no query (`hits` null) every list below is
+  // the very array it was before, so the list renders exactly as it did.
+  // Not on the Changes tab: its body lists workspaces, not session rows, and the controls stay as invisible
+  // slots there so a change of tab moves nothing (DESIGN.md §2).
+  const herdTotal = agents.length + shellPanes.length;
+  const allRows = [...agents, ...shellPanes];
+  const offered = filterOffered(herdTotal);
+  const filterActive = offered && renderBody === undefined;
+  const baseRows = [...pinned, ...(ranked ? rankedRows : drawn.flatMap((d) => d.rows))];
+  const hits = matchPanes(baseRows, filterActive ? filter.query : "", {
+    level: filterLevel,
+    drawn: DASH_DRAWN,
+    hidden: filterHidden,
+    ctx: { servers },
+  });
+  const keep = (p: AgentView) => hits === null || hits.has(paneRowKey(p));
+  const pinnedShown = hits === null ? pinned : pinned.filter(keep);
+  const rankedShown = hits === null ? rankedRows : rankedRows.filter(keep);
+  const drawnShown =
+    hits === null ? drawn : drawn.map((d) => ({ ...d, rows: d.rows.filter(keep) })).filter((d) => d.rows.length > 0);
+  const bestRows = hits !== null && filterOrder === "best" ? byScore(baseRows, hits) : null;
+  const shownRows = bestRows ?? [...pinnedShown, ...(ranked ? rankedShown : drawnShown.flatMap((d) => d.rows))];
+  const hitOf = (p: AgentView): PaneMatch | undefined => hits?.get(paneRowKey(p));
+  // Enter, or the Go key: open the first row shown, through the row's own navigation (its element is the
+  // glide's origin). Only with a query, so a Go on an empty field never opens a pane by accident.
+  const goFirst = () => {
+    const first = hits === null ? undefined : shownRows[0];
+    if (first === undefined) return;
+    onOpen(first, document.getElementById(rowDomId(paneRowKey(first))) ?? undefined);
+  };
+  // The magnifier: closed, it opens the field and asks for the keyboard (a tap asked for it); open, it
+  // closes it. A query keeps filtering with the field closed, and the pressed look says so.
+  const toggleField = () => {
+    if (filter.open) {
+      filter.setOpen(false);
+      return;
+    }
+    focusAsked.current = true;
+    filter.setOpen(true);
+    inputEl.current?.focus({ preventScroll: true });
+  };
   const jumpTo = (g: WorkspaceGroup) => {
     // The target may be filtered out: add it to the chosen workspaces (or choose it alone when the
     // list shows everything), which is also the scroll.
@@ -458,15 +725,15 @@ export function AgentList({
   // The Dashboard with the switch off only: the other lists are narrower, and a list without a hold has nothing to teach.
   // It needs no pin stored, a device that never retired it, and enough rows on show to pin one above
   // the others; the count is the rows drawn after isolate and hide, the list the eye sees.
-  const pinHintHere = !needsYouOnly && renderBody === undefined && onHold !== undefined;
-  const shownRows = drawn.reduce((n, d) => n + d.rows.length, 0);
-  const pinHintOpen = showsPinHint(pinHintRetired, pins.length, shownRows);
+  const pinHintHere = !needsYouOnly && renderBody === undefined && onHold !== undefined && hits === null;
+  const drawnRowCount = drawn.reduce((n, d) => n + d.rows.length, 0);
+  const pinHintOpen = showsPinHint(pinHintRetired, pins.length, drawnRowCount);
   const firstShownRow = ranked ? rankedRows[0] : drawn[0]?.rows[0];
   const focusFirstRow = () => {
     if (firstShownRow === undefined) return;
     document.getElementById(rowDomId(paneRowKey(firstShownRow)))?.focus({ preventScroll: true });
   };
-  const onJump = renderBody
+  const jumpPlain = renderBody
     ? undefined
     : pinnedUrgent
       ? jumpToPinned
@@ -475,6 +742,18 @@ export function AgentList({
         : firstUrgent
           ? () => jumpTo(firstUrgent)
           : undefined;
+  // Under a query the line still counts the whole herd. Its jump goes to the first urgent row the list
+  // shows; when the query hides every urgent row it clears the query and jumps once the rows are back.
+  const firstUrgentShown = hits === null ? undefined : shownRows.find((p) => ATTENTION.has(bucketOf(p)));
+  const onJump =
+    hits === null || jumpPlain === undefined
+      ? jumpPlain
+      : firstUrgentShown !== undefined
+        ? () => jumpToRow(firstUrgentShown)
+        : () => {
+            afterClear.current = jumpPlain;
+            filter.setQuery("");
+          };
 
   // A workspace heading's "+", addressed to the heading's OWN machine and session, never the ambient
   // ones: this list holds every machine in a crew, and a crew's machines number their spaces from
@@ -493,6 +772,9 @@ export function AgentList({
         label={g.label}
         at={at}
         host={first.host}
+        // The workspace's OWN pane: a group may list only a linked worktree's panes (issue #587), and a
+        // tab opened beside one of those would land in the worktree's space.
+        beside={besideOf(g.panes, workspaceId, first.host)}
         busy={newTab.creating.has(tabCreateKey(workspaceId, at))}
         onNewTab={newTab.onNewTab}
       />
@@ -508,21 +790,66 @@ export function AgentList({
   // A pinned row is the same 44px row at `scope="herd"`: it sits outside its workspace heading, so
   // line 2 names the place (`space › tab`). Same tap, same scope (`onOpen` resolves it from the pane),
   // same hold.
-  const row = (a: AgentView, scope: "place" | "herd" = "place") => (
+  // `band` is the large screen's card in the band above the grid (ADR 0158): the same row's session, so it
+  // carries no DOM id (the row in its Space has it) and draws the card density, with the question.
+  // Whether a row may be put under another one, or out of its parent, by hand: its machine, this device and the multiplexer's own
+  // record all agree (lib/order-move.ts `canPlace`). The list says "this device may write" by giving `onParent`.
+  const placeable = (a: AgentView) =>
+    canPlace({ route: relationOf(a.host), writable: onParent !== undefined, placeOrder: order === "place", source: a.relation?.source, unpaned: a.unpaned === true });
+  const row = (a: AgentView, scope: "place" | "herd" = "place", band = false, tree?: TreeMarks) => {
+    // THE ROW CAN MOVE (lib/order-move.ts `canReorder`): its order key and its menu's Move entries both follow this. A
+    // child drawn under its parent moves with it, so the drag's gaps count the roots only (ADR 0204); a search leaves
+    // rows the person cannot see between the ones drawn; a pinned row or the band's card is not in its tab's list.
+    // A PERSON'S CHOICE (ADR 0205, lib/order-move.ts `canPlace`): on a machine that takes it, every row of the list is a place a
+    // drop can mean, and a child drawn under a parent that a person or a tag put it under is a row that can move: it
+    // drags as a block of its own and puts itself under another row, or out to the roots.
+    const placeRow = parentable && scope === "place" && !band && hits === null && (relationOf(a.host) ?? 0) >= 2;
+    const canMoveChild = placeRow && tree?.nested === true && placeable(a);
+    const canMove =
+      scope === "place" &&
+      !band &&
+      canReorder({
+        // The route and the right to write were read where `onMove` was given (routes/home.tsx).
+        route: onMove === undefined ? undefined : 1,
+        writable: onMove !== undefined,
+        placeOrder: order === "place",
+        filtered: hits !== null,
+        nested: tree?.nested === true,
+      });
+    return (
     <AgentCard
       key={paneRowKey(a)}
-      id={rowDomId(paneRowKey(a))}
+      {...(canMove || canMoveChild ? { order: { key: a.paneId, group: orderGroupOf(a), tab: a.tabId } } : {})}
+      {...(placeRow ? { drop: { id: a.paneId, group: orderGroupOf(a), under: tree?.nested === true ? tree.under : undefined } } : {})}
+      id={band ? undefined : rowDomId(paneRowKey(a))}
       agent={a}
       onClick={(el) => onOpen(a, el)}
       glideKey={glideKeyOf?.(a)}
       onPress={onPress && (() => onPress(a))}
-      onHold={onHold && (() => onHold(a))}
+      onHold={onHold && (() => onHold(a, false))}
       scope={scope}
       statusStyle="dot"
-      density="row"
+      density={band ? "card" : "row"}
       unseen={bucketOf(a) === "ready"}
       tint
       stale={stale}
+      match={hitOf(a)}
+      tree={tree}
+      draftScope={paneScope(viewScope ?? newTab?.scope ?? NO_SCOPE, a, servers, registry ?? newTab?.sessions)}
+      seenMark={onSeen === undefined ? undefined : { scope: paneScope(viewScope ?? newTab?.scope ?? NO_SCOPE, a, servers, registry ?? newTab?.sessions), onSeen }}
+    />
+    );
+  };
+  // A space's rows in the place order, each child under its parent (ADR 0204). Under a query every row is drawn
+  // bare, so a match is never folded away; a parent in another space gets a "Started by" line that opens it.
+  const placeRows = (g: WorkspaceGroup, rows: readonly AgentView[]) => (
+    <PlaceTreeRows
+      rows={rows}
+      all={allRows}
+      nest={hits === null}
+      ownBlock={(a) => parentable && hits === null && (relationOf(a.host) ?? 0) >= 2 && placeable(a)}
+      onOpenParent={(parent) => onOpen(parent, document.getElementById(rowDomId(paneRowKey(parent))) ?? undefined)}
+      render={(a, tree) => row(a, workspaceGroupKey(a) === g.key ? "place" : "herd", false, tree)}
     />
   );
 
@@ -535,7 +862,13 @@ export function AgentList({
       // Focus (the keyboard's) lands here when an unpin takes a row off the list, so the line must be able to hold
       // it. Only once pins are in play: with none, the line renders exactly as it did.
       focusable={pins.length > 0 || reveal !== null}
-      className={cn((onNeedsYouOnlyChange || onOrderChange) && "min-w-0 flex-1", "transition-opacity", stale && "opacity-50")}
+      className={cn(
+        // The row around the line (`min-h-11`, below) exists exactly when a switch or an order select does,
+        // and it is the 44px the reach fills; the line alone has no room for it.
+        (onNeedsYouOnlyChange || onOrderChange) && cn("min-w-0 flex-1", SUMMARY_LINE_TAP_TARGET),
+        "transition-opacity",
+        stale && "opacity-50",
+      )}
     />
   );
 
@@ -560,8 +893,177 @@ export function AgentList({
     />
   );
 
+  // The workspace filter, the magnifier and the field under the bar: one definition for the phone's two rows
+  // and the large screen's one.
+  const filterSelect = (className: string) => (
+    <WorkspaceFilter
+      className={className}
+      entries={strip}
+      isolatedKeys={isolatedKeys}
+      isHidden={(g) => hiddenSet.has(workspacePrefKey(g))}
+      servers={servers}
+      onIsolate={(chosen) => onIsolate?.(chosen.map(workspacePrefKey))}
+      onShowHidden={onToggleHidden && ((hiddenGroups) => hiddenGroups.forEach((g) => onToggleHidden(workspacePrefKey(g))))}
+      onShowMachine={onShowMachine}
+    />
+  );
+  const magnifier = offered && filterEntry === "button" && (
+    <ToggleButton
+      pressed={filter.query !== ""}
+      onPressedChange={toggleField}
+      label={t("sessionFilter.toggle")}
+      icon={<Icon name="search" className="size-4 shrink-0" />}
+    />
+  );
+  const fieldSlot = offered && (
+    <FieldSlot open={filterEntry === "always" || filter.open} animated={filterEntry === "button"} hidden={renderBody !== undefined}>
+      <SessionFilterField
+        query={filter.query}
+        onQuery={filter.setQuery}
+        shown={shownRows.length}
+        total={baseRows.length}
+        onGo={goFirst}
+        inputRef={fieldRef}
+        onEscapeEmpty={filterEntry === "button" ? () => filter.setOpen(false) : undefined}
+      />
+    </FieldSlot>
+  );
+
+  // THE DASHBOARD ON A LARGE SCREEN (ADR 0158). The same filters, freeze and rows as the phone's list, laid
+  // out as a band of what needs you over a grid of fixed Space columns, and the control block as one row.
+  if (wide !== undefined) {
+    const { columns } = wide;
+    // THE BAND is a copy, drawn from the Spaces the filters left, in the list's order. A session in it keeps its
+    // row in its Space. While the list is held under a finger, who needs you is what the finger found, so a
+    // session that just began to wait does not open the band and push the grid from under the thumb. With the
+    // needs-you switch on the grid already says it, so the band closes.
+    const heldNeeds = stillAgents.frozen !== null || stillShells.frozen !== null ? frozenNeedsKeys(stillAgents.frozen, stillShells.frozen) : null;
+    const waiting = needsYouOnly
+      ? NO_PANES
+      : waitingPanes(shown, heldNeeds === null ? needsYou : (p) => heldNeeds.has(paneRowKey(p))).filter(keep);
+    const bandOpen = waiting.length > 0;
+    const place = !ranked && bestRows === null && !renderBody;
+    // THE LANDING (open_space, lib/space-landing.ts): the Dashboard opened at one space. What this list narrows
+    // by (the workspace choice, hide, the machine, the needs-you switch, the filter text) is read as it stands,
+    // and the component clears the one that hides the space. The sort is never touched.
+    const askedKey = peekSpaceLanding();
+    const asked = askedKey === null ? undefined : groups.find((g) => g.key === askedKey);
+    const askedColumn = asked === undefined || !place ? undefined : drawnShown.find((d) => d.group === asked);
+    const askedRows = asked === undefined ? NO_PANES : shownRows.filter((p) => workspaceGroupKey(p) === asked.key);
+    const askedFirst = askedColumn?.rows[0] ?? askedRows[0];
+    const landing =
+      askedKey === null ? null : (
+        <SpaceLanding
+          facts={{
+            exists: asked !== undefined,
+            choiceExcludes: asked !== undefined && isolatedGroups.length > 0 && !isolatedGroups.includes(asked),
+            hiddenSpace: asked !== undefined && isolatedGroups.length === 0 && hiddenSet.has(workspacePrefKey(asked)),
+            hiddenMachine: asked !== undefined && isolatedGroups.length === 0 && machineHidden.has(groupHost(asked)),
+            needsYouHides: asked !== undefined && needsYouOnly && asked.panes.some((p) => !isPinned(p)) && !drawn.some((d) => d.group === asked),
+            queryHides: asked !== undefined && hits !== null && askedRows.length === 0 && baseRows.some((p) => workspaceGroupKey(p) === asked.key),
+            drawn: askedFirst !== undefined,
+          }}
+          clear={{
+            workspaceChoice: () => {
+              if (asked !== undefined) onIsolate?.(groups.filter((x) => x === asked || isolatedGroups.includes(x)).map(workspacePrefKey));
+            },
+            hiddenSpace: () => {
+              if (asked !== undefined) onToggleHidden?.(workspacePrefKey(asked));
+            },
+            hiddenMachine: () => {
+              if (asked !== undefined) onShowMachine?.(groupHost(asked));
+            },
+            needsYouOnly: () => onNeedsYouOnlyChange?.(false),
+            query: () => filter.setQuery(""),
+          }}
+          columnId={askedColumn === undefined || asked === undefined ? null : groupDomId(asked.key)}
+          rowId={askedFirst === undefined ? null : rowDomId(paneRowKey(askedFirst))}
+        />
+      );
+    return (
+      <div ref={listRoot} data-slot="wide-dashboard" className="flex flex-col pb-4">
+        {landing}
+        {/* THE COMMAND ROW STAYS (ADR 0158, addendum 2026-11-21): the summary, the filter, the order, the switch, the
+            magnifier and New, sticky under the header on the page plane, so New and the filter are always in reach.
+            It wears the page's own ground (the theme's grain, fixed to the window like the page's, which never scrolls),
+            so it is no band of its own. It reaches over the gutters so a focus ring at a card's edge passes under it, and it tells the scroller
+            its height (`scroll-padding-top`), so a row brought into view by focus or a jump stops below it. */}
+        <div ref={setCommandRow} data-slot="wide-command-row" className="sticky top-0 z-10 -mx-6 flex flex-col gap-1 bg-background px-6 pb-3 pt-1 [background-attachment:fixed] [background-image:var(--ground-image)] [background-size:var(--ground-size)]">
+          <div className="flex min-h-11 items-center gap-3">
+            {summary}
+            {filterSelect("w-72 shrink-0")}
+            {orderSlot}
+            <div className="-mr-2 flex shrink-0 items-center">
+              {switchSlot}
+              {magnifier}
+            </div>
+            {wide.tail}
+          </div>
+          {fieldSlot}
+        </div>
+        <div aria-hidden className="h-2 shrink-0" />
+
+        <Collapse open={bandOpen}>
+          {bandOpen ? (
+            <WaitingBand count={waiting.length} columns={columns}>
+              {waiting.map((a) => row(a, "herd", true))}
+            </WaitingBand>
+          ) : null}
+        </Collapse>
+
+        <div className="flex flex-col gap-5">
+          {bestRows === null && pinnedShown.length > 0 && (
+            <section id={PINNED_ID} aria-labelledby={PINNED_HEADING_ID} className="flex scroll-mt-4 flex-col gap-2">
+              <SectionHeader id={PINNED_HEADING_ID} label={t("home.pinned.title")} />
+              <ListColumns rows={pinnedShown} columns={columns} renderRow={(a) => row(a, "herd")} />
+            </section>
+          )}
+
+          {pinHintHere && <PinHint open={pinHintOpen} onFocusLeaves={focusFirstRow} width={SPACE_WIDTH} />}
+
+          {bestRows === null && ranked && rankedShown.length > 0 && (
+            <section id={RANKED_ID} aria-labelledby={RANKED_HEADING_ID} className="flex scroll-mt-4 flex-col gap-2">
+              <SectionHeader
+                id={RANKED_HEADING_ID}
+                label={t(order === "cache" ? "paneOrder.coldest" : "paneOrder.recent")}
+                count={rankedShown.length}
+                tone="strong"
+                className="min-h-7"
+              />
+              <ListColumns rows={rankedShown} columns={columns} renderRow={(a) => row(a, "herd")} />
+            </section>
+          )}
+
+          {place && drawnShown.length > 0 && (
+            <SpaceGrid columns={columns}>
+              {machineRuns(drawnShown).map((run) => (
+                <MachineRun key={run.host} host={run.host} spaces={run.items.length} columns={columns}>
+                  {run.items.map(({ group: g, rows }) => (
+                    <div key={g.key} {...reorder} className="contents">
+                      <WideSpace group={g} id={groupDomId(g.key)} trailing={headingNewTab(g)}>
+                        {placeRows(g, rows)}
+                      </WideSpace>
+                    </div>
+                  ))}
+                </MachineRun>
+              ))}
+            </SpaceGrid>
+          )}
+
+          {bestRows !== null && bestRows.length > 0 && (
+            <div data-slot="dash-best">
+              <ListColumns rows={bestRows} columns={columns} renderRow={(a) => row(a, "herd")} />
+            </div>
+          )}
+
+          {hits !== null && shownRows.length === 0 && <SessionFilterEmpty query={filter.query.trim()} onClear={() => filter.setQuery("")} />}
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="flex flex-col gap-5 px-4 pb-4 pt-1">
+    <div ref={listRoot} className="flex flex-col gap-5 px-4 pb-4 pt-1">
       {/* THE TOP OF THE DASHBOARD, one control block (2026-10-07, Altan's pick of "One control bar"):
           ONE line of state words with the needs-you switch at its right end, then ONE row of two
           selects, the workspace filter on the left and the pane order on the right. It replaced a chip
@@ -594,22 +1096,26 @@ export function AgentList({
           summary
         )}
         <div className="flex items-center gap-2">
-          <WorkspaceFilter
-            className="min-w-0 flex-1"
-            entries={strip}
-            isolatedKeys={isolatedKeys}
-            isHidden={(g) => hiddenSet.has(workspacePrefKey(g))}
-            servers={servers}
-            onIsolate={(chosen) => onIsolate?.(chosen.map(workspacePrefKey))}
-            onShowHidden={onToggleHidden && ((hiddenGroups) => hiddenGroups.forEach((g) => onToggleHidden(workspacePrefKey(g))))}
-            onShowMachine={onShowMachine}
-          />
+          {filterSelect(cn("min-w-0 flex-1", narrowFilter && "max-w-80"))}
           {orderSlot && (
             <div className={cn("shrink-0", renderBody !== undefined && "invisible")} aria-hidden={renderBody !== undefined ? true : undefined}>
               {orderSlot}
             </div>
           )}
+          {/* THE MAGNIFIER (M97, the `button` entry): the filter's way in, at the bar's right end and 8px
+              into the gutter like the needs-you switch above it, so the two glyphs stand in one column.
+              Drawn only above five session rows, so a short list's bar is exactly what it was. It reads
+              pressed while a query is set, so a filtered list is never a mystery with the field closed. */}
+          {magnifier && (
+            <div className={cn("-mr-2 shrink-0", renderBody !== undefined && "invisible")} aria-hidden={renderBody !== undefined ? true : undefined}>
+              {magnifier}
+            </div>
+          )}
         </div>
+        {/* THE FIELD, under the bar: opened by the magnifier through Collapse (a state arriving), or always
+            standing (`always`, no autofocus). On the Changes tab it stays in place, invisible. The
+            opened field closes on an Escape on an empty field; the first Escape only clears. */}
+        {fieldSlot}
       </div>
 
       {/* PINNED, the first group on every pane tab (ADR 0070; the Crew tab lists machines and draws none): under the summary line, so the strip and the
@@ -619,14 +1125,14 @@ export function AgentList({
           apart from a workspace that happens to be called "Pinned". No per-row glyph: the group is
           the mark. Nothing pinned, nothing drawn. On Changes these are panes, and a tap opens the
           pane; the workspace rows below keep their change rows. */}
-      {pinned.length > 0 && (
+      {bestRows === null && pinnedShown.length > 0 && (
         <section
           id={PINNED_ID}
           aria-labelledby={PINNED_HEADING_ID}
           className="flex scroll-mt-4 flex-col gap-2"
         >
           <SectionHeader id={PINNED_HEADING_ID} label={t("home.pinned.title")} />
-          <ListGroup>{pinned.map((a) => row(a, "herd"))}</ListGroup>
+          <ListGroup>{pinnedShown.map((a) => row(a, "herd"))}</ListGroup>
         </section>
       )}
 
@@ -652,25 +1158,26 @@ export function AgentList({
       {/* IN ACTIVITY OR CACHE ORDER the workspace groups give way to ONE list under one heading that
           names the order in words, as the switcher's does (ADR 0071). No workspace heading and so no
           per-heading "+": a rank crosses every workspace, and a heading cannot answer a question
-          asked across all of them. The strip above keeps its chips. Each row is a `herd` row, whose
+          asked across all of them. The workspace filter above keeps its choices. Each row is a `herd` row, whose
           line 2 names its place (`space › tab`), so a row still says which workspace it is in. */}
-      {!renderBody && ranked && rankedRows.length > 0 && (
+      {!renderBody && bestRows === null && ranked && rankedShown.length > 0 && (
         <section id={RANKED_ID} aria-labelledby={RANKED_HEADING_ID} className="flex scroll-mt-4 flex-col gap-2">
           <SectionHeader
             id={RANKED_HEADING_ID}
             label={t(order === "cache" ? "paneOrder.coldest" : "paneOrder.recent")}
-            count={rankedRows.length}
+            count={rankedShown.length}
             tone="strong"
             className="min-h-7"
           />
-          <ListGroup>{rankedRows.map((a) => row(a, "herd"))}</ListGroup>
+          <ListGroup>{rankedShown.map((a) => row(a, "herd"))}</ListGroup>
         </section>
       )}
 
-      {!renderBody && !ranked && drawn.map(({ group: g, rows }) => (
+      {!renderBody && bestRows === null && !ranked && drawnShown.map(({ group: g, rows }) => (
         <section key={g.key} id={groupDomId(g.key)} className="flex scroll-mt-4 flex-col gap-2">
           <SectionHeader
             label={g.heading ?? g.label}
+            fade={g.key}
             tone="strong"
             mark={urgentMark(g)}
             className="min-h-7"
@@ -681,9 +1188,56 @@ export function AgentList({
               </>
             }
           />
-          <ListGroup>{rows.map((a) => row(a, workspaceGroupKey(a) === g.key ? "place" : "herd"))}</ListGroup>
+          <ListGroup {...reorder}>{placeRows(g, rows)}</ListGroup>
         </section>
       ))}
+
+      {/* BEST MATCH FIRST (the playground round's alternative order): one flat list with no heading, the
+          count line above already saying how many it holds. */}
+      {!renderBody && bestRows !== null && bestRows.length > 0 && (
+        <div data-slot="dash-best" className="flex flex-col gap-2">
+          <ListGroup>{bestRows.map((a) => row(a, "herd"))}</ListGroup>
+        </div>
+      )}
+
+      {/* Nothing matches: one line and the way out, in the list's place. */}
+      {hits !== null && shownRows.length === 0 && (
+        <SessionFilterEmpty query={filter.query.trim()} onClear={() => filter.setQuery("")} />
+      )}
     </div>
+  );
+}
+
+/**
+ * The filter field's place under the control bar. `animated` (the magnifier's entry) opens and closes it
+ * through `Collapse`, the sanctioned way for an in-flow surface to arrive; otherwise it stands. `hidden`
+ * keeps the room and draws nothing (the Changes tab, which has no session rows to filter), so a change of
+ * tab moves nothing.
+ */
+function FieldSlot({
+  open,
+  animated,
+  hidden,
+  children,
+}: {
+  open: boolean;
+  animated: boolean;
+  hidden: boolean;
+  children: ReactNode;
+}) {
+  const body = (
+    <div className={cn(hidden && "invisible")} aria-hidden={hidden ? true : undefined}>
+      {children}
+    </div>
+  );
+  return animated ? <Collapse open={open}>{body}</Collapse> : body;
+}
+
+/** The phone pairing block as the empty Dashboard shows it: a card in the column, left-aligned text. */
+function PhonePairingCard() {
+  return (
+    <Card className="mt-6 w-full max-w-sm gap-0 p-4 text-left text-foreground">
+      <PairWithPhone />
+    </Card>
   );
 }

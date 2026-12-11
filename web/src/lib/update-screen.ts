@@ -45,6 +45,12 @@ import type { UpdateCrewMember, UpdatePeerLeg, UpdatePeerLegState, UpdateRun } f
 // the members follow their lead down after it (ADR 0110, since 1.23.0), and this phone's own step is
 // done only when it runs the OLDER app, so "at or above the target" cannot end it.
 //
+// ── DEFERRED, NOT DECIDED AGAINST ───────────────────────────────────────────
+// "Started on another device" does not name the device: the run record does not say who started it,
+// and naming it needs the bridge to keep the starting device's pairing label with the run. A
+// notification at Done, Stuck or a member's question, so the phone can be put down, is a feature of
+// its own.
+//
 // ── DISMISSIBILITY IS STILL ONE SENTENCE ────────────────────────────────────
 // The app is locked while a run THIS DEVICE STARTED is in flight and the operator has not taken the
 // way out a stall offers. `dismissible` is the negation of `locked`, taken here and never re-derived.
@@ -309,11 +315,23 @@ export function joinNames(names: readonly string[]): string {
   return t("updateScreen.list.many", { head: names.slice(0, -1).join(", "), last: names.at(-1) ?? "" });
 }
 
+// A staged checkout records its versions by folder name (`v1.31.1`), and `compareSemver` reads a
+// leading `v` as 0.0.0, which would tick "This phone" before the new bundle loads.
+const TAGGED_SEMVER = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+function stripLeadingV(version: string): string {
+  return TAGGED_SEMVER.test(version) ? version.slice(1) : version;
+}
+
+function bareTarget(version: string | null | undefined): string | null {
+  return version === null || version === undefined ? null : stripLeadingV(version);
+}
+
 /** This bundle is at or above the target. A dev build's `-dev` stamp is not a prerelease. */
 function bundleAtLeast(version: string, target: string): boolean {
   const bare = version.replace(/-dev$/, "");
   try {
-    return compareSemver(bare, target) >= 0;
+    return compareSemver(bare, stripLeadingV(target)) >= 0;
   } catch {
     return false;
   }
@@ -321,7 +339,7 @@ function bundleAtLeast(version: string, target: string): boolean {
 
 /** This bundle is exactly the target. A dev build's `-dev` stamp is not a prerelease. */
 function bundleIs(version: string, target: string): boolean {
-  return version.replace(/-dev$/, "") === target;
+  return version.replace(/-dev$/, "") === stripLeadingV(target);
 }
 
 /** A version the run did not name. */
@@ -667,7 +685,13 @@ interface LegReading {
 
 function leadLegs(run: UpdateRun, crew: UpdateScreenCrewRun | null | undefined): LegReading {
   if (run.peers !== undefined && run.peers.length > 0) return { legs: run.peers, settledAt: run.settledAt ?? null };
-  if (crew != null && crew.to !== null && run.to !== null && crew.to === run.to && crew.to !== crew.current) {
+  if (
+    crew != null &&
+    crew.to !== null &&
+    run.to !== null &&
+    stripLeadingV(crew.to) === stripLeadingV(run.to) &&
+    crew.to !== crew.current
+  ) {
     return { legs: crew.legs, settledAt: crew.settledAt };
   }
   return { legs: run.peers ?? [], settledAt: run.settledAt ?? null };
@@ -700,8 +724,8 @@ function leadPhaseOf(state: UpdateRun["state"]): UpdatePhase {
 function leadView(input: UpdateScreenInput, run: UpdateRun): UpdateScreenView {
   const claim = input.claim ?? null;
   const lead = input.leadName;
-  const target = run.to ?? claim?.target ?? null;
-  const from = run.from;
+  const target = bareTarget(run.to ?? claim?.target ?? null);
+  const from = bareTarget(run.from);
   const rollback = run.action === "rollback";
   // A run that goes DOWN (a rollback, or a switch back to Stable) leaves this phone's app ABOVE the
   // target until it reloads, so its step is done only on the very version (M60 spec 01).
@@ -819,7 +843,8 @@ function untouched(row: UpdateScreenRow): UpdateScreenRow {
 
 function leadRow(run: UpdateRun, phase: UpdatePhase, lead: string, target: string | null, input: UpdateScreenInput, rollback = false): UpdateScreenRow {
   const base = { key: "lead", name: lead, lead: true, phone: false, progress: null } as const;
-  const moving = versionsOf(run.from, target);
+  const from = bareTarget(run.from);
+  const moving = versionsOf(from, target);
   switch (phase) {
     case "check":
       return { ...base, status: "active", dim: false, word: t("updateScreen.state.preflight"), versions: moving, detail: null };
@@ -841,14 +866,14 @@ function leadRow(run: UpdateRun, phase: UpdatePhase, lead: string, target: strin
     case "verify":
       return { ...base, status: "active", dim: false, word: t("updateScreen.state.verifying"), versions: moving, detail: null };
     case "rolled-back":
-      return { ...base, status: "failed", dim: false, word: t("updateScreen.row.backOn", { version: run.from ?? unknownVersion() }), versions: run.from, detail: run.reason ?? null };
+      return { ...base, status: "failed", dim: false, word: t("updateScreen.row.backOn", { version: from ?? unknownVersion() }), versions: from, detail: run.reason ?? null };
     case "stuck":
-      return { ...base, status: "failed", dim: false, word: t("updateScreen.row.stuck"), versions: run.from, detail: run.reason ?? null };
+      return { ...base, status: "failed", dim: false, word: t("updateScreen.row.stuck"), versions: from, detail: run.reason ?? null };
     case "stopped":
-      return { ...base, status: "failed", dim: false, word: t("updateScreen.row.stopped"), versions: run.from, detail: run.reason ?? null };
+      return { ...base, status: "failed", dim: false, word: t("updateScreen.row.stopped"), versions: from, detail: run.reason ?? null };
     case "failed":
       // The reason is the note's, two lines under the rows; this line would cut it at one.
-      return { ...base, status: "failed", dim: false, word: t("updateScreen.row.failed"), versions: run.from, detail: null };
+      return { ...base, status: "failed", dim: false, word: t("updateScreen.row.failed"), versions: from, detail: null };
     default:
       return { ...base, status: "ok", dim: false, word: t("updateScreen.row.on", { version: target ?? unknownVersion() }), versions: target, detail: null };
   }
@@ -971,7 +996,7 @@ function phoneCopy(phone: PhoneState, version: string, lead: string): PhaseCopy 
   return { heading: t("updateScreen.phone.heading"), subtitle: t("updateScreen.phone.looking", { lead }), note: t("updateScreen.phone.next") };
 }
 
-/** "bluefin, minibuch and this phone run 1.12.0. cellar did not update." */
+/** "lodge, workshop and this phone run 1.12.0. cellar did not update." */
 function doneSummary(rows: readonly UpdateScreenRow[], version: string, managed: ReadonlySet<string>): string {
   const arrived = rows.filter((row) => row.status === "ok").map((row) => (row.phone ? t("updateScreen.thisPhone") : row.name));
   const behind = rows.filter((row) => behindRow(row, managed)).map((row) => row.name);
@@ -982,6 +1007,11 @@ function doneSummary(rows: readonly UpdateScreenRow[], version: string, managed:
 }
 
 // ── A RUN THAT MOVES ONLY THE MEMBERS (M32) ──────────────────────────────────────────────────────
+//
+// Still the one reducer: `crewRun` is a second source that `updateScreenView` answers for first when
+// the lead's own run is not in flight. The lock is the same sentence as the lead's (a run this device
+// started is in flight and not escaped), so the takeover, the badge elsewhere and the ways out stay
+// one rule and never become two screens.
 
 function crewOnlyView(input: UpdateScreenInput, crew: UpdateScreenCrewRun): UpdateScreenView {
   const lead = input.leadName;

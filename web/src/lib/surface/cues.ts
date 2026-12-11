@@ -35,14 +35,15 @@
 // wrapped rows under it line up like a pointed list between two rules, and they are one paragraph.
 // The same rows with a row cut by an ellipsis read as neither: no cue, flagged `cutWrap`, unreadable.
 // A layout that names `frame.draftLines` reads a draft typed with newlines the same way, when its rows
-// hold no option, key hint or named command list: its dialogs never point with the prompt glyph.
+// hold no option, key hint or named command list: its dialogs never point with the prompt glyph. One that
+// names `frame.draftCaret` does so only while those rows also hold its editor's one reverse-video cursor cell.
 //
 // Pure: the same rows always give the same answer.
 
 import { displayWidth } from "../text-width";
-import { commandListNear, openedByText, pointsAt, type CommandListRead } from "./command-list";
+import { commandListNear, edgeRunListRow, openedByText, pointsAt, type CommandListRead } from "./command-list";
 import { popupUnder, type PopupRead } from "./popup";
-import { promptDraft, rowText, type Frame, type FrameRow, type IdleProfile } from "./frame";
+import { promptDraft, rowText, type Frame, type FrameRow, type IdleProfile, type RowSpan } from "./frame";
 import { isSingleKeyRow } from "./key-row";
 import { readAboveNotice, type AboveNotice } from "./notice";
 import type { CommandListRows } from "./profile";
@@ -98,8 +99,9 @@ const COMMAND_LIST_MIN = 3;
 /** Cells a soft-wrapped row may stop short of the box's width before its next word would have fit. */
 const WRAP_SLACK = 8;
 
-/** Glyphs a dialog draws in front of the highlighted row. */
-const POINTERS = "❯›>▶►→➜❱▸➤⟩❭〉";
+/** Glyphs a dialog draws in front of the highlighted row. U+F054 is the Nerd Font chevron (nf-fa-chevron_right),
+ *  which a list draws in a Nerd Font symbol set in place of `❯` (omp 19.1.1's Ask form, issue 866). */
+const POINTERS = "❯›>▶►→➜❱▸➤⟩❭〉\u{F054}";
 /** Border glyphs a dialog draws at the left and right of its rows; read as blank columns. */
 const BORDERS = /[│┃║▌▐]/gu;
 /** Every box glyph, for the slash query: a prompt row is often a box's own edge ("╰─ /"). */
@@ -137,7 +139,7 @@ const KEY_ATOM =
 const KEY = `${KEY_ATOM}(?:\\s*/\\s*${KEY_ATOM})*`;
 /** What a dialog's footer says a key does. A composer's footer says send, newline, mode or cycle. */
 const VERB =
-  "(?:confirm|select|cancel|submit|continue|choose|proceed|approve|deny|reject|accept|go back|back|exit|close|dismiss|navigate|toggle|answer|adjust|amend|move|pick|view|stop|quit|filter|search|scroll|switch|apply|save|skip|next|previous|prev|open|allow|decline|change|clear|reset|focus|use)";
+  "(?:confirm|select|cancel|submit|continue|choose|proceed|approve|deny|reject|accept|go back|back|exit|close|dismiss|navigate|toggle|answer|adjust|amend|move|pick|view|stop|quit|filter|search|scroll|switch|apply|save|skip|next|previous|prev|open|allow|decline|change|clear|reset|focus|use|details)";
 const KEY_HINT_SOURCE = `(?:^|[^\\w+])(?:press\\s+)?${KEY}\\s*(?:to\\s+|:\\s*|=\\s*|\\s+)${VERB}s?\\b`;
 const KEY_HINT = new RegExp(KEY_HINT_SOURCE, "iu");
 const KEY_HINTS = new RegExp(KEY_HINT_SOURCE, "giu");
@@ -242,12 +244,21 @@ function aboveRun(texts: readonly string[], frame: Frame): number[] {
 }
 
 /** The rows under a frame's bottom edge when they do not walk as status and footer rows. A row the
- *  profile names as a footer row (`frame.volatile.named`) is never one of them. */
+ *  profile names as a footer row (`frame.volatile.named`) is never one of them. The rows the bottom edge
+ *  wrapped onto (`frame.bottomWrap`, #838) are always among them: they have the edge's shape, and only
+ *  their words tell the rest of a status row from a dialog's key row. */
 function belowRows(texts: readonly string[], frame: Frame): number[] {
-  if (frame.volatile.status !== null || frame.volatile.footer !== null) return [];
+  if (frame.volatile.status !== null || frame.volatile.footer !== null) return spanRows(texts, frame.bottomWrap);
   const named = new Set(frame.volatile.named.map((hit) => hit.row));
   const rows: number[] = [];
   for (let i = frame.bottom + 1; i < texts.length; i++) if (!isBlank(texts[i]!) && !named.has(i)) rows.push(i);
+  return rows;
+}
+
+/** The non-blank rows of a span, or none for no span. */
+function spanRows(texts: readonly string[], span: RowSpan | undefined): number[] {
+  const rows: number[] = [];
+  if (span !== undefined) for (let i = span.first; i <= span.last && i < texts.length; i++) if (!isBlank(texts[i]!)) rows.push(i);
   return rows;
 }
 
@@ -277,16 +288,33 @@ function signPatterns(sources: readonly string[]): readonly RegExp[] {
  * running rows (`idle.runningRows`): patterns read on the volatile rows, the bottom edge, the top
  * edge and the prompt row included, for a harness that marks a turn there (a spinner frame on its
  * status row, a hint only a turn shows, a label in the top rule, a prompt glyph only a turn draws).
+ *
+ * `commandList` is the profile's command list (`idle.volatile.below.commandList`). While the typed
+ * command's list stands under the box, the rows under the list are its own footer, drawn only while
+ * the list is open, and a profile sign read there is no turn: a harness that names its turn's
+ * "esc to cancel" status row draws the same row under its list, where Escape closes the list. The
+ * generic signs still count there, and a turn's own row over the box still reads as one.
  */
-export function runningSign(rows: readonly FrameRow[], frame: Frame, profileSigns: readonly string[] = []): boolean {
+export function runningSign(rows: readonly FrameRow[], frame: Frame, profileSigns: readonly string[] = [], commandList?: CommandListRows): boolean {
   const texts = rows.map(rowText);
   if (volatileRows(texts, frame).some((i) => isRunningRow(texts[i]!))) return true;
   if (profileSigns.length === 0) return false;
   const patterns = signPatterns(profileSigns);
+  const footer = listFooterFrom(texts, frame, commandList, rows);
   return [...volatileRows(texts, frame), frame.bottom, frame.top, frame.interior.prompt].some((i) => {
+    if (i >= footer) return false;
     const text = texts[i]!.trimEnd();
     return text.length > 0 && patterns.some((pattern) => pattern.test(text));
   });
+}
+
+/**
+ * The first row of the footer under the profile's command list when the list stands under the box
+ * (its rows after the list's last row), else past the screen's end: no row is the list's footer then.
+ */
+function listFooterFrom(texts: readonly string[], frame: Frame, list: CommandListRows | undefined, rows: readonly FrameRow[]): number {
+  const read = commandListAt(texts, frame, list, rows);
+  return read !== null && read.side === "under" ? read.last + 1 : texts.length;
 }
 
 interface ClusterCues {
@@ -453,6 +481,17 @@ export function ownCommandList(texts: readonly string[], frame: Frame | null, id
   return list !== null && (pointsAt(list, frame.interior.text, rows) || openedByText(list, frame.interior.text, rows)) ? list : null;
 }
 
+/**
+ * Whether a command list drawn in the box's own edge run (`commandList.inEdgeRun`) stands right over the
+ * top edge and is not the box's own typeahead ({@link ownCommandList}): its pointer rests on another
+ * command, or was not read. Enter picks the list's entry there, so the list holds the keys the way a
+ * dialog over the box does. False on a profile whose list is not drawn in that run.
+ */
+export function edgeListHolds(texts: readonly string[], frame: Frame, idle: IdleProfile, styled?: readonly FrameRow[]): boolean {
+  if (frame.top === 0 || !edgeRunListRow(texts[frame.top - 1] ?? "", idle.volatile.below.commandList)) return false;
+  return ownCommandList(texts, frame, idle, styled) === null;
+}
+
 /** The rows with the rows `first` to `last` read as blank. */
 function withoutSpan(rows: readonly FrameRow[], span: { readonly first: number; readonly last: number } | null): readonly FrameRow[] {
   if (span === null) return rows;
@@ -565,7 +604,7 @@ export function readCuesFor(allRows: readonly FrameRow[], frame: Frame | null, i
   // The box's own prompt glyph, where the layout names one (`frame.ownPrompt`), is no pointer there.
   const at = frame.top;
   // A draft-shaped box with a row cut by an ellipsis is neither a draft nor a dialog: claim unreadable.
-  if (plain.strength !== "strong" && wrapUnderGlyph(withoutOwnPrompt(rows, frame).map(rowText), frame, idle) === "cut") {
+  if (plain.strength !== "strong" && wrapUnderGlyph(withoutOwnPrompt(rows, frame), frame, idle) === "cut") {
     return { ...plain, cues: [], strength: "none", cutWrap: true };
   }
   const down = readCues(withoutDraftContinuation(withoutPromptGlyph(withoutOwnPrompt(rows, frame), frame, idle), frame, idle).slice(at), null, null);
@@ -597,7 +636,8 @@ function withoutDraftContinuation(rows: readonly FrameRow[], frame: Frame, idle:
  * `lines`: a layout that names `frame.draftLines` says no dialog in its box points with the prompt glyph.
  * There a box that fails the wrap test is still the draft's own lines when {@link ownLines} holds: no row
  * holds an option or a key hint, and no list the profile names stands in the box. Any of those keeps
- * the box a list.
+ * the box a list. A layout that names `frame.draftCaret` says its editor draws its cursor as one
+ * reverse-video cell: there the same holds only while the box's rows hold that cell ({@link oneCaretCell}).
  *
  * `cut`: the rows pass that test, but a row ends in an ellipsis ({@link endsInEllipsis}). pi cuts a menu
  * or hint row wider than the box with `…` (or `...`), so the row fills the width the way a soft wrap
@@ -606,10 +646,30 @@ function withoutDraftContinuation(rows: readonly FrameRow[], frame: Frame, idle:
  * a tap's Enter would submit the draft. So `cut` makes the read unreadable ({@link CueRead.cutWrap}):
  * no dialog card, no taps, no free Send. Unreadable is the safe failure; a wrong dialog is not.
  */
-function draftWrap(texts: readonly string[], frame: Frame, idle: IdleProfile): DraftRead {
+function draftWrap(rows: readonly FrameRow[], frame: Frame, idle: IdleProfile): DraftRead {
+  const texts = rows.map(rowText);
   const soft = softWrap(texts, frame);
-  if (soft !== "no" || idle.frame.draftLines !== true) return soft;
-  return ownLines(texts, frame, idle) ? "lines" : "no";
+  if (soft !== "no") return soft;
+  const lines = idle.frame.draftLines === true || (idle.frame.draftCaret === true && oneCaretCell(rows, frame));
+  return lines && ownLines(texts, frame, idle) ? "lines" : "no";
+}
+
+/**
+ * Whether a found box's rows, from its prompt row down to its last interior row, hold exactly one
+ * reverse-video run with visible text, and that run is one cell wide: an editor's own cursor drawn as a
+ * cell (`frame.draftCaret`). A text field's cursor is one cell; a dialog's highlighted row is wider, and
+ * two cells are no one cursor.
+ */
+function oneCaretCell(rows: readonly FrameRow[], frame: Frame): boolean {
+  let cells = 0;
+  for (let i = frame.interior.prompt; i <= frame.interior.last && i < rows.length; i++) {
+    for (const run of rows[i]!.segments) {
+      if (run.inverse !== true || run.text.length === 0) continue;
+      if (displayWidth(run.text) !== 1) return false;
+      cells++;
+    }
+  }
+  return cells === 1;
 }
 
 /** The {@link draftWrap} test of one paragraph soft-wrapped to the box's width, for every layout. */
@@ -665,11 +725,12 @@ function endsInEllipsis(text: string): boolean {
 
 /** The {@link draftWrap} of a box whose prompt row opens on a pointer glyph the frame took as the prompt
  *  marker (the draft does not start with it), or `no` for any other box. */
-function wrapUnderGlyph(texts: readonly string[], frame: Frame, idle: IdleProfile): DraftRead {
+function wrapUnderGlyph(rows: readonly FrameRow[], frame: Frame, idle: IdleProfile): DraftRead {
   if (frame.placeholder) return "no";
+  const texts = rows.map(rowText);
   const glyph = texts[frame.interior.prompt]!.trimStart()[0];
   if (glyph === undefined || !POINTERS.includes(glyph) || frame.interior.text.startsWith(glyph)) return "no";
-  return draftWrap(texts, frame, idle);
+  return draftWrap(rows, frame, idle);
 }
 
 /** The rows with the pointer glyph the box's prompt row opens on read as blank, when the frame took it as
@@ -677,7 +738,7 @@ function wrapUnderGlyph(texts: readonly string[], frame: Frame, idle: IdleProfil
  *  layout's own lines ({@link draftWrap}). */
 function withoutPromptGlyph(rows: readonly FrameRow[], frame: Frame, idle: IdleProfile): readonly FrameRow[] {
   const texts = rows.map(rowText);
-  const draft = wrapUnderGlyph(texts, frame, idle);
+  const draft = wrapUnderGlyph(rows, frame, idle);
   if (draft !== "wrapped" && draft !== "lines") return rows;
   const glyph = texts[frame.interior.prompt]!.trimStart()[0]!;
   const segments = [...rows[frame.interior.prompt]!.segments];

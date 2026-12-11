@@ -13,6 +13,7 @@
 // Nothing in it is async, touches the DOM or imports React, so every rule in it is table-testable.
 
 import type { ToolCall, TranscriptEntry, TranscriptPart } from "./types";
+import { withoutWalkyCloser } from "./closing-marks";
 import { firstLine, parseEnvelopeHeader, type EnvelopeHeader } from "./walky";
 
 /** What became of a tool call, as a card colours it. */
@@ -47,24 +48,39 @@ export type ChatItem =
   | { id: string; ts?: string; kind: "user"; text: string; requestId?: string; walky?: EnvelopeHeader }
   // `partial`: the program is still writing this text and will write it again under the same id (a durable pane,
   // WIRE.md 7.15). The card draws a cursor at its end until the flag goes.
-  | { id: string; ts?: string; kind: "reply"; text: string; partial?: true }
-  | { id: string; ts?: string; kind: "thinking"; text: string; partial?: true }
+  // `recap`: the harness wrote this to the person as a recap of the session when they came back to it.
+  | { id: string; ts?: string; kind: "reply"; text: string; partial?: true; recap?: true }
+  // `update`: the harness prints this to the person as a progress line, so it draws as speech, outside any fold.
+  | { id: string; ts?: string; kind: "thinking"; text: string; partial?: true; update?: true }
   | { id: string; ts?: string; kind: "notice"; text: string; note?: true; partial?: true }
   // A compaction. `text` is the agent's recap of its own history and is present only when the reader
-  // asked for it (Settings → Appearance → Compaction summaries); without it the item is a one-line
+  // asked for it (Settings → Look and feel → Compaction summaries); without it the item is a one-line
   // marker, so the recap's thousands of characters are never built into a block at all.
   | { id: string; ts?: string; kind: "compacted"; text?: string }
   // `image`: a picture the call returned (a `Read` of an image, a screenshot), drawn under its card.
   | { id: string; ts?: string; kind: "tool"; tool: ChatToolCall; status: ChatToolStatus; image?: string }
   | { id: string; ts?: string; kind: "image"; url: string };
 
+/** A progress line the harness printed to the person: thinking by kind, speech by look (`update`). */
+export function isProgressLine(item: ChatItem): boolean {
+  return item.kind === "thinking" && item.update === true;
+}
+
 /**
  * The item as a finished text: `partial` dropped. A text the program was writing when the pane stopped working will not
  * grow any more (WIRE.md 7.15 lets a reader draw it as final), so no cursor is left on it.
  */
 export function finished(item: ChatItem): ChatItem {
-  if (item.kind === "reply") return { id: item.id, ts: item.ts, kind: "reply", text: item.text };
-  if (item.kind === "thinking") return { id: item.id, ts: item.ts, kind: "thinking", text: item.text };
+  if (item.kind === "reply") {
+    const done: Extract<ChatItem, { kind: "reply" }> = { id: item.id, ts: item.ts, kind: "reply", text: item.text };
+    if (item.recap === true) done.recap = true;
+    return done;
+  }
+  if (item.kind === "thinking") {
+    const done: Extract<ChatItem, { kind: "thinking" }> = { id: item.id, ts: item.ts, kind: "thinking", text: item.text };
+    if (item.update === true) done.update = true;
+    return done;
+  }
   if (item.kind === "notice" && item.partial === true) return { id: item.id, ts: item.ts, kind: "notice", text: item.text, note: item.note };
   return item;
 }
@@ -162,23 +178,31 @@ export function itemsOf(entry: TranscriptEntry, showCompactions = false): ChatIt
         if (!part.text.trim()) return;
         if (said === "user") {
           const header = firstText ? parseEnvelopeHeader(firstLine(part.text)) : null;
-          const item: ChatItem = { id, ts, kind: said, text: part.text, ...asked };
+          // A typed WalkyTalky message ends with its closing line (closing marks, step 2); the turn shows it without.
+          const text = header === null ? part.text : withoutWalkyCloser(part.text, header.id);
+          const item: ChatItem = { id, ts, kind: said, text, ...asked };
           if (header !== null) item.walky = header;
           firstText = false;
           items.push(item);
           return;
         }
         firstText = false;
-        items.push(
-          said === "notice"
-            ? { id, ts, kind: said, text: part.text, note: true, ...grows }
-            : { id, ts, kind: said, text: part.text, ...grows },
-        );
+        if (said === "notice") {
+          items.push({ id, ts, kind: said, text: part.text, note: true, ...grows });
+          return;
+        }
+        const reply: Extract<ChatItem, { kind: "reply" }> = { id, ts, kind: said, text: part.text, ...grows };
+        if (part.recap === true) reply.recap = true;
+        items.push(reply);
         return;
       }
-      case "thinking":
-        if (part.text.trim()) items.push({ id, ts, kind: "thinking", text: part.text, ...grows });
+      case "thinking": {
+        if (!part.text.trim()) return;
+        const item: Extract<ChatItem, { kind: "thinking" }> = { id, ts, kind: "thinking", text: part.text, ...grows };
+        if (part.update === true) item.update = true;
+        items.push(item);
         return;
+      }
       case "image":
         items.push({ id, ts, kind: "image", url: part.url });
         return;

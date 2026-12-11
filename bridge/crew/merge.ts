@@ -1,8 +1,13 @@
 import type { JsonObject, JsonValue } from "../json.ts";
+import { memberBellAt, memberClipboard, memberPaneProgress, memberPorts } from "../pane-signals-wire.ts";
+import { cleanProgramStatus, type ProgramStatus, type RawProgramStatus } from "../mux/program-status.ts";
 import { cleanSessionLabel } from "../operator-space-labels.ts";
+import { memberMention } from "../mention.ts";
+import { memberRelationClaim, resolveRelations } from "../pane-relation.ts";
 import { NARROW_VIEW, type SnapshotView } from "../sessions.ts";
 import { STATUS_RANK } from "../types.ts";
-import type { PaneWire, ServerSummary, SessionSummary, SnapshotResponse, TabView, WorkspaceView } from "../types.ts";
+import { cleanSuggestions, isSuggestionSource, settleSuggestions } from "../suggestions.ts";
+import type { PaneWire, ServerSummary, SessionSummary, SnapshotResponse, Suggestion, TabView, WorkspaceView } from "../types.ts";
 import { INSTANCE_TOKEN } from "../walky/address.ts";
 import type { PeerState } from "./registry.ts";
 
@@ -93,6 +98,7 @@ export type PeerSnapshotWire = {
  */
 export function parsePeerSnapshot(
   value: PeerSnapshotWire | JsonValue | null | undefined,
+  linkHost: string | null = null,
 ): PeerSnapshotBody | null {
   if (value === null || value === undefined || typeof value !== "object" || Array.isArray(value)) {
     return null;
@@ -109,10 +115,17 @@ export function parsePeerSnapshot(
   // a missing switcher row for a missing MACHINE, which is invariant 1 exactly backwards.
   const workspaces = Array.isArray(value.workspaces) ? value.workspaces : [];
   const tabs = Array.isArray(value.tabs) ? value.tabs : [];
+  // The member's relations are judged again HERE, from its raw claims and by the lead's own resolver
+  // (ADR 0204): over this one member first, so the push for its panes (crew/notify.ts) reads the lead's
+  // `quietWhenDone`, and over the whole crew again in mergeSnapshot, where a tag may name another machine.
+  const [peerAgents, peerShells] = resolveRelations([
+    agents.filter(isPaneWire).slice(0, MAX_PEER_PANES).map((p) => untagPane(p, linkHost)),
+    shellPanes.filter(isPaneWire).slice(0, MAX_PEER_PANES).map((p) => untagPane(p, linkHost)),
+  ]);
   return {
     sessions: sessions.filter(isSessionSummary).slice(0, MAX_PEER_SESSIONS).map(untagSession),
-    agents: agents.filter(isPaneWire).slice(0, MAX_PEER_PANES).map(untagPane),
-    shellPanes: shellPanes.filter(isPaneWire).slice(0, MAX_PEER_PANES).map(untagPane),
+    agents: peerAgents ?? [],
+    shellPanes: peerShells ?? [],
     workspaces: workspaces.filter(isWorkspaceView).slice(0, MAX_PEER_WORKSPACES).map(untagWorkspace),
     tabs: tabs.filter(isTabView).slice(0, MAX_PEER_TABS).map(untagTab),
   };
@@ -141,6 +154,13 @@ export interface PeerContribution {
   readonly name: string;
   /** The most recent body that parsed, or `null` if none ever has. Never cleared by a failure. */
   readonly body: PeerSnapshotBody | null;
+  /**
+   * The session the body's untagged panes live in, once the merge narrowed it ({@link narrowedSessionOf}):
+   * an unwidened body names no `session` on its panes, so a parent on this member is addressed by this
+   * name in another machine's relation (ADR 0204). Absent for a widened body and for a member that
+   * publishes no sessions.
+   */
+  readonly session?: string;
 }
 
 /**
@@ -216,8 +236,8 @@ export const NARROW_PLAN: SnapshotPlan = snapshotPlan(null, NARROW_VIEW);
  * alone for the same reason.
  */
 export function narrowPeerBody(body: PeerSnapshotBody | null, view: SnapshotView): PeerSnapshotBody | null {
-  if (body === null || view.widen) return body;
-  const named = view.session !== undefined && view.session !== "" ? view.session : primarySessionOf(body);
+  if (body === null) return body;
+  const named = narrowedSessionOf(body.sessions, view);
   if (named === undefined) return body;
   return { ...body, agents: onlyFrom(body.agents, named), shellPanes: onlyFrom(body.shellPanes, named) };
 }
@@ -238,14 +258,17 @@ function onlyFrom(panes: readonly PaneWire[], named: string): PaneWire[] {
 }
 
 /**
- * A member's primary session name, from the list it publishes: the flagged one, else the first.
- *
- * The fallback is the registry's own order (primary first, then alphabetical —
- * `SessionRegistry.ordered`), so a member whose summaries predate `isPrimary` still narrows to the
- * session a narrow request would have been served.
+ * The one session an unwidened view of a machine shows: the session the request named, else the
+ * machine's primary from the `sessions` list it publishes: the flagged one, else the first. The fallback
+ * is the registry's own order (primary first, then alphabetical, `SessionRegistry.ordered`), so a member
+ * whose summaries predate `isPrimary` still narrows to the session a narrow request would have been
+ * served. `undefined` for a widened view (its panes carry their own `session`) and for a machine that
+ * publishes no sessions.
  */
-function primarySessionOf(body: PeerSnapshotBody): string | undefined {
-  return (body.sessions.find((s) => s.isPrimary === true) ?? body.sessions[0])?.name;
+export function narrowedSessionOf(sessions: readonly { readonly name: string; readonly isPrimary?: boolean }[], view: SnapshotView): string | undefined {
+  if (view.widen) return undefined;
+  if (view.session !== undefined && view.session !== "") return view.session;
+  return (sessions.find((s) => s.isPrimary === true) ?? sessions[0])?.name;
 }
 
 export interface MergeContext {
@@ -256,6 +279,12 @@ export interface MergeContext {
    */
   readonly self: { readonly id: string; readonly name: string; readonly mux?: string; readonly host?: string };
   readonly peers: readonly PeerContribution[];
+  /**
+   * The session the lead's own untagged panes live in (an unwidened `local` body names none on its panes):
+   * the session the request named, else the lead's primary. Read only to address a parent on the lead
+   * from a child on a member (ADR 0204). Absent for a widened `local` body.
+   */
+  readonly selfSession?: string;
   /** The lead's clock, for its own `lastSeenAt`. Peers' timestamps come from their `PeerState`. */
   readonly now: number;
 }
@@ -360,18 +389,29 @@ export function mergeSnapshot(local: SnapshotResponse, ctx: MergeContext): Snaps
     ...peers.flatMap((p) => (p.body?.tabs ?? []).map((t) => Object.assign({}, t, { host: p.state.memberId }))),
   ];
 
+  // Parents and children over the whole crew (ADR 0204): one resolver, after every row has its host, so a
+  // tag on one machine finds its parent on another and every `parent` names a row of this answer.
+  // A row of an unwidened body names no session, yet a parent on another machine is addressed by its
+  // session too (types.ts `PaneRelationParent`): the session each host's untagged rows live in.
+  const homeSession = new Map<string, string>();
+  if (ctx.selfSession !== undefined) homeSession.set(self, ctx.selfSession);
+  for (const p of peers) if (p.session !== undefined) homeSession.set(p.state.memberId, p.session);
+  const [crewAgents, crewShells] = resolveRelations([
+    placeSorted([
+      ...local.agents.map((p) => tag(p, self)),
+      ...peers.flatMap((p) => (p.body?.agents ?? []).map((pane) => tag(pane, p.state.memberId))),
+    ], tabs, self),
+    placeSorted([
+      ...local.shellPanes.map((p) => tag(p, self)),
+      ...peers.flatMap((p) => (p.body?.shellPanes ?? []).map((pane) => tag(pane, p.state.memberId))),
+    ], tabs, self),
+  ], { sessionOf: (row) => homeSession.get(row.host ?? self) });
   return {
     ...local,
     workspaces,
     tabs,
-    agents: placeSorted([
-      ...local.agents.map((p) => tag(p, self)),
-      ...peers.flatMap((p) => (p.body?.agents ?? []).map((pane) => tag(pane, p.state.memberId))),
-    ], tabs, self),
-    shellPanes: placeSorted([
-      ...local.shellPanes.map((p) => tag(p, self)),
-      ...peers.flatMap((p) => (p.body?.shellPanes ?? []).map((pane) => tag(pane, p.state.memberId))),
-    ], tabs, self),
+    agents: crewAgents ?? [],
+    shellPanes: crewShells ?? [],
     sessions,
     servers,
   };
@@ -437,12 +477,109 @@ function untagSession(s: SessionSummary): SessionSummary {
 /**
  * A peer's pane without its own `host` claim. Its walky instance token (`PaneWire.instance`) is the
  * member's word and reaches an address (bridge/walky/crew.ts `crewTargets`), so it is kept only as
- * four characters of [a-z0-9]; anything else is dropped, as an older member sends none.
+ * four characters of [a-z0-9]; anything else is dropped, as an older member sends none. Its pin count
+ * (`PaneWire.pins`, M90) is a number the phone draws, so it is kept only as a whole number above zero.
+ * Why a blocked pane needs a look (`blockedBy`) decides whether the lead and the phone treat it as a
+ * question, so it is kept only as `"error"` on a `blocked` pane; anything else is dropped, and the pane
+ * is then a plain `blocked`, what an older member sends.
  */
-function untagPane(p: PaneWire): PaneWire {
-  const { host: _ignored, instance, ...rest } = p;
-  return typeof instance === "string" && INSTANCE_TOKEN.test(instance) ? { ...rest, instance } : rest;
+function untagPane(p: PaneWire, linkHost: string | null): PaneWire {
+  // `relation` and `quietWhenDone` are the member's own verdict and are dropped: the lead resolves again from
+  // the raw `relationClaim`, read again by the lead's own rule (ADR 0204). `unpaned` is kept only as `true`.
+  const { host: _ignored, instance, pins, workspaceNamed, blockedBy, programStatus, suggestions, mention, manualUnseen, relationClaim, relation: _relation, quietWhenDone: _quiet, unpaned, paneProgress, ports, lastBellAt, clipboard, ...unsignalled } = p;
+  // The pane signals (ADR 0206) are the member's store's output: read again in the shape the lead's own store
+  // makes, and dropped otherwise (bridge/pane-signals-wire.ts). An older member sends none of them.
+  const base = withMemberSignals(unsignalled, { paneProgress, ports, lastBellAt, clipboard }, linkHost);
+  // SAFETY: the claim arrived as JSON off the member's body (`parsePeerSnapshot`) and is read again field by
+  // field, by kind, before any of it is kept.
+  const claim = memberRelationClaim(relationClaim as JsonValue | undefined);
+  const claimed = claim === undefined ? base : { ...base, relationClaim: claim };
+  const rest = unpaned === true ? { ...claimed, unpaned: true as const } : claimed;
+  // The program's own words (`programStatus`) are the member's text and reach the phone: cleaned again by
+  // the lead's own rule (mux/program-status.ts), and dropped when they are not a record.
+  const record = memberProgramStatus(programStatus);
+  const said = record === undefined ? rest : { ...rest, programStatus: record };
+  // The agent's suggested prompts are program text too (ADR 0200): read again as the lead's own rule
+  // reads them (bridge/suggestions.ts), and dropped unless the member's agent has settled.
+  const suggested = settleSuggestions({ status: p.status, tags: memberSuggestions(suggestions) });
+  const suggestedWorded = suggested.length === 0 ? said : { ...said, suggestions: suggested };
+  // A file mention's form lands in the person's draft (ADR 0203): kept only in the profile's own shape.
+  const form = memberMention(mention);
+  const worded = form === undefined ? suggestedWorded : { ...suggestedWorded, mention: form };
+  const errored = p.status === "blocked" && blockedBy === "error" ? { ...worded, blockedBy } : worded;
+  const tokened = typeof instance === "string" && INSTANCE_TOKEN.test(instance) ? { ...errored, instance } : errored;
+  // M98: the space's "named" fact is kept only as a boolean; anything else reads as absent, which is the default.
+  const named = typeof workspaceNamed === "boolean" ? { ...tokened, workspaceNamed } : tokened;
+  const manual = manualUnseen === true ? { ...named, manualUnseen: true as const } : named;
+  return Number.isSafeInteger(pins) && pins !== undefined && pins > 0 ? { ...manual, pins } : manual;
 }
+
+/** The four pane-signal fields as a member sent them, before the lead reads them again. */
+interface MemberSignalFields {
+  readonly paneProgress: PaneWire["paneProgress"];
+  readonly ports: PaneWire["ports"];
+  readonly lastBellAt: PaneWire["lastBellAt"];
+  readonly clipboard: PaneWire["clipboard"];
+}
+
+/** `pane` with each member signal field the lead's reading keeps. */
+function withMemberSignals<T extends Omit<PaneWire, keyof MemberSignalFields>>(pane: T, fields: MemberSignalFields, linkHost: string | null): T & Partial<MemberSignalFields> {
+  const out: T & { -readonly [K in keyof MemberSignalFields]?: MemberSignalFields[K] } = { ...pane };
+  // SAFETY: each value arrived as JSON off the member's body (`parsePeerSnapshot`); the readers check its kind.
+  const progress = memberPaneProgress(fields.paneProgress as JsonValue | undefined);
+  if (progress !== undefined) out.paneProgress = progress;
+  // SAFETY: as above.
+  const listed = memberPorts(fields.ports as JsonValue | undefined, linkHost);
+  if (listed !== undefined) out.ports = listed;
+  // SAFETY: as above.
+  const bell = memberBellAt(fields.lastBellAt as JsonValue | undefined);
+  if (bell !== undefined) out.lastBellAt = bell;
+  // SAFETY: as above.
+  const copy = memberClipboard(fields.clipboard as JsonValue | undefined);
+  if (copy !== undefined) out.clipboard = copy;
+  return out;
+}
+
+/**
+ * A member's status record, read again field by field. The type says `ProgramStatus`, but the bytes came
+ * from another machine, so every field is checked for its kind before the one rule cleans it; anything
+ * else reads as absent, which is what an older member sends.
+ */
+function memberProgramStatus(value: ProgramStatus | undefined): ProgramStatus | undefined {
+  if (value === undefined || value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const { state, kind, msg, progress, app, title } = value;
+  if (typeof state !== "string") return undefined;
+  const raw: MutableRawProgramStatus = { state };
+  if (typeof kind === "string") raw.kind = kind;
+  if (typeof msg === "string") raw.msg = msg;
+  if (typeof progress === "number") raw.progress = progress;
+  if (typeof app === "string") raw.app = app;
+  if (typeof title === "string") raw.title = title;
+  return cleanProgramStatus(raw);
+}
+
+/**
+ * A member's suggested prompts, read again entry by entry. The type says `Suggestion[]`, but the bytes came
+ * from another machine, so only an array counts, and an entry needs an object with a known `source` and a
+ * string `text` before the one rule cleans it (bridge/suggestions.ts); anything else reads as absent, which
+ * is what an older member sends.
+ */
+function memberSuggestions(value: readonly Suggestion[] | undefined): Suggestion[] {
+  if (!Array.isArray(value)) return [];
+  const claims: Suggestion[] = [];
+  // SAFETY: the type is only the wire's claim; each entry is checked below for an object with a string
+  // `text` and a known `source` before it is used, and a null entry is skipped.
+  for (const entry of value as readonly (Suggestion | null)[]) {
+    if (entry === null || typeof entry !== "object") continue;
+    const { text, source } = entry;
+    if (typeof text !== "string" || typeof source !== "string" || !isSuggestionSource(source)) continue;
+    claims.push({ text, source });
+  }
+  return cleanSuggestions(claims);
+}
+
+/** A member's record while {@link memberProgramStatus} reads it. */
+type MutableRawProgramStatus = { -readonly [K in keyof RawProgramStatus]: RawProgramStatus[K] };
 
 function untagWorkspace(w: WorkspaceView): WorkspaceView {
   const { host: _ignored, ...rest } = w;

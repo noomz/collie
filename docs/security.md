@@ -27,7 +27,7 @@ phone first, in the home screen app, because that app keeps its own storage, sep
 Then run `collie pair` on the host. The steps are in
 [Put Collie on your phone and pair it](five-minute-install.md#put-collie-on-your-phone-and-pair-it).
 
-In Collie, go to **Settings** → **System** → **Paired devices**, and enter the code with a label
+In Collie, go to **Settings** → **Devices and machines** → **Paired devices**, and enter the code with a label
 for the device. On a desktop, you can instead scan or open the QR code printed by the command,
 which opens that screen in a browser tab with the code already filled in. On a phone, type the
 code in the home screen app, because the camera opens the QR code in a browser tab.
@@ -46,16 +46,18 @@ The two device gates answer different questions, and you can run either, both, o
 Pairing requires no extra infrastructure. It fits a direct `tailscale serve` setup where no proxy
 exists to inject headers.
 
-Pairing gates every `/api` route, reads included. Only two routes stay open: `/api/health`, which
-a monitor or a load balancer asks, and `/api/pair`, which a device needs before it holds a token.
+Pairing gates every `/api` route, reads included. Only three routes stay open: `/api/health`, which
+a monitor or a load balancer asks, `/api/pair`, which a device needs before it holds a token, and
+`/api/pair/request`, which a device uses to [pair with a phone](#pair-with-a-phone).
 `/api/health` answers the build, the crew mode and three counts of the last seven days (how often the
 input box read as free, how often it could not be read, and how often a person sent by hand past a
 screen Collie could not read). The counts name no pane, no text and no person.
 
 The device header gates writes and two reads: the [Files view](changes.md#files), which can show
 every file under a workspace's folder, and the New page's
-[Browse](configure.md#favourite-and-recent-folders), which lists folder names under home
-([ADR 0086](../.adr/0086-reads-need-the-pairing-token.md)).
+[Browse and Folder field completion](configure.md#favourite-and-recent-folders), which list folder names under home
+([ADR 0086](../.adr/0086-reads-need-the-pairing-token.md)). The [Changes view](changes.md#who-may-use-it)
+asks the same right when it reads your home folder or above it.
 
 ```bash
 bin/collie devices list             # what holds a credential, and when each was last seen
@@ -77,17 +79,115 @@ that, the bridge refuses more than ten pairing attempts per source address per m
 `X-Forwarded-For` entry, the one the front door adds. From any other peer, that header is ignored. The
 counters live in memory and reset when the bridge restarts.
 
+### An agent does not pair a device
+
+`collie pair` refuses in a pane where an agent works. A paired device can read and drive every
+session, approve a trick and answer an ask. An agent that pairs one for itself skips every tap
+Collie asks of you. So the command asks the running bridge whether its pane runs an agent, a check
+like the one `collie trick on` makes, and refuses there. `collie pair --json` refuses too. Run it in a
+shell pane or a terminal of your own. With no bridge running, or a bridge that does not know the
+pane, it does not refuse. The check is a speed bump, not a wall
+([What a program running as you can still do](#what-a-program-running-as-you-can-still-do)).
+
+Two rules use this check. `collie trick on`, `collie trick auto <id> on`, `collie tricks on`,
+`collie asks on`, `collie asks clear --spoken`, `collie asks state here|quiet|away` and every
+`collie token` verb run in a multiplexer pane only when the running bridge says the pane is a shell.
+They refuse when no bridge answers, too. `collie pair` and `collie door on` refuse only when the
+bridge says an agent works in the pane, and run when it cannot tell. A process with no pane markers
+is never refused by either rule. `pair` and `door on` keep the second rule on purpose. The bridge can
+tell only about panes of the multiplexer it watches. A pane of another multiplexer, or of another
+tmux server or Herdr socket, always reads as "cannot tell", also while Collie runs. With the first
+rule, a person who works in such a pane could not pair a phone from inside it, and starting Collie
+would not help.
+
+Each pairing writes one `pair` line to the audit log. The line names the device's label, the route
+the claim came by, and the pane that made the code. The route is an address class: `loopback`,
+`tailnet`, `lan` or `internet`, never the address. Behind a front door on the same machine, such as
+`tailscale serve`, `forwardedFrom` gives the class of the address that door passed on. A local
+program can write that header itself, so `route` is the fact and `forwardedFrom` is a claim. The
+pane is `mintSession` and `mintPane`, or `not placed` when `collie pair` ran outside a pane or no
+bridge placed it. `collie pair` writes that pane into the pending code's file, and any program
+that runs as you can write that file too, so the pane is a hint, not proof. The label is the
+device's only id: `collie devices revoke` takes it. A refused `collie pair` writes a `pair-refused`
+line with the reason `agent-pane`. The log never holds the code or the token.
+
+```json
+{"ts":"2026-11-11T09:30:00.000Z","action":"pair","device":"pixel","detail":{"label":"pixel","route":"loopback","forwardedFrom":"tailnet","mintSession":"main","mintPane":"w1:p3"}}
+```
+
+### Pair with a phone
+
+A browser that is not paired can also ask a paired phone to let it in, with no terminal. In the
+browser, tap **Pair with your phone**. It shows a QR code, a 6-character code and a countdown of two
+minutes. Scan the QR code with the paired phone. The phone opens **Pair a device** in Collie, which
+shows the browser and system that ask (for example `Chrome on Linux`) and the network they ask from.
+Then it shows three codes, under the line **Only if you started this on a screen in front of you.** Tap the one the other screen shows. The phone also names the new device;
+the name follows the rules of `collie pair`, and a name in use gets a number.
+
+There is no plain Yes. A link alone can come from anyone who can reach Collie, so the right code is
+the proof that you see the other screen. A wrong tap ends the request for good, and so does **Not my
+device**. On the right tap, Collie pairs the browser and hands it its token once. The browser stores
+it as the code form does and reloads. The new device ends when the phone that let it in ends: a phone
+paired with `--expires` passes on its own end date, and the phone says so before the tap. A phone with
+no expiry gives a device with no expiry, as `collie pair` does without `--expires`.
+
+The network line states only what the bridge can see. Behind a front door on the same machine, such
+as `tailscale serve`, every request reaches the bridge from this computer, so the phone says **Asks
+through a front door on this computer**. The address class the door passed on is shown as the door's
+word, which Collie cannot check. A request from an internet address, or one the bridge cannot place,
+adds a warning line.
+
+The code proves that someone sees the other screen. It does not prove who that someone is. A
+stranger who can reach Collie can start a request, send you the link and read you the code over a
+call or a chat. The phone cannot tell that apart from your own laptop. Tap a code only for a request
+you started yourself, on a screen in front of you. If you did not start it, tap **Not my device**.
+
+The rules the bridge keeps:
+
+- Only a paired device with full access can answer: its own token, and when `COLLIE_DEVICE_HEADER`
+  is set, a name on the allowlist too. The CLI's [local read credential](#the-clis-own-reads), a
+  browser that is not paired and a crew forward are refused.
+- With no paired device, the request is refused, and the browser says to run `collie pair`.
+- At most three requests are open at once, and one source address can ask six times in ten minutes.
+  An IPv6 source counts by its /64, since one host commonly holds a whole /64. Every try counts,
+  one with no paired device too. The bridge makes at most 30 requests in ten minutes from all sources
+  together: five sources at their own cap. Past that, the answer is `429` with `Retry-After`.
+- One source has one open request. A new one replaces the old, and **Cancel** ends it on the
+  bridge.
+- The browser polls and cancels with a secret that only it holds, sent in a header. A wrong secret
+  reads the same as an unknown request.
+- Requests live in memory. A bridge restart drops them, and the browser shows a new code. A token
+  the browser did not collect in time is revoked. A restart between the tap and the collect leaves
+  a listed device that nobody holds. Remove it in the device list.
+- A crew member serves no browser door, so it answers `404`.
+
+Each step writes one line to the audit log: `pair-request` with the route, `pair-approve` with the
+approving device, the new label and both routes, and `pair-request-refused` with the reason
+`wrong-code`, `refused`, `expired`, `cancelled`, `replaced` or `rate`. A run of `rate` refusals
+writes one line: per burst for one source, per ten minutes for the global caps. The log never holds a code, a request id, the secret or
+the token.
+
 ### The CLI's own reads
 
 At each start the bridge writes a new random secret to `local-secret` in its state folder.
-`collie doctor` and `collie crew update` send it to read their own bridge on the same machine.
-The file is owner-only, so only your account can read it, and a clean stop deletes it. The
-bridge takes it for reads only, never for a write or the Files view, and never from another machine.
-It accepts the secret from loopback only, and never on a request that carries a proxy's header such
+`collie doctor`, `collie status`, `collie sessions`, `collie trick list` and `collie crew update`
+send it to read their own bridge on the same machine. The file is owner-only, so only your account
+can read it, and a clean stop deletes it.
+
+This local key reads no screen and no message. It reaches five reads: the snapshot, the tricks list,
+the telemetry switch, the update check and the config. The snapshot gives it pane ids, agents,
+states and space names, with no title, ask or held send. The tricks list gives each trick's state
+and last error, with no output. Every other route refuses it with `403`, a member's pane too.
+
+> **Note.** A script that read panes with `local-secret` now needs a paired device's token. Pair
+> once with `collie pair`, then send that token as `COLLIE_TOKEN`.
+
+The bridge never takes the key for a write or the Files view, and never from another machine.
+It accepts the key from loopback only, and never on a request that carries a proxy's header such
 as `X-Forwarded-For`. A crew member that binds `COLLIE_HOST` to its tailnet address has nothing on
 loopback, so there the bridge also accepts it from this machine's own addresses. A plain TCP relay
-on the same machine, such as `socat` or `ssh -L`, can still pass the secret on. The file is what
-keeps the secret yours, so keep the state folder owner-only.
+on the same machine, such as `socat` or `ssh -L`, can still pass the key on. The file is what
+keeps the key yours, so keep the state folder owner-only.
 
 ### Give a device an expiry
 
@@ -110,7 +210,7 @@ the expired entry and revokes its old token, and the audit log records the revok
 device still uses, with a token that has not expired, is refused. A crew deputy's standby door
 refuses an expired token too.
 
-On a host running multiple instances, prefix commands with `COLLIE_INSTANCE=<name>` and open that
+On a host running multiple instances, add `--instance collie-<name>` to commands (or prefix them with `COLLIE_INSTANCE=<name>`) and open that
 specific instance URL on the phone
 ([Multiple Collie instances on one host](deployment.md#multiple-collie-instances-on-one-host)).
 
@@ -141,10 +241,12 @@ bridge is out of reach. Every item below has a size bound and a lifetime.
 | Pairing token | localStorage | until unpair, revoke or expiry | deleted |
 | Settings: theme, language, pins | localStorage | until you change them | kept |
 | Unsent drafts | localStorage | 48 hours | deleted |
+| A theme you are trying | sessionStorage | until Keep, Back or the tab closes | kept |
 | Push endpoint | localStorage | until it changes | deleted |
 | App shell | Cache Storage | until the next build | kept |
 | Fonts and push titles | Cache Storage | until replaced | deleted |
 | Whistle speech model and engine files (only if you chose to copy them) | Cache Storage | until you remove them | deleted |
+| Math engine files this device used (only with an engine chosen) | Cache Storage | until the next build | deleted |
 | Herd and pane text, as last seen | IndexedDB `collie-store` | 24 hours | deleted |
 | Newest Chat turns of each pane | IndexedDB `collie-store` | 1 day, or the "Keep chat on this phone" setting | deleted |
 
@@ -174,6 +276,14 @@ Key security boundaries and risks:
   ([above](#pair-a-device--the-write-credential)), so revoke a lost phone at once. The built-in
   idle lock merely blanks an unattended screen and provides no actual security boundary
   ([ADR 0007](../.adr/0007-the-idle-lock-is-a-pause-not-a-gate.md)).
+- **Every machine of a crew is trusted in full.** A [crew](crew.md) is for machines that are all
+  yours. The lead drives the terminals of every member, so whoever controls the lead controls every
+  machine of the crew. A member drives only its own terminals, but its agents can send WalkyTalky
+  messages to agent sessions on your other machines, and an agent that acts on such a message acts
+  with your rights there ([WalkyTalky](#walkytalky)). So treat a crew machine that was taken over as
+  a crew that was taken over. Join only a machine that you would give a shell on the others. When you
+  lose one, run `collie crew remove <member>` and then `collie crew rotate` on the lead, and change
+  the keys that agents on the other machines can read.
 - **All local system users can reach the port.** Standard terminal multiplexer sockets (`tmux`,
   `zellij`, `herdr`) use filesystem permissions to restrict access to other local users. Collie
   listens on a local TCP port, which exposes it to every local UID. Reads need the pairing token,
@@ -190,7 +300,7 @@ Key security boundaries and risks:
 - **The Files view reads files off your disk.** It shows any file under a workspace's folder, except
   a `.git` folder, Collie's own state and config folders, and files named like a Collie state
   secret. So it asks for an authorised device, like a write
-  ([ADR 0083](../.adr/0083-the-files-view-reads-the-changes-root.md)).
+  ([ADR 0150](../.adr/0150-files-and-changes-read-under-a-root-the-bridge-picks.md)).
 - **The New page's Browse lists folder names under your home.** Names only, with the Files view's
   limits: no dot-folders unless typed, no `.git`, no Collie state or config folder, no link out of
   home, at most 200 rows. It needs an authorised device too
@@ -198,7 +308,7 @@ Key security boundaries and risks:
 - **Every paired device can read files under the workspace's folder.** That includes `.env`
   files. Pair only the devices you trust with the shell itself.
 - **Credential files under a workspace's folder are readable.** A workspace opened in `~/.claude`,
-  `~/.codex`, `~/.config/gh` or `~/.ssh` shows what is there. So does the `.env` of a second Collie
+  `~/.codex`, `~/.config/gh` or `~/.ssh` shows what is there. So does the `.env` of a second instance
   whose config folder sits under the workspace. A hard link inside the folder to a file outside it is
   not caught either.
 - **A paired device can add launchers.** With the default `[phone] adds = true` on the lead, a phone
@@ -211,7 +321,7 @@ Key security boundaries and risks:
   sends to it directly. The lead already holds the pairing, so this adds no power over what a paired
   phone can do in a shell
   ([Your own launchers](configure.md#launchers-added-from-a-phone),
-  [ADR 0094](../.adr/0094-launchers-added-from-a-phone.md)).
+  [ADR 0145](../.adr/0145-a-start-names-what-to-run-and-a-retry-lands-on-its-receipt.md)).
 - **A paired device can run a one-off command.** With the default `[phone] run = true`, a phone may
   type a line it wrote into a fresh shell on a machine. This adds no power, because a paired phone can
   already open a shell and type into it. The line follows the free-line character rule, and the bridge
@@ -223,12 +333,20 @@ Key security boundaries and risks:
   list as it is, because running a line again needs a paired device. Set `run = false` to remove the
   shortcut
   ([One-off commands](configure.md#one-off-commands-and-their-history),
-  [ADR 0095](../.adr/0095-one-off-commands-and-their-history.md)).
+  [ADR 0145](../.adr/0145-a-start-names-what-to-run-and-a-retry-lands-on-its-receipt.md)).
 - **Each machine keeps the shell lines you send through Collie.** Sent keeps a line you send to a
   shell pane, and each one-off command, in `sent.jsonl` in the state folder (mode 0600). A paired
   device can read it, as it can read the panes. Some secrets are still kept
   ([Sent: the shell lines you sent](#sent-the-shell-lines-you-sent)).
-- **A single instance exposes all Herdr sessions.** By default, one Collie process fronts every
+- **A phone whose reply box sits below its screen reports the screen heights.** The phone sends one
+  record of whole numbers (the heights of the screen and of the box, whether the app is installed,
+  whether the keyboard is open) and three words (what woke the check, what the height fix did, the
+  kind of session). It sends no text, no session name, no pane id and no address, at most one record
+  a minute and twenty in a page's life. The bridge keeps each record, with the time, its version and
+  the device's name, in `diag-composer.jsonl` in the state folder (mode 0600), the newest 500 lines
+  or 256 KB. Nothing leaves the machine, and a paired device can send it, as it can read the panes.
+  Delete the file to forget the records.
+- **A single instance exposes all Herdr sessions.** By default, one instance fronts every
   Herdr session discovered under Herdr's configuration root, including sandbox sessions
   ([Multi-session](configure.md#multi-session)).
 - **Writes are recorded to `<state-dir>/audit.log`**, which is `~/.local/state/collie/audit.log`
@@ -269,6 +387,7 @@ Key security boundaries and risks:
 | `COLLIE_DEVICE_ALLOWLIST` | Comma-separated device ids allowed to write; every other device stays read-only ([`docs/deployment.md`](deployment.md)). |
 | `COLLIE_REDACT=off` | Turns off the secret mask on pane text, diffs and file text ([below](#what-leaves-the-machine-is-masked)). On by default. |
 | `COLLIE_SENT=off` | Keeps no record of the shell lines you send ([below](#sent-the-shell-lines-you-sent)). On by default. |
+| `COLLIE_PROJECT_FILES=0` | Reads no repository's `collie.toml` and serves no project picture ([A project's own picture](configure.md#a-projects-own-picture)). On by default. |
 
 > 🚫 **Never use `tailscale funnel` with Collie.** Funnel routes traffic to the public internet,
 > whereas `tailscale serve` restricts access to your private tailnet. There is no supported use case
@@ -276,6 +395,111 @@ Key security boundaries and risks:
 
 Restrict access further with Tailscale ACLs and `COLLIE_TRUSTED_USER`. Provided as-is, without
 warranty.
+
+## What a program running as you can still do
+
+A person's tap guards pairing, a trick's switch and an ask's answer. A program that runs under
+your own user account can still get a write credential, or skip the tap. The list below states
+facts. It is not a list of fixes. The state folder is `~/.local/state/collie` unless
+`COLLIE_STATE_DIR` moves it, and the config folder holds the instance's `.env`.
+
+| File or door | What it gives a program that runs as you |
+| --- | --- |
+| `paired-devices.json` in the state folder | It holds hashes, not tokens, so a read gives nothing to spend. A program that adds its own entry, with the hash of a token it made up, has a paired device. The bridge reads the file on each request, so no restart is needed. |
+| `pairing-pending.json` in the state folder | A program that writes the hash of a code it chose can claim that code at `POST /api/pair`. It never runs `collie pair`, so the agent check never runs, and the audit line names whatever pane the file names, or `not placed`. |
+| A pairing code on screen | `collie pair` prints its code in a pane. A program that reads that pane through the multiplexer can claim the code before your phone does. The phone then hears that no code waits, and the audit log shows a pairing you did not make. |
+| `POST /api/pair/request` on loopback | A program can ask for a pairing request, show its code in a pane and send the front door's header to choose the network line the phone shows. It still needs a person to tap the right code on a paired device. |
+| `POST /api/pair` on loopback | It needs a live code. Its `Origin` rule stops a web page, not a local program: a local program writes its own `Origin` and `Host` headers, and a request with no `Origin` is taken from a loopback host name. |
+| `client-tokens.json` in the state folder | It holds hashes of the client tokens, not the tokens. A program that adds its own entry, with the hash of a secret it made up, has a client token of any level; a program that sets `off` to `false` turns client tokens back on. The bridge reads the file on each request. A token a program finds in another client's config file works at that token's level ([Client tokens](tokens.md)). |
+| `local-secret` in the state folder | The CLI's read credential, on the bridge of the same machine. It reads pane ids, agents, states and space names, the tricks list, each crew member's update verdict, and whether a durable session is loaded. It reads no screen and no message, never writes, and never opens the Files view. |
+| `door/sock` in the state folder | The local door, on Linux, after `collie door on`. Its owner-only file mode and the kernel's user id check are its only credential: it asks for no token. It gives a paired device's reads and writes on its list: screens, the Chat view, sends, keys and answers to a dialog, a permission included. A process in a pane where an agent works is refused; one started outside that pane is not ([The local door](#the-local-door)). |
+| `walky/sock` in the state folder | The WalkyTalky socket. Its owner-only file mode is its only credential: it asks for no token. It gives the body of every WalkyTalky message on this bridge, from every session: the newest fifty, or any one by its id. It also gives the list of panes a message can go to. |
+| The profile of a paired browser | The browser keeps its token in local storage. A program that reads the profile files gets a full device token. A program that drives the browser, for example through a debugging port, taps as you. |
+| `tricks/switches.json` in the state folder, and `tricks/.collie-approved/` in the config folder | A program that writes an approved copy and its hash into the switch file switches a trick on, with take changes without asking too. No tap is asked. |
+| A trick folder in the config folder, its `rules.md` included | A program can write a trick folder, or edit the files of one that is on, an agent view's instructions included. An agent cannot propose instructions through `collie trick propose`, but that refusal is for an agent that follows the rules. A trick with instructions never takes a change without asking, so the edit waits as a new version, and the version card that shows the change is the only gate. |
+| `.collie-origin.json` in a trick folder | It is outside the code hash. A program that edits it changes where Settings says the trick came from. |
+| `.env` and `config.toml` in the config folder | A program can loosen a setting, such as `COLLIE_ALLOW_ANY_HOST=1` or `free_text = true` for the launchers a phone adds, then restart the user service. |
+| `standby-devices.json` on a crew deputy | A program on the deputy can add the hash of its own token. While the standby door is armed, that token can confirm a takeover, and the takeover adds it to the deputy's own paired devices. |
+| `asks/asks.json` in the state folder | A program can rewrite an open ask: its words, its options, or the code on a group of cards. The digest that ties a group's cards together is a plain hash, not a key, so it can write a matching digest too. A paired device's token can answer any open card, a trick proposal included. |
+| `tricks/.collie-proposed/` in the config folder, and `tricks/proposals.json` in the state folder | A program can swap a stored proposal's files. The tap installs only bytes whose hash is the card's, so a swap alone installs nothing. A program that also rewrites the card in `asks/asks.json` shows you other code, and your yes installs it. |
+| `collie asks state quiet\|away` and `collie asks clear --spoken` from a pane | The check that refuses them in an agent's pane reads the pane's own markers (`person_only`). It is a speed bump, not a guard: an agent that runs them without its markers sets the crew state to quiet or away, so every agent reads the line "Crew state: away." on the result of its ask, and `--spoken` clears the cards you answered in the session. Asks then shows "Set from a terminal at" and the time. |
+| `trick-views/views/*.json` in the state folder | One file per trick and session: the person's switch for an agent view, the screen the agent drew and the lines a tap typed. A program can switch a view on without a tap, or write a screen, whose buttons then send their words as the person's message to that agent. |
+| `asks/state.json` in the state folder | A program can write the crew state, with any name as the setter. Every crew member and its agents read the state, the setter's name (`by`) and how many sessions the last tell reached (`told`) with `collie asks state --json`. |
+| `crew-trust.json` in the state folder | It holds this machine's crew key and the crew secret. A program that reads it can speak to the crew as this machine. |
+| The multiplexer's socket | A program can type into any pane without Collie at all, a yes on an agent's permission prompt included. |
+| `audit.log` in the state folder | A program can change or delete lines. The log tells the truth only while nobody has changed it. |
+| Collie's own files: the binary, the checkout and the user service unit | A program that changes them changes what runs as Collie. |
+
+Collie's taps protect against a remote party and against an agent that follows the rules. They do
+not sandbox a program that runs as you.
+
+## The local door
+
+The local door is a Unix socket, `door/sock` in the state folder, for programs that run as you: a
+terminal client, for example. It is on Linux only, and off until you run `collie door on` in a shell
+pane or a terminal; `collie door off` closes it, with no restart. `collie door on` is refused in a pane
+where an agent works. `COLLIE_DOOR=off` in the instance's `.env` locks it shut. [The local
+door](local-door.md) is the page for a client author. What it stops, and what it does not:
+
+- **Another user on the machine** cannot connect. The socket is `0600` in a `0700` folder, and Collie
+  closes a connection whose user id, read from the kernel, is not its own. root can.
+- **An agent in its own pane** is refused, on every request, reads too, with a `door-refused` line in
+  the audit log. Collie walks up from the caller through its parent processes. It refuses the caller
+  when one sign puts it in a pane where an agent works: the pane markers in the environment of a process
+  of the chain, a process of the chain that the agent's Collie hooks named, a process of the chain in
+  the pane's foreground (Herdr and the Herdr core), or the markers that the caller sends itself. The
+  caller's own markers can only refuse. A child that cleans its environment is still placed.
+- **Under the systemd service, Collie sees less.** The service runs Collie with a private `/tmp`. That
+  gives Collie its own user namespace (a separate view of user ids), and there Collie cannot read the
+  environment or the program file of your other processes. It still reads their parent and their name.
+  What the check catches for a program that an agent started in its pane:
+
+  | Multiplexer and agent | Collie started by hand | Collie as the systemd service |
+  |---|---|---|
+  | Herdr or the Herdr core, agent with Collie's hooks | Yes | Yes |
+  | Herdr or the Herdr core, agent with no hooks | Yes | Yes, while Herdr answers the foreground read |
+  | tmux, zellij, tern, rex, agent with Collie's hooks | Yes | Yes |
+  | tmux, zellij, tern, rex, agent with no hooks | Yes | **No**, unless the program sends its markers |
+  | tuios, or a durable agent | No | No |
+
+  On Herdr with no hooks, Collie reuses a foreground reading for up to 30 seconds for a read, so a read
+  from the pane of an agent that started in those 30 seconds can pass. A write needs a reading at most 3
+  seconds old.
+  Collie's hooks are `collie hooks install claude` or `collie hooks install codex`. On tmux, zellij,
+  tern and rex under the service, an agent with no Collie hooks is not caught: put the hooks in, or
+  start Collie by hand if that matters to you.
+- **A process that an agent starts outside its pane is not refused.** A process that detached with a
+  clean environment, a `systemd-run --user` unit, a cron job, or keys that an agent types into a shell
+  pane through the multiplexer: none of them runs below the agent's pane. The audit line names its
+  process id and the name it gave. The check stops an accident, not an attacker. Your user account is
+  the boundary.
+- **The check knows the panes of this instance only.** An agent in a pane of another Collie instance on
+  the same machine, such as an instance on another multiplexer, looks like a terminal outside the
+  multiplexer and may read. On tuios, whose processes carry no pane markers, the check places nobody.
+- **Writes are local.** A write through the door reaches this instance's own panes only; one that names a
+  crew member is refused. A member would see only the lead's call and could not name your program.
+- **A parent of your own user whose process status Collie cannot read** makes Collie unsure who started
+  the caller: reads pass, writes are refused. Your user's service manager, which runs above Collie too,
+  does not count. A parent of another user, such as the system's `sshd`, ends the check, so a program you
+  start over ssh works.
+- **A connection belongs to the process that opened it.** A process that inherits it from its parent is
+  seen as that parent.
+- **A container or sandbox that mounts the state folder** can reach the socket. A container whose
+  process ids Collie cannot see is refused; one that shares the machine's process ids looks like a
+  terminal outside the multiplexer and is allowed. A sandbox meant to keep an agent away from Collie
+  must not mount the state folder.
+- **A permission can be answered by a program.** Collie cannot tell a person from a program at the
+  socket, and an agent that goes around the pane check can answer its own permission. The tap that a
+  permission needs holds only as far as you trust every program that runs as you. The audit line says
+  `"via": "door"` and names the caller's program file (`exe`). Under the systemd service Collie cannot
+  read that file; the line then names `argv0`, the name the program gives itself. `expected_prompt` guards against a screen that
+  changed, not against a program: a program can read the screen first.
+- **A process that takes the socket before Collie starts** makes Collie refuse to open the door, with a
+  log line. A client cannot tell that process from Collie; the door's health read gives the bridge's
+  process id, which a client can compare with the service's main process.
+- **The door gives no more power than you have.** A program that runs as you can already type into any
+  pane through the multiplexer's socket. The door adds a request id, a receipt and an audit line to
+  what it does.
 
 ## Durable agents
 
@@ -327,15 +551,9 @@ entirely.
 - **Setup from Settings is an exception to "setup is a CLI act".** Providers that store a credential
   or name a command stay in the terminal. Whistle does none of these. A stolen write token can
   already type into terminals and start an update, so the setup tap gives it nothing new.
-- **Switching to Codex from Settings is the other exception.** A write device may switch the host
-  between Whistle, Codex and Off, and nothing else. Codex needs the full consent, the same words
-  `collie stt setup` prints, and a tap on **I accept**; the bridge then runs the CLI's own probe. A
-  stolen write token could point the host's speech at the operator's signed-in ChatGPT account. It
-  cannot add a key or a command, or replace one. The token can already type `codex` into a
-  terminal. [ADR 0097](../.adr/0097-codex-speech-can-be-chosen-from-settings.md) weighs this.
-  A switch from Settings also writes the paired device's name, as given at pairing, and the time into
-  `stt.json`, so **Host speech** can say who changed it last. No token and no address is written.
-  A run of `collie stt setup` drops that line.
+- **Settings switches between Whistle and Off, and nothing else.** A switch from Settings writes the
+  paired device's name, as given at pairing, and the time into `stt.json`, so **Host speech** can say
+  who changed it last. No token and no address is written. A run of `collie stt setup` drops that line.
 - **Paired devices can read what the host's speech settings name, by name only.** That is the
   command's name, a model file's name and a speech service's host name, never a path, an argument,
   a key or a URL path.
@@ -343,10 +561,10 @@ entirely.
 Why it is built this way: [ADR 0096](../.adr/0096-speech-can-stay-on-the-phone.md). The setup steps
 are in [Voice input and Web Push](voice-and-push.md#whistle-speech-to-text-on-your-phone-or-your-host).
 
-## Walky talky
+## WalkyTalky
 
-Walky talky carries messages between agent sessions, so this section says what a message proves and
-what it does not. The commands are in [Walky talky](walky-talky.md).
+WalkyTalky carries messages between agent sessions, so this section says what a message proves and
+what it does not. The commands are in [WalkyTalky](walky-talky.md).
 
 ```sh
 # in .env, then run `collie restart`
@@ -386,7 +604,24 @@ That line makes this machine refuse every message for its panes. The CLI on the 
 > way between machines and tells the receiver which machine sent it. It does not protect you from a
 > program on the same machine that lies about itself.
 
-Walky talky adds no outbound call. A message to another machine rides the crew link that already
+The community theme list is another outbound call, and it also happens only on a tap: **Refresh** in
+the **Browse community themes** sheet of the **Theme** card. The bridge makes one anonymous HTTPS
+`GET`, with the user-agent `Collie/<version>` and nothing about you:
+
+```text
+https://colliepwa.dev/themes/registry.json
+```
+
+The address is fixed in the bridge. The one exception is `COLLIE_THEME_REGISTRY_URL`, for a test
+against a staged copy of the site ([Configure](configure.md#the-community-theme-list)). The bridge
+follows a redirect only on the address's own site, refuses a file that is not typed as JSON, over 1 MB or with more than 500 themes,
+and keeps a theme only when Collie's own theme parser accepts it. It keeps the list in the `themes` folder of its state folder.
+The phone checks every theme again before it draws one, and the page itself never calls colliepwa.dev.
+The refresh needs a write device, runs on the lead only, allows one fetch at a time and is audited.
+A refresh within a minute of a good fetch answers that copy and fetches nothing. A copy older than a
+week is not listed, so the next tap fetches again.
+
+WalkyTalky adds no outbound call. A message to another machine rides the crew link that already
 exists, and no model, cloud service or third party sees it.
 
 ## What leaves the machine is masked
@@ -421,7 +656,7 @@ Some ordinary text is masked too, for example a line of prose or YAML that reads
 What you type and send is never masked, and the audit trail keeps its own rules
 (`COLLIE_AUDIT_CONTENT`).
 
-The switch lives on the bridge only, as `COLLIE_REDACT`. Settings → System shows it read-only, as
+The switch lives on the bridge only, as `COLLIE_REDACT`. Settings → Devices and machines → Connection shows it read-only, as
 "Secret masking". The phone has no switch on purpose: a switch on the phone would let any paired
 phone, or a stolen one, turn the mask off. To read a masked value, read it on the machine. The first
 time a pane shows masked text, a short line on the phone says so, once per device. If you paste
@@ -439,10 +674,77 @@ member runs 1.18.0.
 If the lead cannot read a member's answer to mask it, it does not pass the answer on. The phone then
 shows that read as failed, as it does for a member it cannot reach.
 
-A push notification also names a pane only by the name you gave it: the pane's label, Claude's
-`/rename` name, or a one-pane tab's name. It never uses the title a program in the pane set, because
-any program can set that title, and a title can hold a path, a command or a secret. A pane with no
-such name is called by its harness, for example `claude`.
+A push notification names a pane by its session name, in this order: the pane's label in Collie, a
+name you set in the harness (Claude Code's `/rename`, pi's `/name`), a one-pane tab's name, or the
+title the agent gave its session in its own log. A name a person set always comes before one the agent
+wrote. A pane with none of these is called by its harness,
+for example `claude`. A push never uses the terminal title, which any program in the pane can set
+with an escape sequence.
+
+The agent's own title is text the agent wrote, so it can hold a path, a command or a secret. Collie
+strips control and direction characters from it and cuts it to 80 characters. With `COLLIE_REDACT`
+on, Collie masks it in the app and in the push, as it masks the terminal title. With the mask off, a
+push can show that title on your lock screen and send it through the browser's push service.
+
+A push for a pane that waits on you also carries the agent's words for the call it stopped on, read
+from its session log: the command it wants to run and its description, or the question it asked and
+its options. This is on by default. Collie turns line breaks into spaces, strips control and direction
+characters, and masks secrets before it cuts the words to one line of 60 characters and one of 120:
+the value after a key, token, secret, password or auth flag or variable, an `Authorization` or
+`Cookie` header, the user and password of a URL, and a long random string. This mask runs also with
+`COLLIE_REDACT` off; with it on, the push is masked again as every push is. The words change only the
+title and the body; the picture, the tap and the slot of the push stay the same. They are never
+written to a log line, the event bus, a receipt, the audit log or a trouble report. A path or a command
+line still reaches your lock screen and the browser's push service. Switch off **Show what the agent
+needs** in Settings → Notifications to keep them off, or set `COLLIE_PUSH_WORDS=off` (`push_words =
+false`) for the whole machine; off in the config wins over the switch. A crew member's panes always
+get the plain push.
+
+Collie keeps the last names of up to 512 sessions in `session-titles.json` in its state folder, with
+owner-only access, so a name stays after a restart. With `COLLIE_REDACT` on, it keeps only the name you
+set there, never the agent's title.
+
+The prompt cache watch list names a pane the same way, after its workspace. Collie stores that label
+in `cache-watch.json` in its state folder and shows it in the watch list. With `COLLIE_REDACT` on,
+Collie masks the label before it stores it and again when it lists it, so a label stored with the mask
+off is masked in the list too.
+
+## What a program in a pane signals
+
+A program in a pane can ring the bell, ask for a notification, report progress, listen on a port and
+copy text, and on [Rex](rex.md#what-a-program-tells-its-terminal) Collie shows each one. Any program can
+send these, so Collie treats their text as program text:
+
+- **Notifications** are off until you turn on **Program notifications** in Settings, Notifications. A push
+  reads `Program in` and then the name you gave the session, never the title the program set. The mark
+  comes first, so a phone that cuts a long title keeps it. The program cannot remove it, so its push never
+  looks like one of Collie's own, for example a permission request. A session with an agent that Collie
+  tracks sends none: Collie's own push already covers that agent. Its words go only in the text below the title. They lose control and direction codes
+  and every secret shape before they are cut to one line, and the push is masked again as every push is. A
+  session sends at most three at once, and then one a minute. All sessions together send at most five at
+  once, and then one a minute. Only the lead's
+  own sessions can send one; a crew member's cannot.
+- **Ports** reach the phone as a port number and, when your tailnet reaches the port, a link that Collie
+  builds from this machine's tailnet name. Collie uses a name for a link only once it proved that the name
+  resolves to addresses this machine holds, so a name that points to a proxy on another machine never
+  opens another host's port. Until a name passes, ports show with no link. The address, the process and
+  its user stay on the machine. In a crew the lead keeps only a member's port number and whether the
+  member linked it. The lead builds the link itself from the host name it dials for that member, only when
+  the member's own link names that host or the lead dials its short form, and gives no link when it dials
+  an IP address. A
+  link does not open a firewall: a firewall on the machine can still block the port.
+- **Copies** stay in the bridge's memory for ten minutes, up to 256 KiB, and never reach a disk or a log.
+  The session row says only that a copy exists, with its size. Only a paired device that may write to
+  the session can fetch the text, and only by the copy's random id; a read-only device and every client
+  token are refused. The session list carries the copy mark only to a request that is positively a paired
+  device; every other caller, a program through the [local door](#the-local-door) included, gets the list
+  without it. The text is cleaned as the screen is, and masked when `COLLIE_REDACT` is on. The
+  audit line names the copy's id and size, never its text. In a crew the lead masks a member's copy
+  again. A member sends the copy mark and its port links only to a lead that says it reads them, so a lead
+  of an older version cannot pass them on to its devices.
+
+No program text of a notification or a copy goes to a console line, an event, a receipt, the audit trail,
+an install ping or a snapshot.
 
 ## Sent: the shell lines you sent
 
@@ -485,6 +787,16 @@ the line. Every line goes through the secret mask before it leaves the machine.
 
 Why it is built this way: [ADR 0107](../.adr/0107-sent-keeps-shell-lines-per-machine.md).
 
+## Pinned messages
+
+A pin is a copy of the message text. The machine that owns the pane keeps it in `<stateDir>/pins/`,
+one file for each session, mode 0600 in a folder at 0700. The file holds the whole text, tool results
+included, and every paired device can read it. `COLLIE_REDACT` masks the text that leaves the machine,
+not the file: the file keeps the copy as it was. Unpin a message to delete its copy.
+
+A rollback to an older build leaves `pins/` and `math/` in the state folder. An older build does not
+read them, so they do no harm, and you can delete both folders by hand.
+
 ## Secret files on Windows
 
 On Windows (experimental), Collie keeps its secret files private to your account, SYSTEM and
@@ -516,18 +828,65 @@ error, with the fix. A folder that Collie cannot check is a warning: `cannot con
 > It also does not cover other programs that run as your account, hard links inside the folder,
 > agent backups in `~/.claude`, or a state folder inside OneDrive or Documents.
 
+## Collie reads no login
+
+Collie never opens, reads, copies, moves or writes the login file or the token of an agent, and never
+calls a vendor's account endpoint with one. This covers `~/.claude/.credentials.json`, the macOS
+Keychain, `~/.codex/auth.json` and every other agent's login store. Using a Claude login from a
+third-party program is against Anthropic's terms, and Collie holds every vendor to the same rule
+([ADR 0191](../.adr/0191-collie-reads-no-login-token-account-windows-come-from-what-the-agent-states.md)).
+
+The usage limits beside the model come only from what the agent states on your machine: Claude Code's
+wrapped statusLine and Codex's own session files ([Usage windows](configure.md#usage-windows)). Up to
+1.31.0 Collie read the Claude login to ask Anthropic for them; that code is gone. A profile is signed in
+inside the agent's own screen, and Collie only asks the agent who is signed in
+([Profiles](configure.md#profiles)).
+
+The rule holds with no exception. Speech uses no other vendor's login either: the `codex` speech
+provider, which asked the `codex` program for a token and sent your recordings to ChatGPT with it, is
+removed. A setting that still names it leaves speech off
+([ADR 0192](../.adr/0192-speech-uses-no-other-vendors-login.md),
+[The codex provider is removed](voice-and-push.md#the-codex-provider-is-removed)).
+
 ## What leaves your machine
 
 From 1.27.0 each Collie bridge sends one small anonymous ping a day to our own analytics. It carries
 the Collie version, the operating system, how Collie was installed, and whether the bridge runs
 alone or in a crew, under a random ID made on your machine. No IP address is stored with the ping.
-When Collie shows one of its two trouble cards, the next ping also carries how often, with the name
-and version of the agent program and the multiplexer it ran on, never what was said or shown.
-Nothing else is sent: no host name, no folder, nothing you type or read. We need these numbers to
+No host name, no folder and nothing you type or read is sent. We need these numbers to
 spot regressions and slow degradations after a release, and to steer what gets built next. Up to
 1.26.x Collie sent nothing ([ADR 0129](../.adr/0129-an-anonymous-install-count-on-by-default.md)).
 
-Turning it off is one switch: Settings, System, **Telemetry**. `COLLIE_TELEMETRY=0`,
+When Collie shows one of its two trouble cards, the next ping also carries how often:
+which card, the name and version of the agent program, the multiplexer it ran on, whether the optional
+data link was on for that pane, a count and, from 1.27.4, a screen field on a dialog card. The screen field is a short hash of the dialog's key-hint
+row only, never a row with your text, never the screen or what you typed. It is absent unless that
+row is a short list of key hints, such as `enter select · esc back`.
+
+A dialog card also carries an outline field, and a send card a stage field. The outline field is a short
+hash of the dialog's structure, never of its text. Collie turns each of the card's last twelve rows into
+one fixed word for its kind: rule, option, checkbox, cursor, key hints or text. It also keeps interface
+words from one short fixed list of key names and dialog words, such as `esc`, `enter`, `yes`, `no`,
+`allow` and `cancel`, in two places only: a word that stands alone on a key-hint row (a row that is at
+least half keys and such words, such as `Esc to cancel · Tab to amend`), and an option label made of
+such words and nothing else, such as `Yes` or `No, exit`. A label such as `Yes, delete the old backups`
+keeps no word at all, and a word inside a path or a name, such as `exit` in `exit-codes.md`, never
+counts. Everything else is dropped before the hash: every other word, every number, path and sign. So
+the outline can never hold, or be a hash of, anything you or an agent wrote. The outline is not a
+secret: anyone can hash a known structure and get the same value. It is small on purpose, and it tells
+a yes or no permission from a pick list or a trust prompt. The stage field is one code from a fixed list in Collie: the reason the last failed send gave,
+such as `submit_failed` (the text went in and Enter did not follow). It is absent when that send gave
+no reason on the list. It is never text.
+
+The ping also says which agents ran on which multiplexers since the last ping, about a day, one row per
+pair, for example `claude` on `tmux`. Each row has one more fact: whether the optional data link was on
+for at least one session of that pair (`collie harness link`). A row of the trouble count above carries
+the same fact for its own pane. The names come from fixed lists in Collie, and any other name reads
+`other`. It is never how many sessions ran, and never a name, folder, title, prompt or model. The bridge
+keeps only the pairs it has seen, in its state file, and the list goes with the install ID when the count
+is off. A crew member reports its own agents and pings for itself.
+
+Turning it off is one switch: Settings, Privacy and data, **Telemetry**. `COLLIE_TELEMETRY=0`,
 `telemetry = false` in `config.toml` or `DO_NOT_TRACK=1` do the same, and so does blocking the one
 host it goes to, `ping.colliepwa.dev`, in your firewall. The first ping waits a day after the first
 start of a build that has it. The exact message is written down in the contract in the repository,
@@ -539,12 +898,42 @@ Besides the daily ping, the one unprompted outbound call is the update check: an
 tags API (`bridge/update.ts`) that compares your version to the newest tag. It carries no data about
 you or your machine, only the static user-agent `collie-update-check`.
 
+A trick's details page adds one more read, made by the bridge and never by the phone. When a trick came
+from a repository on `github.com`, the page shows its stars and the date of its last commit. The bridge
+asks GitHub's public API once per repository with an anonymous HTTPS `GET`, with the user-agent
+`collie-trick-facts` and nothing about you:
+
+```text
+https://api.github.com/repos/<owner>/<repo>
+```
+
+It reads only when a paired phone lists your tricks, never on a timer. It keeps a good answer for 6 hours
+and a failed one for an hour, in the `tricks` folder of its state folder, and makes at most 20 such reads an
+hour. It follows no redirect, gives up after 5 seconds or 64 KB, and keeps only the two numbers it shows.
+
 The Whistle model download is another outbound call. It happens only when a person taps **Download
 to host** or runs `collie stt whistle`, and it sends no data about you ([The speech engine
 (Whistle)](#the-speech-engine-whistle)).
 
-Walky talky adds no outbound call. A message to another machine rides the crew link and goes
-nowhere else ([Walky talky](#walky-talky)).
+The math engines download is another outbound call, and it also happens only on a tap: **Download
+the math engines**, or picking an engine in **Settings → Look and feel → Math** while the host has
+none. The bridge makes two anonymous HTTPS `GET`s to GitHub, with the user-agent `Collie/<version>`
+and nothing about you:
+
+```text
+https://github.com/<repo>/releases/download/v<version>/collie-<version>.manifest.json
+https://github.com/<repo>/releases/download/v<version>/collie-math-<version>.tar.gz
+```
+
+`<version>` is the version the bridge runs. `<repo>` is `AltanS/collie`, or `COLLIE_UPDATE_REPO` when you set it. The
+bridge takes the pack's size and sha256 from that release's manifest, refuses a file over 64 MiB or
+with another hash, and unpacks it itself, with no child process. It keeps the engines in the `math`
+folder of its state folder until you remove them on the same card. The routes need a write device,
+run on the lead only, allow one download at a time and are audited. A development build never
+makes the call ([ADR 0132](../.adr/0132-the-math-engines-are-a-pack-the-host-downloads.md)).
+
+WalkyTalky adds no outbound call. A message to another machine rides the crew link and goes
+nowhere else ([WalkyTalky](#walkytalky)).
 
 Report a problem adds no outbound call. After failed sends the phone can open GitHub's new-issue
 form, filled in, as a link in your own browser. You read the whole text first and submit it yourself

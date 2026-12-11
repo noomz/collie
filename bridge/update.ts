@@ -1,14 +1,20 @@
 import type { JsonValue } from "./json.ts";
 import { mkdir, rename, writeFile } from "node:fs/promises";
-import { readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "./config.ts";
 import type { Environment } from "./config-source.ts";
 import { herdrActionCommand } from "./front-door.ts";
+import { type CommandLane, instanceCommand } from "./instance-command.ts";
+import { DEFAULT_INSTANCE } from "./instance-name.ts";
 import type { ReleaseNotes, ReleaseNotesGroup } from "./release-notes.ts";
 import type { CrewMode, UpdateLinkChange, UpdateStatus } from "./types.ts";
 import type { UpdateRun } from "./update-run.ts";
 import type { LineReading, ReleaseLine } from "./update-line.ts";
+import { CONFIG_DIR_ENV, GITHUB_TOKEN_ENVS, githubHeaders, type GithubCredential } from "./outbound-env.ts";
+
+// Moved to `bridge/outbound-env.ts` (bodies unchanged); every name is still exported from here.
+export { CONFIG_DIR_ENV, childEnvOf, GITHUB_TOKEN_ENVS, githubHeaders, isGithubApiUrl, type GithubCredential } from "./outbound-env.ts";
 
 // Update-availability signal, surfaced on the (access-gated) /api/snapshot as `update`. Two
 // independent questions the running plugin can answer about itself:
@@ -535,6 +541,55 @@ export const RUNNER_ENV_KEYS = [
 /** The variable that names a rehearsal mirror. A test seam only; see the section above. */
 export const UPDATE_MIRROR_ENV = "COLLIE_UPDATE_MIRROR";
 
+/**
+ * The environment a detached runner is started with: AS the process that asked for it.
+ *
+ * The {@link RUNNER_ENV_KEYS} set in `env`, in list order, unset and empty values skipped; then the
+ * config folder the asking process RESOLVED, as {@link CONFIG_DIR_ENV}. The folder is an input and not
+ * a list entry because a shell's `collie update` resolves it by convention (Herdr's answer, the
+ * conventional folder, the legacy one) and its environment does not hold it. Without it, a member that
+ * `crew add --instance hc` made (folder `herdr.collie`, `.env` with `COLLIE_INSTANCE=hc`) handed its
+ * runner `COLLIE_INSTANCE=hc` alone, and the runner refused to read `herdr.collie-hc`, which does not
+ * exist (1.31.0, VM lab 2026-12-01). A folder path is not a credential, so it may sit on a command line.
+ * `null` hands none, which is a caller that resolved none.
+ */
+export function runnerEnvVars(a: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly configDir: string | null;
+}) {
+  const out: Record<string, string> = {};
+  for (const key of RUNNER_ENV_KEYS) {
+    const value = a.env[key];
+    if (value !== undefined && value !== "") out[key] = value;
+  }
+  const dir = a.configDir?.trim() ?? "";
+  if (dir !== "") out[CONFIG_DIR_ENV] = dir;
+  return out;
+}
+
+/**
+ * The `--setenv=` arguments that start a detached runner AS the instance that asked for it.
+ *
+ * A transient `systemd-run --user` unit starts with the user manager's environment, not the caller's,
+ * so a runner without these resolves the DEFAULT instance and restarts the wrong service (2026-10-28 on
+ * the API runner, #754 on the handoff). ONE builder for both hops, `updateStartCommand` in
+ * `bridge/update-action.ts` and `launchPlan` in `cli/update-run.ts`, so the two cannot drift again.
+ * It lives here because `cli/` imports `bridge/` and never the other way round.
+ *
+ * {@link runnerEnvVars}, one `--setenv=` each, in that order; then the raw mirror value when there is
+ * one, valid or not, so the runner takes the same mirror or refuses the same bad value. Nothing off the
+ * list ever reaches a command line every process can read out of `ps`.
+ */
+export function runnerSetenvArgs(a: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly configDir: string | null;
+  readonly mirror: string | null;
+}): string[] {
+  const args = Object.entries(runnerEnvVars(a)).map(([key, value]) => `--setenv=${key}=${value}`);
+  if (a.mirror !== null) args.push(`--setenv=${UPDATE_MIRROR_ENV}=${a.mirror}`);
+  return args;
+}
+
 /** `http://127.0.0.1` or `http://localhost`, an optional port and an optional plain path. Nothing else. */
 const LOOPBACK_MIRROR = /^http:\/\/(127\.0\.0\.1|localhost)(:[0-9]{1,5})?(\/[A-Za-z0-9._~/-]*)?$/;
 
@@ -608,16 +663,6 @@ export const mirrorValue = (env: Readonly<Record<string, string | undefined>>): 
 // with no scopes at all is enough. It is sent to `api.github.com` alone — a release asset lives on
 // github.com, which counts nothing, and redirects to a storage host that must never see it.
 
-/** The names read for a GitHub token, in the order they win. `GH_TOKEN` and `GITHUB_TOKEN` are the
- *  two the `gh` CLI and Actions already set; the first is Collie's own, for a service's `.env`. */
-export const GITHUB_TOKEN_ENVS = ["COLLIE_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] as const;
-
-/** A token and the NAME it was read from. A message names the variable and never the value. */
-export interface GithubCredential {
-  token: string;
-  source: (typeof GITHUB_TOKEN_ENVS)[number];
-}
-
 /** The first of {@link GITHUB_TOKEN_ENVS} with a non-blank value, or null: anonymous, as before. */
 export function githubCredential(env: Environment): GithubCredential | null {
   for (const source of GITHUB_TOKEN_ENVS) {
@@ -625,25 +670,6 @@ export function githubCredential(env: Environment): GithubCredential | null {
     if (token !== undefined && token !== "") return { token, source };
   }
   return null;
-}
-
-/** Whether `url` is one the credential may go to: GitHub's API host, by exact host match. */
-export function isGithubApiUrl(url: string): boolean {
-  try {
-    return new URL(url).host === "api.github.com";
-  } catch {
-    return false;
-  }
-}
-
-/** `base`, plus the bearer header when there is a credential AND `url` is the API. */
-export function githubHeaders(
-  url: string,
-  credential: GithubCredential | null,
-  base: Record<string, string>,
-) {
-  if (credential === null || !isGithubApiUrl(url)) return base;
-  return { ...base, authorization: `Bearer ${credential.token}` };
 }
 
 /**
@@ -1091,14 +1117,18 @@ export class UpdateStateStore {
 }
 
 /**
- * The command that restarts THIS Collie, spelled for the install kind — the one place it is spelled.
+ * The command that restarts THIS Collie, spelled for the install kind.
  *
- * TWO spellings, and the split is Herdr-managed against everything else (M14/01 §5.3):
- *   • `detached-checkout` is Herdr-managed, and Herdr resolves the plugin's checkout, so its action
- *     runs from any directory where `bin/collie` would not.
- *   • Everything else — a linked clone, a binary install, an unknown layout and a PACKAGED install —
- *     takes the `collie` verb, which drives the `systemd --user` unit and works anywhere the CLI is
- *     on PATH.
+ * TWO spellings, and the split is Herdr's first instance against everything else (M14/01 §5.3):
+ *   • the FIRST instance of a `detached-checkout` is Herdr-managed, and Herdr resolves the plugin's
+ *     checkout, so its action (for the plugin `herdr.collie`) runs from any directory where
+ *     `bin/collie` would not.
+ *   • Everything else takes the `collie` verb, spelled by the one builder of a command for one
+ *     instance (`instance-command.ts`): this install's own binary unless PATH's `collie` is it, and the
+ *     instance's selector. That includes a NAMED instance of a Herdr checkout: Herdr registers one
+ *     plugin id per checkout, so an action for the plugin `herdr.collie-<name>` names a plugin that
+ *     does not exist (the VM lab, 2026-12-01), and the member `crew add --instance hc` made, whose
+ *     folder is `herdr.collie`.
  *
  * **A packaged install is not a system unit**, which is the mistake worth naming here because it is
  * the obvious guess. Our package ships NO unit file: `collie start` writes the operator's own
@@ -1109,8 +1139,9 @@ export class UpdateStateStore {
  *
  * Pure and exported: the phone renders what the host answered, so this is the only derivation.
  */
-export function restartCommandFor(kind: UpdateStatus["installKind"], instance: string | null): string {
-  return kind === "detached-checkout" ? herdrActionCommand("restart", instance) : "collie restart";
+export function restartCommandFor(kind: UpdateStatus["installKind"], lane: CommandLane, exists: (path: string) => boolean = existsSync): string {
+  if (kind === "detached-checkout" && lane.instance === DEFAULT_INSTANCE) return herdrActionCommand("restart", DEFAULT_INSTANCE);
+  return instanceCommand(lane, exists, "restart");
 }
 
 // ── The monitor ───────────────────────────────────────────────────────────────
@@ -1166,9 +1197,21 @@ export interface UpdateMonitorDeps {
   /** How this Collie is installed, probed once at startup — it cannot change under a running process
    *  (an update restarts the service), so the monitor just reports it. */
   installKind: UpdateStatus["installKind"];
-  /** `COLLIE_INSTANCE`, or `null` for the host's first Collie — it names the plugin id the restart
-   *  command prints. Injected, not read here: the monitor resolves nothing from the environment. */
-  instance: string | null;
+  /**
+   * This instance as the restart command spells it ({@link restartCommandFor}): its name, its folder,
+   * this install's own binary and whether PATH's `collie` is it. Injected, not read here: the monitor
+   * resolves nothing from the environment.
+   */
+  restartLane: CommandLane;
+  /**
+   * The BUILD this process answers the crew with (`collieVersionBare`: `<semver>` or
+   * `<semver>+<sha>`), as against {@link current}, which is `package.json`'s plain version and never
+   * says `-dev`. Reported on the status so the phone reads the same lead the crew reads: a
+   * development build leads no crew run (`crewNeedsLevelling`). Read per status, because it is sent
+   * only while this machine is in a crew: a solo instance pays no field for it (CREW_PROTOCOL.md §11).
+   * Null or absent ⇒ not reported.
+   */
+  build?: () => string | null;
   /**
    * The version this process was running when it started, read the way `collie version` reads it.
    *
@@ -1673,12 +1716,14 @@ export class UpdateMonitor {
     // the daily cadence, which is every ordinary release and every check that has not run yet.
     if (this.urgent !== null) status.urgent = this.urgent;
     if (this.deps.packageCommand !== null) status.packageCommand = this.deps.packageCommand;
+    const build = this.deps.build?.() ?? null;
+    if (build !== null) status.build = build;
     // The line and the way back (M60 spec 01), on the same rule: absent on a monitor with no line
     // seam, and `back` absent in every case but an Edge build ahead of Stable on the Stable line.
     const line = this.lineNow();
     if (line !== null) status.line = line;
     if (this.back !== null) status.back = { to: this.back.to, exceptions: [...this.back.exceptions] };
-    if (status.restartNeeded) status.restartCommand = restartCommandFor(this.deps.installKind, this.deps.instance);
+    if (status.restartNeeded) status.restartCommand = restartCommandFor(this.deps.installKind, this.deps.restartLane);
     return status;
   }
 }

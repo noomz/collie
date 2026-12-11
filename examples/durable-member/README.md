@@ -80,7 +80,7 @@ Run the app as the same user as Collie. Keep the socket under `$XDG_RUNTIME_DIR`
 runs with a private `/tmp`, so it cannot see a socket in `/tmp`.
 
 A Collie with no terminal, such as a Windows host, can drive the app alone from its `.env` instead
-([A durable agent alone in one Collie](../../docs/durable-agents.md#a-durable-agent-alone-in-one-collie)):
+([A durable agent alone in one instance](../../docs/durable-agents.md#a-durable-agent-alone-in-one-instance)):
 
 ```sh
 COLLIE_MUX=durable
@@ -145,8 +145,8 @@ the lead first.
 ## A real model
 
 The scripted model is the default. `REAL_MODEL` switches the desk to a real one, from one of two places. Collie
-holds no key of its own. Use an API key or a ChatGPT sign-in. An Anthropic subscription (Pro or Max) may not be used
-through a third-party harness, so do not sign in with one here.
+holds no key of its own and has no part in how the desk pays for its model: Pi signs in on its own, and that choice
+is yours.
 
 **OpenRouter with an API key.** Set a model id from Pi's OpenRouter catalog and your key:
 

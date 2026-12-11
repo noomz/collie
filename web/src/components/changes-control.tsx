@@ -1,5 +1,5 @@
-import { GitCompare } from "lucide-react";
 import { useEffect, useRef } from "react";
+import { PILL_HOVER } from "@/components/ui/button";
 
 import { Card } from "@/components/ui/card";
 import { Switch } from "@/components/ui/switch";
@@ -8,6 +8,7 @@ import { useLocale } from "@/hooks/use-locale";
 import { t, tn } from "@/lib/i18n";
 import { CHANGES_SETTINGS_HASH } from "@/lib/nav";
 import { cn } from "@/lib/utils";
+import { Icon } from "@/components/icons/icon";
 
 // How a pane's Changes view finds repos (ADR 0065). Two per-device choices, sent as query params on
 // every Changes request: whether to look for repos INSIDE the pane's folder, and how deep. ZenControl's
@@ -30,7 +31,7 @@ export function ChangesControl() {
     <Card id={CHANGES_SETTINGS_HASH} ref={cardRef} tabIndex={-1} className="gap-0 py-0 outline-none">
       <div className="flex items-center justify-between gap-4 p-4">
         <div className="flex min-w-0 items-start gap-3">
-          <GitCompare className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
+          <Icon name="changes" className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
           <div className="min-w-0">
             <div className="font-medium">{t("settings.changes.title")}</div>
             <p className="text-sm text-muted-foreground">{t("settings.changes.description")}</p>
@@ -74,7 +75,7 @@ export function ChangesControl() {
                   // ThemeControl's segmented choice: 44px floor, the weight unconditional so a
                   // selection repaints and never re-lays-out.
                   "flex min-h-11 flex-1 items-center justify-center rounded-md px-2 text-sm font-medium tabular-nums transition-colors disabled:opacity-50",
-                  selected ? "bg-primary text-primary-foreground" : "text-muted-foreground active:bg-muted",
+                  selected ? "bg-primary text-primary-foreground" : `text-muted-foreground active:bg-muted ${PILL_HOVER}`,
                 )}
               >
                 {depth}

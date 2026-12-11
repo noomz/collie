@@ -33,29 +33,6 @@
 // harness's own name are the agent's words or the machine's, and they go through as they arrived.
 
 import { createContext, memo, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import {
-  ArrowRightLeft,
-  Bot,
-  Check,
-  ChevronRight,
-  Circle,
-  CircleAlert,
-  CircleDot,
-  CircleMinus,
-  CircleQuestionMark,
-  Clock,
-  FilePlusCorner,
-  FileText,
-  Globe,
-  ListChecks,
-  Pencil,
-  Search,
-  SquareTerminal,
-  Trash2,
-  User,
-  Wrench,
-  type LucideIcon,
-} from "lucide-react";
 
 import { DiffView, TokenLine, useSyntaxTokens } from "@/components/changes-view";
 import { JournalImage } from "@/components/journal-image";
@@ -63,6 +40,7 @@ import { isPlainClick, useFileLinks } from "@/components/file-links";
 import { MarkdownText } from "@/components/markdown-text";
 import { MIRROR_INVERT, MIRROR_SPACE } from "@/components/mirror-space";
 import { StatusDot } from "@/components/status-badge";
+import { TrickAnswerRow, useAnsweredTrickCard } from "@/components/trick-answer-row";
 import { WalkyCard } from "@/components/walky-card";
 import { WalkyIds } from "@/components/walky-id-chip";
 import { useWalkyLive, useWalkyLog, useWalkyReads, useWalkySelf } from "@/components/walky-log";
@@ -71,14 +49,17 @@ import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Collapse } from "@/components/ui/collapse";
 import { CopyableBlock } from "@/components/ui/copyable-block";
+import { DividedLine } from "@/components/ui/divided-line";
 import { OneOf } from "@/components/ui/one-of";
 import { SectionLabel } from "@/components/ui/section-label";
 import { useLocale } from "@/hooks/use-locale";
-import type { ChatItem, ChatToolCall, ChatToolStatus } from "@/lib/chat-items";
+import { isProgressLine, type ChatItem, type ChatToolCall, type ChatToolStatus } from "@/lib/chat-items";
+import { useChatLook, type ChatLook } from "@/lib/chat-look";
 import { findFilePaths } from "@/lib/file-paths";
 import type { PendingState } from "@/lib/durable-pending";
-import { clockTime } from "@/lib/format";
+import { clockTime, clockTimeOf } from "@/lib/format";
 import { t, tn, type PluralKey } from "@/lib/i18n";
+import { useViewTurnText } from "@/lib/agent-view/store";
 import { useScope } from "@/lib/session";
 import {
   directionOf,
@@ -94,6 +75,10 @@ import {
 import type { Hunk, ToolQuestion } from "@/lib/types";
 import type { DiffRow } from "@/lib/unified-diff";
 import { cn } from "@/lib/utils";
+import { FOCUS_RING, HOVER_FILL } from "@/components/ui/button";
+import { USER_WELL, USER_WELL_HUG, USER_WELL_META, USER_WELL_TEXT, USER_WELL_TIME } from "@/components/user-well";
+import { Icon } from "@/components/icons/icon";
+import type { IconKey } from "@/components/icons/keys";
 
 /**
  * How a harness spells its own name. Its own word, so it never goes through a dictionary.
@@ -201,7 +186,7 @@ export function standsAlone(item: ChatItem): boolean {
  * things that happened, and folding them buys a line and costs a tap.
  *
  * ONE means every step folds, including a lone one, and that is how "tool calls off" is drawn
- * (Settings → Appearance). The stream then carries one summary line where the cards were, which is
+ * (Settings → Look and feel). The stream then carries one summary line where the cards were, which is
  * the same treatment collie's History page gives a turn's steps — one idea, one look, two surfaces.
  *
  * AN AGENT CALL AND A QUESTION NEVER JOIN A FOLD. A delegated `task` carries a summary and, later,
@@ -222,7 +207,7 @@ export function groupRuns(items: ChatItem[], minRun = 3): ChatItem[][] {
     if (standsAlone(item)) {
       flush();
       out.push([item]);
-    } else if (item.kind === "tool" || item.kind === "thinking") run.push(item);
+    } else if (item.kind === "tool" || (item.kind === "thinking" && !isProgressLine(item))) run.push(item);
     else {
       flush();
       out.push([item]);
@@ -235,20 +220,56 @@ export function groupRuns(items: ChatItem[], minRun = 3): ChatItem[][] {
 /** A live run shows only its newest steps; the rest wait behind one tap. */
 export const LIVE_TAIL = 6;
 
+/** Chat look D (lib/chat-look.ts): a fold row's edge. Reserved in every word, so only its colour changes. */
+function foldEdge(steps: ChatLook["steps"]): string {
+  return steps === "today" ? "rounded-md border border-border" : "rounded-md border border-transparent";
+}
+
+/** Chat look D: the folded run's one row. `today` is the string the row has always worn. */
+const FOLDED_RUN = {
+  today: "rounded-md border border-border",
+  quiet: "rounded-md border border-transparent",
+  ground: "rounded-md border border-transparent bg-muted/40",
+  // Square, because a left accent is never drawn with a rounded corner.
+  rail: "rounded-none border border-transparent border-l-rule",
+} as const;
+
+/** Chat look D: an open run's frame. */
+const OPEN_RUN = {
+  today: "flex flex-col gap-1.5",
+  quiet: "flex flex-col gap-1.5",
+  ground: "flex flex-col divide-y divide-border rounded-md bg-muted/40",
+  rail: "flex flex-col gap-1.5 border-l border-rule pl-2",
+} as const;
+
+/**
+ * True inside an open run. A card there drops its own frame under Chat look D's `ground` and `rail`, so the
+ * run reads as one thing rather than a stack of boxes. Outside a run a card keeps its frame in every word.
+ */
+const InRunCtx = createContext(false);
+
+/** The classes a card adds to drop its frame inside a run, or false where it keeps it. */
+function useRunFrame(): string | false {
+  const inRun = useContext(InRunCtx);
+  const steps = useChatLook().steps;
+  return inRun && (steps === "ground" || steps === "rail") && "border-transparent bg-transparent shadow-none";
+}
+
 /**
  * A full-width fold row: the 44px tap floor as a drawn box (DESIGN.md §6), muted small chrome text,
  * the same shape as the pane's own "Show entire history" row (agent-chat.tsx).
  */
 const FOLD_ROW =
-  "flex min-h-11 w-full min-w-0 items-center justify-center gap-1.5 px-3 text-xs font-medium text-muted-foreground transition-colors active:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring";
+  `flex min-h-11 w-full min-w-0 items-center justify-center gap-1.5 px-3 text-xs font-medium text-muted-foreground transition-colors active:bg-muted ${FOCUS_RING} ${HOVER_FILL}`;
 
 export const ToolGroup = memo(
   function ToolGroup({ items, liveOpens = true }: { items: ChatItem[]; liveOpens?: boolean }) {
     useLocale();
+    const steps = useChatLook().steps;
     const waiting = useContext(CardWaitingCtx);
     // A RUNNING STEP OPENS ITS OWN RUN, UNLESS THE READER SAID NOT TO.
     //
-    // `liveOpens` is Settings → Appearance's "Tool calls", threaded down. Off, it was honoured only
+    // `liveOpens` is Settings → Look and feel's "Tool calls", threaded down. Off, it was honoured only
     // by `groupRuns(items, 1)` — which decides GROUPING, not whether a group draws open — so a run
     // with a step still running opened itself anyway, and `held` below then latched it open for
     // good. In a live session almost every run is running at some point, so "off" folded nothing:
@@ -291,15 +312,15 @@ export const ToolGroup = memo(
         ? 0
         : Math.max(0, Math.min(items.length - LIVE_TAIL, firstWaiting >= 0 ? firstWaiting : items.length));
       return (
-        <div className="flex flex-col gap-1.5">
+        <div className={OPEN_RUN[steps]}>
           {open ? (
             <button
               type="button"
               aria-expanded
-              className={cn(FOLD_ROW, "justify-start rounded-md border border-border")}
+              className={cn(FOLD_ROW, "justify-start", foldEdge(steps))}
               onClick={() => setOpen(false)}
             >
-              <ChevronRight className="size-3.5 shrink-0 rotate-90" />
+              <Icon name="disclosure" className="size-3.5 shrink-0 rotate-90" />
               <span className="min-w-0 truncate">{summary}</span>
             </button>
           ) : (
@@ -307,19 +328,21 @@ export const ToolGroup = memo(
               <button
                 type="button"
                 aria-expanded={false}
-                className={cn(FOLD_ROW, "justify-start rounded-md border border-border")}
+                className={cn(FOLD_ROW, "justify-start", foldEdge(steps))}
                 onClick={() => setOpen(true)}
               >
-                <ChevronRight className="size-3.5 shrink-0" />
+                <Icon name="disclosure" className="size-3.5 shrink-0" />
                 {/* `tabular-nums` on the whole run rather than on one span: the sentence is one
                     message now, and every number in it (the count and the summary's own) steps. */}
                 <span className="min-w-0 truncate tabular-nums">{tn("chat.run.earlier", start, { summary })}</span>
               </button>
             )
           )}
-          {items.slice(start).map((i) => (
-            <ItemView key={i.id} item={i} />
-          ))}
+          <InRunCtx.Provider value>
+            {items.slice(start).map((i) => (
+              <ItemView key={i.id} item={i} />
+            ))}
+          </InRunCtx.Provider>
         </div>
       );
     }
@@ -330,10 +353,10 @@ export const ToolGroup = memo(
         type="button"
         aria-expanded={false}
         onClick={() => setOpen(true)}
-        className="flex min-h-11 w-full min-w-0 flex-col justify-center gap-0.5 rounded-md border border-border px-3 py-1.5 text-left transition-colors active:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+        className={`flex min-h-11 w-full min-w-0 flex-col justify-center gap-0.5 ${FOLDED_RUN[steps]} px-3 py-1.5 text-left transition-colors active:bg-muted ${FOCUS_RING} ${HOVER_FILL}`}
       >
         <span className="flex min-w-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
-          <ChevronRight className="size-3.5 shrink-0" />
+          <Icon name="disclosure" className="size-3.5 shrink-0" />
           <span className="min-w-0 truncate">{summary}</span>
           {failed > 0 && <BadBadge>{tn("chat.run.failed", failed)}</BadBadge>}
         </span>
@@ -400,6 +423,39 @@ export function stepLine(call: ChatToolCall): StepLine {
   }
 }
 
+/** Agent prose: MarkdownText wears `font-content`, never the app face (DESIGN.md §5). */
+function Speech({ text, partial }: { text: string; partial: boolean }) {
+  return <Growing partial={partial}><MarkdownText text={text} stretches /></Growing>;
+}
+
+/**
+ * A progress line the agent printed to the person: speech, so never behind a fold, but quieter than a reply. Muted
+ * ink at the stream's text size, behind a small dot, as the terminal sets it apart with its own `●`.
+ */
+function ProgressLine({ text, partial }: { text: string; partial: boolean }) {
+  return (
+    <Growing partial={partial}>
+      <div data-progress-line="true" className="flex gap-2.5">
+        <span aria-hidden="true" className="mt-[0.6em] size-1.5 shrink-0 rounded-full bg-muted-foreground/60" />
+        <MarkdownText text={text} className="min-w-0 flex-1 text-muted-foreground" />
+      </div>
+    </Growing>
+  );
+}
+
+/** A recap the harness wrote to the person when they came back to the session: muted, under its own label. */
+function Recap({ text }: { text: string }) {
+  return (
+    <div data-recap="true" className="flex flex-col">
+      <SectionLabel placement="above">
+        <span aria-hidden="true">※ </span>
+        {t("chat.card.recap")}
+      </SectionLabel>
+      <MarkdownText text={text} className="text-muted-foreground" />
+    </div>
+  );
+}
+
 export const ItemView = memo(function ItemView({ item }: { item: ChatItem }) {
   useLocale();
   const waiting = useContext(CardWaitingCtx)[item.id];
@@ -407,13 +463,17 @@ export const ItemView = memo(function ItemView({ item }: { item: ChatItem }) {
     case "user":
       // A turn that opens with an envelope header is a CLAIM to be a message; only the pane's own log
       // can make it one. The other user turns never subscribe to the log, so a poll redraws none of them.
-      return item.walky === undefined ? <UserTurn text={item.text} ts={item.ts} /> : <EnvelopeTurn text={item.text} ts={item.ts} header={item.walky} />;
+      // A turn the bridge typed for an agent view carries Collie's head and tail around the person's words:
+      // drawn without them, and only on a turn the bridge marks as sent through the view (display only).
+      return item.walky === undefined ? <ViewUserTurn text={item.text} ts={item.ts} /> : <EnvelopeTurn text={item.text} ts={item.ts} header={item.walky} />;
     case "reply":
-      // Agent prose: MarkdownText wears `font-content`, never the app face (DESIGN.md §5).
-      return <Growing partial={item.partial === true}><MarkdownText text={item.text} stretches /></Growing>;
+      if (item.recap === true) return <Recap text={item.text} />;
+      return <Speech text={item.text} partial={item.partial === true} />;
     case "thinking":
+      // A progress line the agent printed to the person is speech, not behind a fold, but quieter than a reply.
+      if (isProgressLine(item)) return <ProgressLine text={item.text} partial={item.partial === true} />;
       return (
-        <Disclosure label={t("chat.card.thinking")} icon={ChevronRight}>
+        <Disclosure label={t("chat.card.thinking")} icon="disclosure">
           {() => (
             <Growing partial={item.partial === true}>
               <MarkdownText text={item.text} className="px-5 pb-1 italic text-muted-foreground" />
@@ -471,7 +531,9 @@ const NOTICE_FOLD_CHARS = 160;
  * status line.
  */
 function Notice({ item }: { item: Extract<ChatItem, { kind: "notice" }> }) {
+  const divided = useChatLook().quiet === "divided";
   const folds = item.note === true && (item.text.length > NOTICE_FOLD_CHARS || item.text.includes("\n"));
+  if (!folds && divided) return <DividedLine partial={item.partial === true}>{item.text}</DividedLine>;
   if (!folds) {
     return (
       <p data-partial={item.partial === true ? "true" : undefined} className="py-1 text-center text-xs text-muted-foreground">
@@ -480,7 +542,7 @@ function Notice({ item }: { item: Extract<ChatItem, { kind: "notice" }> }) {
     );
   }
   return (
-    <Disclosure label={t("transcript.systemLabel")} icon={ChevronRight}>
+    <Disclosure label={t("transcript.systemLabel")} icon="disclosure">
       {() => <MarkdownText text={item.text} className="px-5 pb-1 text-sm text-muted-foreground" />}
     </Disclosure>
   );
@@ -488,11 +550,20 @@ function Notice({ item }: { item: Extract<ChatItem, { kind: "notice" }> }) {
 
 /**
  * A compaction. Claude Code draws one rule and a label; so does this, and the recap behind it is
- * the reader's to ask for (Settings → Appearance). With the recap withheld there is no text to
+ * the reader's to ask for (Settings → Look and feel). With the recap withheld there is no text to
  * build, only the marker. With it, the recap folds behind the same label and its body enters the
  * DOM only while open.
  */
 function Compacted({ item }: { item: Extract<ChatItem, { kind: "compacted" }> }) {
+  const divided = useChatLook().quiet === "divided";
+  if (item.text === undefined && divided) {
+    return (
+      <DividedLine>
+        {t("transcript.summaryLabel")}
+        {item.ts && ` · ${clockTimeOf(item.ts)}`}
+      </DividedLine>
+    );
+  }
   if (item.text === undefined) {
     return (
       <p className="py-1 text-center text-xs text-muted-foreground">
@@ -503,10 +574,20 @@ function Compacted({ item }: { item: Extract<ChatItem, { kind: "compacted" }> })
   }
   const text = item.text;
   return (
-    <Disclosure label={t("transcript.summaryLabel")} icon={ChevronRight}>
+    <Disclosure label={t("transcript.summaryLabel")} icon="disclosure">
       {() => <MarkdownText text={text} className="px-5 pb-1 text-sm text-muted-foreground" />}
     </Disclosure>
   );
+}
+
+/**
+ * A person's turn in the stream that may be a line the bridge typed for an agent view: the head and the
+ * tail come off for display only, and only when the line is one the bridge lists as sent through a view
+ * (lib/agent-view/store.ts `useViewTurnText`). Any other turn draws as it was typed.
+ */
+function ViewUserTurn({ text, ts }: { text: string; ts?: string }) {
+  const shown = useViewTurnText(text);
+  return ts === undefined ? <UserTurn text={shown} /> : <UserTurn text={shown} ts={ts} />;
 }
 
 /**
@@ -523,20 +604,32 @@ function Compacted({ item }: { item: Extract<ChatItem, { kind: "compacted" }> })
  * on a ground of its own hue and had only its edge left to separate it. Two colours, two jobs: the
  * blue is "this is literal", the orange is "this is yours".
  */
-function UserTurn({ text, ts, pending, notInLog = false }: { text: string; ts?: string; pending?: PendingState; notInLog?: boolean }) {
+export function UserTurn({ text, ts, pending, pendingAt, notInLog = false, clamp = false }: { text: string; ts?: string; pending?: PendingState; pendingAt?: number; notInLog?: boolean; clamp?: boolean }) {
+  const look = useChatLook().userTurn;
   const time = ts && pending === undefined ? clockTimeOf(ts) : "";
+  if (look === "time-end" || look === "hug") {
+    return <BareUserTurn text={text} time={time} pending={pending} pendingAt={pendingAt} notInLog={notInLog} hug={look === "hug"} clamp={clamp} />;
+  }
+  // Chat look B3 (lib/chat-look.ts): the well on the neutral ground, the orange left on the icon alone.
+  const neutral = look === "neutral";
   return (
     <div
       data-slot={pending === undefined ? undefined : "pending-turn"}
       data-pending={pending}
       className={cn(
-        "rounded-md border border-status-working/25 bg-status-working/8 px-3 py-2",
+        neutral ? "rounded-md border border-border bg-muted px-3 py-2" : "rounded-md border border-status-working/25 bg-status-working/8 px-3 py-2",
         // A line the program has not written back yet: the same well at a lower weight, so it reads as "mine, on its way".
         pending !== undefined && "opacity-70",
       )}
     >
-      <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold label-caps text-status-working">
-        <User className="size-3.5" />
+      <div
+        className={
+          neutral
+            ? "mb-1 flex items-center gap-1.5 text-[11px] font-semibold label-caps text-muted-foreground"
+            : "mb-1 flex items-center gap-1.5 text-[11px] font-semibold label-caps text-status-working"
+        }
+      >
+        <Icon name="user-turn" className={neutral ? "size-3.5 text-status-working" : "size-3.5"} />
         {/* The transcript's own word for the reader, so History and Chat never disagree. */}
         {t("transcript.youLabel")}
         {time && <span className="font-normal tabular-nums opacity-80">{time}</span>}
@@ -550,7 +643,7 @@ function UserTurn({ text, ts, pending, notInLog = false }: { text: string; ts?: 
         {/* The clock takes the slot the time takes once the program's line is here, so the swap moves nothing. */}
         {pending !== undefined && (
           <span className="flex items-center gap-1 font-normal normal-case tracking-normal opacity-80">
-            <Clock className="size-3" aria-hidden="true" />
+            <Icon name="queued" className="size-3" aria-hidden="true" />
             {pending === "sending" || pending === "sent" ? (
               <span className="sr-only">{t("durable.pending.sending")}</span>
             ) : (
@@ -559,7 +652,7 @@ function UserTurn({ text, ts, pending, notInLog = false }: { text: string; ts?: 
           </span>
         )}
       </div>
-      <p className="font-content whitespace-pre-wrap break-words text-sm">{text}</p>
+      <p className={cn("font-content whitespace-pre-wrap break-words text-sm", clamp && "line-clamp-4")}>{text}</p>
     </div>
   );
 }
@@ -582,6 +675,7 @@ function EnvelopeTurn({ text, ts, header }: { text: string; ts?: string; header:
   const standing = standingOf(useWalkyLog(), header.id);
   const self = useWalkySelf();
   const reads = useWalkyReads();
+  const answeredCard = useAnsweredTrickCard(standing.standing === "held" ? standing.row : null);
   const absent = standing.standing === "absent";
   // The read count at which this turn first found itself absent, or null while it is not. Set while
   // rendering (React's "adjust state when a value changes" form) so the first absent render and the
@@ -590,19 +684,94 @@ function EnvelopeTurn({ text, ts, header }: { text: string; ts?: string; header:
   if (absent && absentSince === null) setAbsentSince(reads);
   else if (!absent && absentSince !== null) setAbsentSince(null);
   // A held id that this pane SENT is not a message it received: a header that borrows it stays the plain turn.
-  if (standing.standing === "held" && directionOf(standing.row, self) === "received") return <WalkyCard row={standing.row} />;
+  if (standing.standing === "held" && directionOf(standing.row, self) === "received") {
+    // The person's tap on a trick approval card, typed into this session: one row of the card's own line, not a message card.
+    if (answeredCard !== undefined && standing.row.kind === "operator") return <TrickAnswerRow row={standing.row} decision={answeredCard} />;
+    return <WalkyCard row={standing.row} />;
+  }
   return <UserTurn text={text} ts={ts} notInLog={absent && absentSince !== null && reads > absentSince} />;
 }
 
-/** The person's own line, put in the thread when they sent it and not yet written back by the program (lib/durable-pending.ts). */
-export function PendingTurn({ text, state }: { text: string; state: PendingState }) {
-  useLocale();
-  return <UserTurn text={text} pending={state} />;
+/**
+ * Chat look B1 and B2 (lib/chat-look.ts): the well with no caption row. The time, or the pending clock in its place,
+ * floats at the right of the text's last line, so a short line costs no second row; a full last line pushes it under.
+ * `hug` sizes the well to its text, at most 85 percent of the column, at the right.
+ */
+function BareUserTurn({
+  text,
+  time,
+  pending,
+  pendingAt,
+  notInLog,
+  hug,
+  clamp,
+}: {
+  text: string;
+  time: string;
+  pending?: PendingState;
+  /** When the person tapped Send: the clock takes the width the time will take, so the turn that replaces it keeps its lines (M104). */
+  pendingAt?: number;
+  notInLog: boolean;
+  hug: boolean;
+  /** At most four lines, the agent view's request block's (components/agent-view-screen.tsx). */
+  clamp: boolean;
+}) {
+  const meta = time !== "" || notInLog || pending !== undefined;
+  return (
+    <div
+      data-slot={pending === undefined ? undefined : "pending-turn"}
+      data-pending={pending}
+      className={cn(
+        USER_WELL,
+        hug && USER_WELL_HUG,
+        pending !== undefined && "opacity-70",
+      )}
+    >
+      {/* The caption row is gone, so the speaker is named for the screen reader alone. */}
+      <span className="sr-only">{t("transcript.youLabel")}</span>
+      <p className={cn(USER_WELL_TEXT, clamp && "line-clamp-4")}>
+        {text}
+        {meta && (
+          <span className={USER_WELL_META}>
+            {time && <span className={USER_WELL_TIME}>{time}</span>}
+            {notInLog && (
+              <span data-slot="walky-not-in-log" className="opacity-80">
+                {t("walky.card.notInLog")}
+              </span>
+            )}
+            {pending !== undefined && (
+              <span className="flex items-center gap-1 opacity-80">
+                {(pending === "sending" || pending === "sent") && pendingAt !== undefined ? (
+                  // One cell, as wide as the time that comes in its place, the clock at its right: unseen width only.
+                  <span className="grid">
+                    <span aria-hidden="true" className="invisible col-start-1 row-start-1">
+                      {clockTime(pendingAt)}
+                    </span>
+                    <span className="col-start-1 row-start-1 flex items-center justify-end">
+                      <Icon name="queued" className="size-3" aria-hidden="true" />
+                    </span>
+                  </span>
+                ) : (
+                  <Icon name="queued" className="size-3" aria-hidden="true" />
+                )}
+                {pending === "sending" || pending === "sent" ? (
+                  <span className="sr-only">{t("durable.pending.sending")}</span>
+                ) : (
+                  <span>{t(pending === "unconfirmed" ? "durable.pending.unconfirmed" : "durable.pending.notSent")}</span>
+                )}
+              </span>
+            )}
+          </span>
+        )}
+      </p>
+    </div>
+  );
 }
 
-function clockTimeOf(iso: string): string {
-  const ms = Date.parse(iso);
-  return Number.isNaN(ms) ? "" : clockTime(ms);
+/** The person's own line, put in the thread when they sent it and not yet written back by the program (lib/durable-pending.ts). */
+export function PendingTurn({ text, state, at }: { text: string; state: PendingState; at?: number }) {
+  useLocale();
+  return <UserTurn text={text} pending={state} pendingAt={at} />;
 }
 
 /**
@@ -611,18 +780,18 @@ function clockTimeOf(iso: string): string {
  */
 export function Disclosure({
   label,
-  icon: Icon,
+  icon,
   children,
 }: {
   label: ReactNode;
-  icon: LucideIcon;
+  icon: IconKey;
   children: () => ReactNode;
 }) {
   const [open, setOpen] = useState(false);
   return (
     <div className="flex flex-col">
       <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={cn(FOLD_ROW, "justify-start px-0")}>
-        <Icon className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
+        <Icon name={icon} className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
         {label}
       </button>
       {open && children()}
@@ -673,22 +842,22 @@ function planCount(call: Extract<ChatToolCall, { kind: "plan" }>): string {
 }
 
 const KIND_ICON = {
-  edit: Pencil,
-  execute: SquareTerminal,
-  read: FileText,
-  search: Search,
-  fetch: Globe,
-  task: Bot,
-  other: Wrench,
-  plan: ListChecks,
-  question: CircleQuestionMark,
-  delete: Trash2,
-  move: ArrowRightLeft,
-} satisfies Record<ChatToolCall["kind"], LucideIcon>;
+  edit: "tool-edit",
+  execute: "tool-execute",
+  read: "tool-read",
+  search: "tool-search",
+  fetch: "tool-fetch",
+  task: "tool-task",
+  other: "tool-other",
+  plan: "tool-plan",
+  question: "tool-question",
+  delete: "tool-delete",
+  move: "tool-move",
+} satisfies Record<ChatToolCall["kind"], IconKey>;
 
 /** A card's head row: glyph, the kind as a chrome word, the subject, the state slot. */
 function ToolHead({
-  icon: Icon,
+  icon,
   label,
   badge,
   children,
@@ -696,7 +865,7 @@ function ToolHead({
   status,
   exitCode,
 }: {
-  icon: LucideIcon;
+  icon: IconKey;
   label: string;
   /** A small word after the tool's name (the walky talky badge). */
   badge?: ReactNode;
@@ -705,10 +874,12 @@ function ToolHead({
   status: ChatToolStatus;
   exitCode?: number;
 }) {
+  // Chat look K (lib/chat-look.ts): the kind word in the muted ink a line row's word already wears.
+  const muted = useChatLook().cardLabel === "muted";
   return (
     <div className="flex min-h-9 min-w-0 items-center gap-2 px-3 py-1.5 text-xs">
-      <Icon className="size-3.5 shrink-0 text-muted-foreground" />
-      <span className="shrink-0 font-medium">{label}</span>
+      <Icon name={icon} className="size-3.5 shrink-0 text-muted-foreground" />
+      <span className={muted ? "shrink-0 font-medium text-muted-foreground" : "shrink-0 font-medium"}>{label}</span>
       {badge}
       <span className="flex min-w-0 flex-1 items-center">{children}</span>
       {trailing}
@@ -823,7 +994,7 @@ function WaitingArea({ waiting, line }: { waiting?: CardWaiting; line?: boolean 
               line ? "px-2 pb-1.5" : "border-t border-border px-3 py-2.5",
             )}
           >
-            <SquareTerminal className="mt-px size-3.5 shrink-0" />
+            <Icon name="tool-execute" className="mt-px size-3.5 shrink-0" />
             <span className="min-w-0">{note}</span>
           </p>
         )}
@@ -950,13 +1121,14 @@ function ToolCardBody({
   }, [isActiveSubagent, syncSubagent, subagentCardKey, taskAgent, taskSummary, taskAgentId, status, taskOutput]);
   // A card waiting on the reader recolours the edge it always has (DESIGN.md §2): the border is in
   // every card's base, so the body arriving changes paint, not the box.
+  const frame = useRunFrame();
   const held = waiting?.body !== undefined && "border-status-blocked";
   switch (tool.kind) {
     case "edit":
       return (
-        <Card data-waiting={anchor} className={cn("gap-0 py-0", held)}>
+        <Card data-waiting={anchor} className={cn("gap-0 py-0", frame, held)}>
           <ToolHead
-            icon={tool.created ? FilePlusCorner : Pencil}
+            icon={tool.created ? "tool-create-file" : "tool-edit"}
             label={t(tool.created ? "chat.card.create" : "chat.card.edit")}
             status={status}
             trailing={
@@ -978,9 +1150,9 @@ function ToolCardBody({
       );
     case "execute":
       return (
-        <Card data-waiting={anchor} className={cn("gap-0 py-0", held)}>
+        <Card data-waiting={anchor} className={cn("gap-0 py-0", frame, held)}>
           <ToolHead
-            icon={SquareTerminal}
+            icon="tool-execute"
             label={t("chat.card.run")}
             badge={walky && <WalkyBadge />}
             status={status}
@@ -1002,7 +1174,7 @@ function ToolCardBody({
       );
     case "read":
       return (
-        <LineTool anchor={anchor} icon={FileText} label={t("chat.card.read")} status={status} waiting={waiting}>
+        <LineTool anchor={anchor} icon="tool-read" label={t("chat.card.read")} status={status} waiting={waiting}>
           <ToolPath path={tool.path} line={tool.range?.[0]} />
           {tool.range && (
             <span className="shrink-0 pl-1.5 text-muted-foreground tabular-nums">
@@ -1012,9 +1184,9 @@ function ToolCardBody({
         </LineTool>
       );
     case "plan":
-      return <PlanTool call={tool} status={status} anchor={anchor} held={held} />;
+      return <PlanTool call={tool} status={status} anchor={anchor} held={cn(frame, held) || false} />;
     case "question":
-      return <QuestionTool call={tool} status={status} waiting={waiting} anchor={anchor} held={held} />;
+      return <QuestionTool call={tool} status={status} waiting={waiting} anchor={anchor} held={cn(frame, held) || false} />;
     case "search":
     case "fetch":
     case "task":
@@ -1104,11 +1276,11 @@ function ToolCardBody({
 }
 
 const PLAN_GLYPH = {
-  pending: { icon: Circle, tone: "text-muted-foreground", key: "chat.card.plan.pending" },
-  in_progress: { icon: CircleDot, tone: "text-status-working", key: "chat.card.plan.inProgress" },
-  done: { icon: Check, tone: "text-status-done", key: "chat.card.plan.done" },
-  blocked: { icon: CircleAlert, tone: "text-status-blocked", key: "chat.card.plan.blocked" },
-  dropped: { icon: CircleMinus, tone: "text-muted-foreground", key: "chat.card.plan.dropped" },
+  pending: { icon: "plan-pending", tone: "text-muted-foreground", key: "chat.card.plan.pending" },
+  in_progress: { icon: "plan-in-progress", tone: "text-status-working", key: "chat.card.plan.inProgress" },
+  done: { icon: "plan-done", tone: "text-status-done", key: "chat.card.plan.done" },
+  blocked: { icon: "plan-blocked", tone: "text-status-blocked", key: "chat.card.plan.blocked" },
+  dropped: { icon: "plan-dropped", tone: "text-muted-foreground", key: "chat.card.plan.dropped" },
 } as const;
 
 /**
@@ -1131,7 +1303,7 @@ function PlanTool({
   return (
     <Card data-waiting={anchor} className={cn("gap-0 overflow-hidden py-0", held)}>
       <ToolHead
-        icon={ListChecks}
+        icon="tool-plan"
         label={t("chat.card.plan")}
         status={status}
         trailing={<span className="shrink-0 font-mono text-xs tabular-nums text-muted-foreground">{planCount(call)}</span>}
@@ -1142,11 +1314,10 @@ function PlanTool({
         <ul data-slot="list-group" className="border-t border-border">
           {call.tasks.map((task, i) => {
             const glyph = PLAN_GLYPH[task.status];
-            const Icon = glyph.icon;
             return (
               <li key={i} data-status={task.status} className="flex items-start gap-2 px-3 py-1.5">
                 <span className="mt-0.5 flex size-3.5 shrink-0 items-center justify-center">
-                  <Icon role="img" aria-label={t(glyph.key)} className={cn("size-3.5", glyph.tone)} />
+                  <Icon name={glyph.icon} role="img" aria-label={t(glyph.key)} className={cn("size-3.5", glyph.tone)} />
                 </span>
                 <span
                   className={cn(
@@ -1199,7 +1370,7 @@ function QuestionTool({
   const asking = status === "running" && waiting?.body === undefined;
   return (
     <Card data-waiting={anchor} className={cn("gap-0 overflow-hidden py-0", held)}>
-      <ToolHead icon={CircleQuestionMark} label={header || t("chat.tool.question")} status={status} />
+      <ToolHead icon="tool-question" label={header || t("chat.tool.question")} status={status} />
       {call.questions.map((q, i) => (
         <QuestionBlock
           key={i}
@@ -1280,7 +1451,7 @@ function QuestionRow({
   return (
     <li aria-current={picked || undefined} className="flex items-start gap-2 px-3 py-1.5">
       <span aria-hidden className="mt-0.5 flex size-3.5 shrink-0 items-center justify-center">
-        {picked && <Check className="size-3.5 text-status-done" />}
+        {picked && <Icon name="selected" className="size-3.5 text-status-done" />}
       </span>
       <span className="flex min-w-0 flex-col">
         <span className={cn("font-content whitespace-pre-wrap break-words text-sm", muted && "text-muted-foreground")}>
@@ -1303,7 +1474,7 @@ function QuestionRow({
  */
 function LineTool({
   anchor,
-  icon: Icon,
+  icon,
   label,
   status,
   output,
@@ -1316,7 +1487,7 @@ function LineTool({
   children,
 }: {
   anchor?: string;
-  icon: LucideIcon;
+  icon: IconKey;
   label: string;
   status: ChatToolStatus;
   output?: string;
@@ -1335,13 +1506,14 @@ function LineTool({
   const interactive = onTap !== undefined || output !== undefined;
   const row = (
     <>
-      <Icon className="size-3.5 shrink-0 text-muted-foreground" />
+      <Icon name={icon} className="size-3.5 shrink-0 text-muted-foreground" />
       <span className={cn("shrink-0 font-medium text-muted-foreground", quiet && "opacity-60")}>{label}</span>
       {badge}
       <span className="flex min-w-0 flex-1 items-center">{children}</span>
       <StatusSlot status={status} />
       {interactive && (
-        <ChevronRight
+        <Icon
+          name="disclosure"
           className={cn(
             "size-3.5 shrink-0 text-muted-foreground transition-transform",
             onTap === undefined && open && "rotate-90",
@@ -1361,7 +1533,7 @@ function LineTool({
           type="button"
           aria-expanded={onTap === undefined ? open : undefined}
           onClick={() => (onTap !== undefined ? onTap() : setOpen(!open))}
-          className="flex min-h-11 w-full min-w-0 items-center gap-2 rounded-md px-2 text-left text-xs transition-colors active:bg-muted focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+          className={cn("flex min-h-11 w-full min-w-0 items-center gap-2 rounded-md px-2 text-left text-xs transition-colors active:bg-muted", FOCUS_RING, HOVER_FILL)}
         >
           {row}
         </button>
@@ -1423,7 +1595,7 @@ function CommandBlock({ command, output, preview }: { command: string; output?: 
             onClick={() => setOpen(!open)}
             className={cn(FOLD_ROW, "flex-1 tabular-nums")}
           >
-            <ChevronRight className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
+            <Icon name="disclosure" className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
             {open ? t("chat.card.output.hide") : tn("chat.card.output.show", lines.length)}
           </button>
           {open && lines.length > TAIL && (

@@ -5,6 +5,26 @@ extensions, and npm lists many. So `ask.ts` reads every one of them by shape and
 none (`.adr/0098`). This file holds the evidence for each rule: the captures, the source lines read,
 and the live probes.
 
+## Why one reader, and the structured path not taken (ADR 0098)
+
+The road refused is one grammar per extension. PR 397 brought a `pi` adapter with recipes for one
+question extension and issue 412 brought one for OmO's built-in ask, and the two cannot both be
+registered. The screens differ in what the keys do: on stock pi Enter selects and digits do nothing,
+on OmO a digit answers one question and Enter means "next", and on OmO's multi-select Enter toggles.
+A recipe copied from one screen to another answers the wrong thing. So one reader serves every
+pi-family question screen, names no extension, and takes every key from the footer. A new extension
+gets buttons when its screen has this shape and its footer uses these words; one with other words
+stays raw until its footer is read.
+
+The screen is a fallback, not the goal. A Collie-owned stock pi extension can see every tool call as
+data through pi's `tool_call` event (`toolName`, `input`), but no pi API lets it answer another
+extension's `ctx.ui.custom` dialog, so answers to those stay keys. OmO's built-in ask also publishes
+the open question on an authenticated local control endpoint (`<agentDir>/rpc/tui/*.sock`, a 0600
+secret, `get_state` and `subscribe` to read, `extension_ui_response` to answer, per senpi's
+`docs/rpc.md`). That is a structured path for OmO, read from the source and not yet verified. Taking
+it is a separate decision, because an answer through it is an action from an emitter (ADR 0024).
+Every pi screen without such a path keeps this reader.
+
 ## The screens in the corpus
 
 | Screen | Footer | Plan | Proof |
@@ -77,6 +97,18 @@ Read from source, not captured:
 Unnumbered rows are read at column 1 only, never beside a tab strip, with no trailer row (a label
 long enough to wrap comes back at column 1 and declines), and lift by plan (a) only.
 
+A description long enough to wrap (issue 746, gentle-pi 4.7.0 on pi 1.5.0, the report's options had
+two to six rows each) is read from source, not captured. gentle-pi 4.7.0 `lib/native-choice-list.ts`
+still draws `${prefix}${label}\n   ${description}` in a `Text` with one column of padding, and pi-tui
+1.5.0's `wrapTextWithAnsi` breaks between words, drops the space it broke on and keeps no indent, so
+the first description row stands four columns in and every later one at column 1, the padding column.
+Until then `readUnnumbered` stopped at that row and the screen read as an unread dialog: no option in
+the dock. A row at column 1 now joins the description when a description row stands right over it
+(`WRAPPED_DESCRIPTION_ROW`); straight under a label it is still a wrapped label and declines.
+`unnumberedStart` crosses such a run going up only when a description row tops it, so the title over
+the first option stays the question. The screen in the tests is the capture with long descriptions
+wrapped as the source draws them (`web/src/test/pi-wrapped-choice.ts`).
+
 ### pi's permission gate: a title of several rows (2026-10-17)
 
 pi's stock example `examples/extensions/permission-gate.ts` (the same file in 0.87.1 and 1.3.0) asks
@@ -133,6 +165,15 @@ pointer, so `coreSignature` blanks the note rows; without it the walk pair would
 dialog. The pair is in `walk-pairs.ts`.
 
 Not proven: a walked tap on this screen end to end through the phone.
+
+gentle-pi 4.6.0 on pi 1.5.0 (issue 712, `pi--v150-gentle-review-consent-*.txt`) changed two things, and
+`ask.ts` reads both by shape. The `Effect:` paragraph wraps under its label, so a continuation row hangs
+by the label's width (`Effect: ` is eight columns) and `framelessNote` accepts rows at exactly that
+indent, inside the same three-row cap. And one status row stands under the footer: `framelessFooter`
+takes the row above one painted status row (as `paintedStatus` says, no rule, not ending like a shell
+prompt), with at most one blank row between; the status row is outside the signature. A widget row
+at an indent straight over the title no longer joins the header block. With Gentle Shell's side rail
+beside the dialog (issue 710, open) the rows are cut by the rail and the screen stays raw.
 
 ## OmO, probed by the PR 412 author
 
@@ -240,6 +281,25 @@ and the audit line carries the columns. A first attempt was refused at entry, co
 the title's countdown went from `30m` to `29m` between the read and the tap. On a 20-row pane the
 same question lost its bottom rule off the screen; see the next section.
 
+## Gentle Shell's side rail
+
+gentle-pi draws a side rail at the right on a pane of 140 columns or more. pi's content is narrowed to
+W columns, two columns stay blank, and from column W + 2 the rail stacks its boxes from the top of
+the screen, as tall as its boxes and not as the pane. On a short pane the boxes run down beside a
+dialog: a framed dialog's top rule then carries a rail row two columns after its run, and a frameless
+dialog's rows carry rail text after column 0 (issues 710, 778). OmO's signs above do not hold, because
+the run is not followed by text and no tail frame is found.
+
+`rail.ts` proves the band from the screen alone: one left and one right column for every row of one
+run, a matching pair of box glyphs in one painted colour on each row, blank cells in the two gap
+columns, nothing right of the rail anywhere on the screen, whole boxes in order, and nothing past W on
+any row under the run. Then the dialog readers read the rows cut at W, and a question that starts
+inside the run binds to columns 0 to W, as beside OmO's panel. A question above the run or under it,
+and every editor reader, read the screen as it is. When the band is not proven (a plain read, round
+corners, a row that runs into the gap, a glyph right of the rail), the screen reads as before.
+Captured: gentle-pi 4.6.0 at 198 columns (W 136) and 4.2.0 at 199 columns (W 137). The framed dialogs
+beside the rail are derived (fixtures README); no live tap went through the rail.
+
 ## A dialog taller than the pane
 
 OmO's fullscreen mode draws a dialog from the top down. On a short pane (an 18-row `/tree`, a
@@ -315,6 +375,10 @@ to honour `NO_COLOR`, capture it first, then read it.
 - Multi-select on any pi screen. The only evidence for a Space-then-Enter recipe is the PR 397
   extension, and OmO's Enter toggles. It stays raw until a published extension proves the recipe.
 - OmO with several questions, or with an answered question.
+- A framed dialog beside Gentle Shell's side rail: no capture, the fixtures are derived from the
+  frameless capture's rail and the widths of issue 710. pi's editor beside the rail is read as the
+  whole screen, as before; no capture shows it there. Round corners and other pane widths than 198 and
+  199 are not captured.
 - A Submit page or a walked question beside OmO's side panel: no capture. Only OmO's one-question
   digit card is proven there.
 - A dialog taller than the pane whose options are on the screen but whose footer is not: Escape

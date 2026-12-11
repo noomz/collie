@@ -1,13 +1,14 @@
 import { http, HttpResponse } from "msw";
 
 import { server } from "@/test/setup";
-import { fixtureCrewSnapshot, fixtureSnapshot } from "@/test/handlers";
+import { fixtureCrewSnapshot, fixturePin, fixtureSnapshot, heldMessagePins, messagePinItemIds, setMessagePins } from "@/test/handlers";
 import { __resetConnectionHealth, isLostLatched, lastHealthyAt, markWake, NETWORK_LATCH_MS } from "./connection-health";
 import { isConnecting } from "./connection";
 import { DEAD_DEBOUNCE_MS, isLive, resetLiveness } from "./liveness";
 import { resetBasePathForTests } from "./base-path";
 import { burstPaneId, resetPollIntent, sendCount } from "./poll-intent";
 import { setDeviceToken } from "./pairing";
+import { asJsonObject, asJsonString, type JsonValue } from "./json";
 import { resetServerClockForTests, serverSkewMs } from "./server-clock";
 import {
   apiErrorFields,
@@ -16,11 +17,14 @@ import {
   checkRun,
   clearRecentRuns,
   createTab,
+  createWorkspace,
   fetchChat,
   fetchConfig,
   fetchFileImage,
   fetchHistory,
   fetchPane,
+  fetchPanePin,
+  fetchPanePins,
   fetchPaneWalky,
   fetchSnapshot,
   filesImagePath,
@@ -28,11 +32,15 @@ import {
   POLL_TIMEOUT_MS,
   readFailureKind,
   imageSrc,
+  launch,
   refreshNow,
   removeRecentRun,
   sendKeys,
+  setPaneSeen,
   startLaunch,
   fetchWalkyWho,
+  pinItem,
+  postArrived,
   postWalky,
   sendReply,
   textBeforeLastSend,
@@ -40,6 +48,7 @@ import {
   sttTimeoutFor,
   startRun,
   transcribeAudio,
+  unpinItem,
   fetchSttHost,
   fetchSttModel,
   fetchWhistleStatus,
@@ -167,6 +176,28 @@ describe("api client", () => {
       ok: false,
       error: "prompt changed",
       code: "prompt_changed",
+    });
+  });
+
+  // The person's "It arrived" (M102 spec 01): a write by pane, so the crew link can carry it.
+  describe("postArrived", () => {
+    it("posts the request id to the pane's arrived route under the scope, and is true on a 200", async () => {
+      const seen: { path: string; search: string; body: JsonValue | undefined }[] = [];
+      server.use(
+        http.post(/\/api\/pane\/[^/]+\/arrived$/, async ({ request }) => {
+          const url = new URL(request.url);
+          // SAFETY: `Response.json()` output IS a JsonValue by construction.
+          seen.push({ path: url.pathname, search: url.search, body: (await request.json()) as JsonValue });
+          return HttpResponse.json({ word: "arrived" });
+        }),
+      );
+      await expect(postArrived("w1:p1", "req-000001", { host: "laptop" })).resolves.toBe(true);
+      expect(seen).toEqual([{ path: "/api/pane/w1%3Ap1/arrived", search: "?host=laptop", body: { requestId: "req-000001" } }]);
+    });
+
+    it("throws on a refusal: a send that did not end unknown, a second mark", async () => {
+      server.use(http.post(/\/api\/pane\/[^/]+\/arrived$/, () => new HttpResponse("this send is already marked", { status: 409 })));
+      await expect(postArrived("w1:p1", "req-000002")).rejects.toThrow();
     });
   });
 
@@ -847,12 +878,12 @@ describe("the Whistle calls", () => {
     expect(seen).toEqual(["GET /api/stt/whistle", "POST /api/stt/whistle", "DELETE /api/stt/whistle"]);
   });
 
-  it("reads and switches the host's provider; Codex carries the consent id, the others carry none", async () => {
+  it("reads and switches the host's provider; the body carries the provider and nothing else", async () => {
     const HOST = {
       provider: "none",
       available: false,
       configuredBy: "none",
-      switchable: { whistle: { ok: true }, codex: { ok: true }, off: { ok: true } },
+      switchable: { whistle: { ok: true }, off: { ok: true } },
     };
     const bodies: unknown[] = [];
     server.use(
@@ -865,12 +896,7 @@ describe("the Whistle calls", () => {
     expect((await fetchSttHost()).provider).toBe("none");
     await setSttHost("whistle");
     await setSttHost("off");
-    await setSttHost("codex", "codex-consent-80d08bef89cd");
-    expect(bodies).toEqual([
-      { provider: "whistle" },
-      { provider: "off" },
-      { provider: "codex", consent: "codex-consent-80d08bef89cd" },
-    ]);
+    expect(bodies).toEqual([{ provider: "whistle" }, { provider: "off" }]);
   });
 
   it("carries the host's refusal code, so Settings can say it in the operator's language", async () => {
@@ -1023,6 +1049,19 @@ describe("fetchChat", () => {
     const before = captureChat("chat-before");
     await fetchChat("chat-before", { before: { seq: 1_000_000, uuid: "u-1" } });
     expect(before.asked).toEqual(["?before=1000000%3Au-1"]);
+  });
+
+  it("asks for a page of fewer prompts when the caller wants a small first paint", async () => {
+    const small = captureChat("chat-turns");
+    await fetchChat("chat-turns", { turns: 1 });
+    expect(small.asked).toEqual(["?turns=1"]);
+    // It rides along with a cursor and a limit, and a zero is not sent (the bridge would read it as absent).
+    const cursor = captureChat("chat-turns-before");
+    await fetchChat("chat-turns-before", { limit: 1, turns: 2, before: { seq: 5, uuid: "u-5" } });
+    expect(cursor.asked).toEqual(["?limit=1&turns=2&before=5%3Au-5"]);
+    const zero = captureChat("chat-turns-zero");
+    await fetchChat("chat-turns-zero", { turns: 0 });
+    expect(zero.asked).toEqual([""]);
   });
 
   it("marks the pane seen — watching a session is looking at the pane", async () => {
@@ -1184,7 +1223,7 @@ describe("one-off runs and their history (ADR 0095)", () => {
   afterEach(() => vi.restoreAllMocks());
 
   function capture() {
-    const calls: Array<{ url: string; method: string | undefined; body: unknown }> = [];
+    const calls: Array<{ url: string; method: string | undefined; body: JsonValue | undefined }> = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       calls.push({ url: String(input), method: init?.method, body: init?.body == null ? undefined : JSON.parse(String(init.body)) });
       return new Response(JSON.stringify({ ok: true, removed: 1 }), { status: 200, headers: { "content-type": "application/json" } });
@@ -1210,6 +1249,32 @@ describe("one-off runs and their history (ADR 0095)", () => {
       { url: "/api/launch?host=badger", method: "POST", body: { starter: "notes-new", requestId: "id-3" } },
       { url: "/api/launch", method: "POST", body: { command: "htop", requestId: "id-4", cwd: "~/src/app" } },
     ]);
+  });
+
+  it("a quick launch, a tab create and a space create each carry a request id, a fresh one per call (M100 spec 04)", async () => {
+    const calls = capture();
+    await launch("claude", "w1:p1", { host: "badger" });
+    await launch("claude");
+    await createTab("w1", { cwd: "~/src/app" }, { host: "badger" });
+    await createWorkspace({ label: "x" });
+    const bodies = calls.map((call) => asJsonObject(call.body) ?? {});
+    const ids = bodies.map((body) => asJsonString(body.requestId));
+    for (const id of ids) expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u);
+    expect(new Set(ids).size).toBe(4);
+    expect(bodies.map(({ requestId: _id, ...rest }) => rest)).toEqual([
+      { command: "claude", paneId: "w1:p1" },
+      { command: "claude" },
+      { workspaceId: "w1", cwd: "~/src/app" },
+      { label: "x" },
+    ]);
+  });
+
+  it("a request id the caller names is the one sent", async () => {
+    const calls = capture();
+    await launch("claude", undefined, undefined, "id-9");
+    await createTab("w1", { requestId: "id-10" });
+    await createWorkspace({ requestId: "id-11" });
+    expect(calls.map((call) => asJsonString(asJsonObject(call.body)?.requestId))).toEqual(["id-9", "id-10", "id-11"]);
   });
 
   it("checkRun posts the line to that machine's check and returns its answer, a read that sends nothing else", async () => {
@@ -1284,11 +1349,17 @@ describe("cancelHeldSend (M56 spec 15)", () => {
     await expect(cancelHeldSend("req00001", "w1:p1")).rejects.toMatchObject({ status: 502 });
   });
 
-  it("never leaves this machine: a crew member's pane throws before any request", async () => {
-    const urls: string[] = [];
-    server.use(http.delete("/api/send/:id", ({ request }) => (urls.push(request.url), HttpResponse.json({ result: "cancelled" }))));
-    await expect(cancelHeldSend("req00001", "w1:p1", { host: "badger" })).rejects.toMatchObject({ status: 400 });
-    expect(urls).toEqual([]);
+  it("a crew member's pane goes through the pane route the lead forwards, never /api/send (issue 740)", async () => {
+    const local: string[] = [];
+    const forwarded: string[] = [];
+    server.use(
+      http.delete("/api/send/:id", ({ request }) => (local.push(request.url), HttpResponse.json({ result: "cancelled" }))),
+      http.delete("/api/pane/:pane/held", ({ request }) => (forwarded.push(request.url), HttpResponse.json({ result: "dismissed" }))),
+    );
+    await expect(cancelHeldSend("req00001", "w1:p1", { host: "badger" })).resolves.toEqual({ result: "dismissed" });
+    expect(local).toEqual([]);
+    expect(forwarded).toHaveLength(1);
+    expect(forwarded[0]).toMatch(/\/api\/pane\/w1%3Ap1\/held\?request=req00001&host=badger$/u);
   });
 });
 
@@ -1324,9 +1395,146 @@ describe("the walky talky routes (M62)", () => {
   });
 
   it("hands back the skipped shell panes and the refusal counts when the bridge sends them", async () => {
-    const skipped = [{ address: "bluefin/w1:p2", memberId: "bluefin", machine: "bluefin", label: "zsh" }];
+    const skipped = [{ address: "lodge/w1:p2", memberId: "lodge", machine: "lodge", label: "zsh" }];
     const refusals = { counts: { "rate limit": 3 }, since: 1_700_000_000_000 };
     server.use(http.get("/api/walky/who", () => HttpResponse.json({ targets: [], skipped, refusals })));
     await expect(fetchWalkyWho()).resolves.toEqual({ targets: [], skipped, refusals });
+  });
+});
+
+describe("the pinned messages routes (M90)", () => {
+  it("lists a pane's pins newest first with an excerpt and no text, on the pane's own host", async () => {
+    const urls: string[] = [];
+    setMessagePins([fixturePin({ itemId: "u1:0", pinnedAt: 1 }), fixturePin({ itemId: "u2:0", pinnedAt: 2, text: "x".repeat(900) })]);
+    server.use(
+      http.get(/\/api\/pane\/[^/]+\/pins/, ({ request }) => {
+        urls.push(request.url);
+        return undefined;
+      }),
+    );
+    const rows = await fetchPanePins({ host: "badger" }, "w1:p1");
+    expect(urls).toEqual(["http://localhost:3000/api/pane/w1%3Ap1/pins?host=badger"]);
+    expect(rows.map((row) => row.itemId)).toEqual(["u2:0", "u1:0"]);
+    expect(rows[0]).toMatchObject({ textLength: 900 });
+    expect(rows[0]!.excerpt).toHaveLength(400);
+    expect(rows[0]).not.toHaveProperty("text");
+  });
+
+  it("reads one pin whole by its id", async () => {
+    setMessagePins([fixturePin({ itemId: "u1:0", id: "p1", text: "all of it" })]);
+    await expect(fetchPanePin(undefined, "w1:p1", "p1")).resolves.toMatchObject({ id: "p1", text: "all of it" });
+    await expect(fetchPanePin(undefined, "w1:p1", "nope")).rejects.toMatchObject({ status: 404 });
+  });
+
+  it("pins a block by its item id alone and hands back the pin, a second time as well", async () => {
+    const first = await pinItem({ host: "badger" }, "w1:p1", "u1:0");
+    const again = await pinItem({ host: "badger" }, "w1:p1", "u1:0");
+    expect(again.id).toBe(first.id);
+    expect(messagePinItemIds()).toEqual(["u1:0", "u1:0"]);
+    expect(heldMessagePins()).toHaveLength(1);
+  });
+
+  it("drops a pin with a DELETE on the pin id", async () => {
+    setMessagePins([fixturePin({ itemId: "u1:0", id: "p1" })]);
+    await expect(unpinItem(undefined, "w1:p1", "p1")).resolves.toBeUndefined();
+    expect(heldMessagePins()).toEqual([]);
+  });
+
+  it("throws a refusal that keeps the machine's pin.* code, and a plain 404 that has none", async () => {
+    server.use(
+      http.post(/\/api\/pane\/w1%3Ap1\/pins/, () => HttpResponse.json({ error: "pin.cap", code: "pin.cap", message: "full" }, { status: 409 })),
+      http.post(/\/api\/pane\/w1%3Ap2\/pins/, () => new HttpResponse("not found", { status: 404 })),
+    );
+    const capped = await pinItem(undefined, "w1:p1", "u1:0").catch(<TThrown,>(e: TThrown) => e);
+    expect(apiErrorFields(capped)?.code).toBe("pin.cap");
+    const older = await pinItem(undefined, "w1:p2", "u1:0").catch(<TThrown,>(e: TThrown) => e);
+    expect(apiErrorFields(older)?.code).toBeUndefined();
+    expect(older).toMatchObject({ status: 404 });
+  });
+});
+
+describe("setPaneSeen", () => {
+  it("reads the receipt, and recovers each coded refusal (400, 404, 409) into { ok: false, code, error }", async () => {
+    server.use(http.post(/\/api\/pane\/[^/]+\/seen$/, () => HttpResponse.json({ ok: true, seen: false, changed: true, requestId: "0b9e6a1c-3f2d" })));
+    await expect(setPaneSeen("w1:p1", false)).resolves.toEqual({ ok: true, seen: false, changed: true, requestId: "0b9e6a1c-3f2d" });
+    for (const [status, code] of [[400, "seen.bad_body"], [404, "seen.not_found"], [409, "seen.not_agent"], [409, "seen.not_settled"]] as const) {
+      server.use(http.post(/\/api\/pane\/[^/]+\/seen$/, () => HttpResponse.json({ ok: false, code, error: "the bridge's words" }, { status })));
+      await expect(setPaneSeen("w1:p1", true)).resolves.toEqual({ ok: false, code, error: "the bridge's words" });
+    }
+  });
+
+  it("throws on a 404 with no code: an older bridge has no route, and a client reads paneSeen first", async () => {
+    server.use(http.post(/\/api\/pane\/[^/]+\/seen$/, () => new HttpResponse("not found", { status: 404 })));
+    await expect(setPaneSeen("w1:p1", true)).rejects.toThrow(/404/);
+  });
+
+  it("posts { seen } to /api/pane/:id/seen with scope and closes pane notifications only on seen === true success", async () => {
+    const calls: Array<{ url: string; body: unknown }> = [];
+    const close = vi.fn();
+    Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true,
+      value: {
+        getRegistration: async () => ({
+          getNotifications: async () => [{ data: { paneId: "w1:p1", host: "badger" }, close }],
+        }),
+      },
+    });
+    server.use(
+      http.post(/\/api\/pane\/[^/]+\/seen$/, async ({ request }) => {
+        calls.push({ url: request.url, body: await request.json() });
+        return HttpResponse.json({ ok: true });
+      }),
+    );
+
+    try {
+      await expect(setPaneSeen("w1:p1", false, { host: "badger" })).resolves.toEqual({ ok: true });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(close).not.toHaveBeenCalled();
+
+      await expect(setPaneSeen("w1:p1", true, { host: "badger" })).resolves.toEqual({ ok: true });
+      await vi.waitFor(() => expect(close).toHaveBeenCalledOnce());
+
+      expect(calls).toEqual([
+        { url: "http://localhost:3000/api/pane/w1%3Ap1/seen?host=badger", body: { seen: false } },
+        { url: "http://localhost:3000/api/pane/w1%3Ap1/seen?host=badger", body: { seen: true } },
+      ]);
+    } finally {
+      Reflect.deleteProperty(navigator, "serviceWorker");
+    }
+  });
+
+  it("recovers a 409 plain-text or JSON refusal into { ok: false, error } without closing notifications", async () => {
+    const close = vi.fn();
+    Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true,
+      value: {
+        getRegistration: async () => ({
+          getNotifications: async () => [{ data: { paneId: "w1:p1" }, close }],
+        }),
+      },
+    });
+    server.use(
+      http.post(/\/api\/pane\/[^/]+\/seen$/, () => new HttpResponse("pane is not settled", { status: 409 })),
+    );
+
+    try {
+      await expect(setPaneSeen("w1:p1", true)).resolves.toEqual({ ok: false, error: "pane is not settled" });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(close).not.toHaveBeenCalled();
+
+      server.use(
+        http.post(/\/api\/pane\/[^/]+\/seen$/, () =>
+          HttpResponse.json({ ok: false, error: "unknown session: work", code: "session.unknown", detail: { session: "work" } }, { status: 409 }),
+        ),
+      );
+      await expect(setPaneSeen("w1:p1", false)).resolves.toEqual({
+        ok: false,
+        error: "unknown session: work",
+        code: "session.unknown",
+        detail: { session: "work" },
+      });
+    } finally {
+      Reflect.deleteProperty(navigator, "serviceWorker");
+    }
   });
 });

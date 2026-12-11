@@ -1,16 +1,19 @@
 import { useState } from "react";
-import { ChevronRight, Info, TriangleAlert, User, Wrench } from "lucide-react";
+import { Icon } from "@/components/icons/icon";
 
 import { AgentIcon } from "@/components/agent-icon";
+import { DividedLine } from "@/components/ui/divided-line";
 import { JournalImage } from "@/components/journal-image";
 import { MarkdownText } from "@/components/markdown-text";
 import { cn } from "@/lib/utils";
+import { FOCUS_RING_INSET } from "@/components/ui/button";
 import { splitHighlight } from "@/lib/transcript-search";
 import type { Scope } from "@/lib/scope";
 import type { TranscriptEntry, TranscriptPart } from "@/lib/types";
 import { getLocaleSnapshot, t, tn } from "@/lib/i18n";
 import { useDashPrefs } from "@/hooks/use-dash-prefs";
 import { useLocale } from "@/hooks/use-locale";
+import { USER_WELL, USER_WELL_HUG } from "@/components/user-well";
 
 // Renders an agent transcript — the conversation history a Claude pane's terminal structurally
 // cannot hold (it runs on the alternate screen, which keeps no scrollback ring; see
@@ -50,7 +53,7 @@ function Highlight({ text, query }: { text: string; query: string }) {
     <>
       {pieces.map((piece, i) =>
         piece.hit ? (
-          <mark key={i} className="rounded-sm bg-amber-300/70 text-inherit dark:bg-amber-500/40">
+          <mark key={i} className="rounded-sm bg-find text-inherit">
             {piece.text}
           </mark>
         ) : (
@@ -94,12 +97,12 @@ function ToolPart({
         onClick={() => expandable && setToggled({ query: q, open: !open })}
         disabled={!expandable}
         aria-expanded={expandable ? open : undefined}
-        className="flex w-full items-center gap-1.5 px-2 py-1.5 text-left disabled:opacity-100"
+        className={cn("flex w-full items-center gap-1.5 px-2 py-1.5 text-left disabled:opacity-100 enabled:hover:bg-accent", FOCUS_RING_INSET)}
       >
         {isError ? (
-          <TriangleAlert className="size-3.5 shrink-0 text-destructive" />
+          <Icon name="error" className="size-3.5 shrink-0 text-destructive" />
         ) : (
-          <Wrench className="size-3.5 shrink-0 text-muted-foreground" />
+          <Icon name="tool" className="size-3.5 shrink-0 text-muted-foreground" />
         )}
         <span className="shrink-0 font-mono text-xs font-semibold">{part.name}</span>
         {part.summary && (
@@ -109,7 +112,8 @@ function ToolPart({
           </span>
         )}
         {expandable && (
-          <ChevronRight
+          <Icon
+            name="disclosure"
             className={`size-3.5 shrink-0 text-muted-foreground transition-transform ${open ? "rotate-90" : ""}`}
           />
         )}
@@ -197,10 +201,10 @@ function Turn({
   // asked for it, the page keeps the place it happened and none of the text.
   if (entry.role === "summary" && !drawCompactions) {
     return (
-      <p className="py-1 text-center text-xs text-muted-foreground">
+      <DividedLine>
         {t("transcript.summaryLabel")}
         {time && ` · ${time}`}
-      </p>
+      </DividedLine>
     );
   }
 
@@ -210,7 +214,7 @@ function Turn({
     return (
       <div className="rounded-lg border border-dashed bg-muted/30 px-3 py-2">
         <div className="mb-1 flex items-center gap-1.5 text-[11px] font-semibold label-caps text-muted-foreground">
-          <Info className="size-3" />
+          <Icon name="info" className="size-3" />
           {entry.role === "summary" ? t("transcript.summaryLabel") : t("transcript.systemLabel")}
           {time && ` · ${time}`}
         </div>
@@ -226,18 +230,31 @@ function Turn({
   // grey. Chat's stream draws the same well for the same reason (chat-cards.tsx § UserTurn) — one
   // treatment, two surfaces. Orange and not the info blue: inline code owns that blue, and a code
   // chip inside a user turn would otherwise sit on a ground of its own hue.
+  //
+  // The well hugs its text, at the right, and has no caption row: the speaker is named for the
+  // screen reader alone. This page's parts are blocks, so the time cannot float in the last line
+  // as Chat's does; it is the well's last row instead.
+  if (isUser) {
+    return (
+      <div className={cn(USER_WELL, USER_WELL_HUG)}>
+        <span className="sr-only">{t("transcript.youLabel")}</span>
+        <div className="space-y-1.5">
+          {entry.parts.map((part, i) => (
+            <Part key={i} part={part} query={query} scope={scope} fromAgent={false} />
+          ))}
+        </div>
+        {showHeader && time !== "" && (
+          <div className="mt-1 text-right font-sans text-[10px] font-medium tabular-nums text-status-working opacity-80">{time}</div>
+        )}
+      </div>
+    );
+  }
   return (
-    <div className={isUser ? "rounded-lg border border-status-working/25 bg-status-working/8 px-3 py-2" : "px-1"}>
+    <div className="px-1">
       {showHeader && (
         <div className="mb-1 flex items-center gap-1.5">
-          {isUser ? (
-            <User className="size-3.5 text-status-working" />
-          ) : (
-            <AgentIcon agent={agent ?? "claude"} className="size-4" />
-          )}
-          <span className={`text-[11px] font-semibold label-caps ${isUser ? "text-status-working" : "text-muted-foreground"}`}>
-            {isUser ? t("transcript.youLabel") : (agent ?? t("transcript.agentFallback"))}
-          </span>
+          <AgentIcon agent={agent ?? "claude"} className="size-4" />
+          <span className="text-[11px] font-semibold label-caps text-muted-foreground">{agent ?? t("transcript.agentFallback")}</span>
           {time && <span className="text-[11px] text-muted-foreground">{time}</span>}
         </div>
       )}
@@ -279,7 +296,7 @@ function HiddenTools({ count, onShow }: { count: number; onShow: () => void }) {
       // the transcript and not as an action the turn is offering.
       className="flex min-h-11 w-full items-center gap-2 text-left text-xs text-muted-foreground transition-colors active:bg-muted/60"
     >
-      <Wrench aria-hidden className="size-3.5 shrink-0" />
+      <Icon name="tool" aria-hidden className="size-3.5 shrink-0" />
       {tn("transcript.tools.hidden", count)}
     </button>
   );
@@ -403,11 +420,7 @@ export function TranscriptView({
             )}
           >
             {newDay && (
-              <div className="flex items-center gap-2 pt-1">
-                <div className="h-px flex-1 bg-border" />
-                <span className="text-[11px] font-medium text-muted-foreground">{day}</span>
-                <div className="h-px flex-1 bg-border" />
-              </div>
+              <DividedLine>{day}</DividedLine>
             )}
             <TurnBody
               entry={entry}

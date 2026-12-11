@@ -38,6 +38,67 @@ function discover(roots: readonly string[]): NonNullable<JournalAdapter["discove
 
 afterEach(removeKiroSandboxes);
 
+// Reads /proc and spawns `sleep` and `sh`: Linux only, as Kiro discovery by ancestry is.
+const linuxTest = test.skipIf(process.platform !== "linux");
+
+describe("Kiro 3.10 process layout", () => {
+  linuxTest("the TUI script under runtime/<version>/ is recognised, and a lock held by its child names the session", async () => {
+    // Given: a lock held by a child of this process, and this process standing in for the TUI.
+    const root = await kiroSandbox();
+    const child = Bun.spawn(["sleep", "30"]);
+    try {
+      await session(root, ID, child.pid);
+      const argv = ["/home/operator/.local/share/kiro-cli/runtime/3.10.0-abc/bun", "--no-env-file", "/home/operator/.local/share/kiro-cli/runtime/3.10.0-abc/tui.js"];
+      // When / Then: the parent is the TUI, so the child's lock is its session.
+      expect(await discover([root])("/shared", { processes: [{ pid: process.pid, argv }] })).toEqual({ kind: "id", value: ID });
+      // A process that is not the lock holder's parent gets nothing.
+      expect(await discover([root])("/shared", { processes: [{ pid: process.pid + 100000, argv }] })).toBeNull();
+    } finally {
+      child.kill();
+    }
+  });
+
+  linuxTest("a lock the TUI holds itself wins over one held below it, as before 3.10", async () => {
+    // Given: the TUI's own lock (pre-3.10), and a nested Kiro run from its shell holding another.
+    const root = await kiroSandbox();
+    const child = Bun.spawn(["sleep", "30"]);
+    try {
+      await session(root, ID, process.pid);
+      await session(root, OTHER, child.pid);
+      // When / Then: the TUI's own session is the pane's, not the nested one.
+      expect(await discover([root])("/shared", { processes: [{ pid: process.pid, argv: TUI_ARGV }] })).toEqual({ kind: "id", value: ID });
+    } finally {
+      child.kill();
+    }
+  });
+
+  linuxTest("a herdr-core leader `kiro-cli` finds the lock held by a process below it", async () => {
+    // Given: herdr-core lists only the group leader, and the lock holder is its grandchild.
+    const root = await kiroSandbox();
+    const middle = Bun.spawn(["sh", "-c", "sleep 30 & wait"]);
+    let grandchild = 0;
+    try {
+      for (let tries = 0; tries < 50 && grandchild === 0; tries += 1) {
+        await Bun.sleep(20);
+        grandchild = Number((await Bun.file(`/proc/${middle.pid}/task/${middle.pid}/children`).text().catch(() => "")).trim().split(" ")[0] || 0);
+      }
+      await session(root, ID, grandchild);
+      // When / Then: this process is the leader `kiro-cli`, two parents above the lock holder.
+      expect(await discover([root])("/shared", { processes: [{ pid: process.pid, argv: ["kiro-cli"] }] })).toEqual({ kind: "id", value: ID });
+    } finally {
+      middle.kill();
+      // The `sleep` below `sh` outlives a kill of `sh`; end it too.
+      if (grandchild > 0) {
+        try {
+          process.kill(grandchild);
+        } catch {
+          // Already gone.
+        }
+      }
+    }
+  });
+});
+
 describe("Kiro V3 process-owned discovery", () => {
   test("two panes in the same cwd resolve different exact foreground PIDs", async () => {
     // Given: sessions share workspacePaths but their TUI locks belong to different processes.

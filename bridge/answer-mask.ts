@@ -12,19 +12,21 @@
 //
 // Pure: no disk, no clock, no config. The `COLLIE_REDACT` switch is the caller's.
 
-import type { ChangeCommitDiff, ChangeDiff, FileReadAnswer, FilesListing, PaneReadResponse } from "./types.ts";
+import type { ChangeCommitDiff, ChangeDiff, FileReadAnswer, FilesListing, PaneReadResponse, PaneRelation, RelationClaim, Suggestion } from "./types.ts";
 import { redactEntry } from "./journal/text.ts";
 import type { TranscriptEntry } from "./journal/types.ts";
+import type { ProgramStatus } from "./mux/program-status.ts";
 import { redactAnsi, redactText } from "./redact.ts";
 
 /**
  * A mirror read with its text masked. The grid keeps its escapes and its columns (`redactAnsi`), and
- * the unwrapped rows a split URL needs are masked as plain text. Key order is the body's own, so the
- * ETag hashed over it is stable.
+ * the unwrapped rows (`logicalText`, plain on a split-URL repair or SGR-styled under `?logical=1`)
+ * are masked on their plain text before any colour is kept (`redactAnsi(..., false)`). Key order is
+ * the body's own, so the ETag hashed over it is stable.
  */
 export function maskPaneRead<T extends PaneReadResponse>(body: T): T {
   const masked = { ...body, text: redactAnsi(body.text) };
-  if (body.logicalText !== undefined) masked.logicalText = redactText(body.logicalText);
+  if (body.logicalText !== undefined) masked.logicalText = redactAnsi(body.logicalText, false);
   return masked;
 }
 
@@ -53,11 +55,63 @@ export function maskFileBody<TAnswer extends FilesListing | FileReadAnswer>(answ
 }
 
 /**
- * A pane with the title a program in it set masked. Any program can write that title, so it can
- * hold a path, a command or a key; the operator's own label is not touched.
+ * A pane with the words a program set masked: the terminal title a program in the pane wrote, the
+ * title the agent gave its session in its journal (`agentTitle`), the free text of the program's own
+ * status record (`programStatus.msg` and `.title`, mux/program-status.ts) and the agent's suggested
+ * prompts. Each can hold a path, a command or a key; the operator's own label and the person's own name
+ * in the harness are not touched. A suggestion is a draft a person may send, so a masked one would put
+ * mask characters into the draft: a suggestion the mask would change is dropped, the others stay in
+ * order, and a pane left with none loses the key.
  */
-export function maskTerminalTitle<P extends { terminalTitle?: string }>(pane: P): P {
-  return pane.terminalTitle === undefined ? pane : { ...pane, terminalTitle: redactText(pane.terminalTitle) };
+export function maskTerminalTitle<P extends PaneTitles>(pane: P): P {
+  const titled = pane.terminalTitle === undefined ? pane : { ...pane, terminalTitle: redactText(pane.terminalTitle) };
+  const named = titled.agentTitle === undefined ? titled : { ...titled, agentTitle: redactText(titled.agentTitle) };
+  const said = named.programStatus === undefined ? named : { ...named, programStatus: maskProgramStatus(named.programStatus) };
+  const worded = said.suggestions === undefined ? said : withSuggestions(said, maskSuggestions(said.suggestions));
+  return maskRelationRole(worded);
+}
+
+/** The pane fields {@link maskTerminalTitle} reaches. */
+interface PaneTitles {
+  terminalTitle?: string;
+  agentTitle?: string;
+  programStatus?: ProgramStatus;
+  relation?: PaneRelation;
+  relationClaim?: RelationClaim;
+  suggestions?: readonly Suggestion[];
+}
+
+/**
+ * The role a program wrote on its pane (ADR 0204) masked, in the resolved relation and in the raw claim
+ * that rides to a lead. The ids are the producer's opaque words and the grammar already keeps them short;
+ * the role is a free word, so it takes the title's mask.
+ */
+function maskRelationRole<P extends PaneTitles>(pane: P): P {
+  const role = pane.relation?.role;
+  const related = pane.relation === undefined || role === undefined ? pane : { ...pane, relation: { ...pane.relation, role: redactText(role) } };
+  const claim = related.relationClaim;
+  const tag = claim?.tag;
+  if (claim === undefined || tag?.role === undefined) return related;
+  return { ...related, relationClaim: { ...claim, tag: { ...tag, role: redactText(tag.role) } } };
+}
+
+/** The suggestions the mask leaves as they are; one it would change is dropped, not masked. */
+function maskSuggestions(list: readonly Suggestion[]): Suggestion[] {
+  return list.filter((suggestion) => redactText(suggestion.text) === suggestion.text);
+}
+
+/** The pane with `kept` as its suggestions, or with no such key when none are left. */
+function withSuggestions<P extends { suggestions?: readonly Suggestion[] }>(pane: P, kept: readonly Suggestion[]): P {
+  const { suggestions: _dropped, ...rest } = pane;
+  // SAFETY: `rest` is `pane` without its `suggestions`, and `suggestions` is optional on `P`, so both branches
+  // are a `P`; TypeScript cannot see through the rest of a generic.
+  return (kept.length === 0 ? rest : { ...rest, suggestions: kept }) as P;
+}
+
+/** A status record with its two free-text fields masked. Its words and its number are the protocol's. */
+function maskProgramStatus(record: ProgramStatus): ProgramStatus {
+  const said = record.msg === undefined ? record : { ...record, msg: redactText(record.msg) };
+  return said.title === undefined ? said : { ...said, title: redactText(said.title) };
 }
 
 /**
@@ -98,8 +152,7 @@ export function maskJobList<T extends { id: string; label: string; command: stri
 }
 
 /** The pane fields an agent or a program wrote, which the mask reaches. */
-interface PaneWords {
-  terminalTitle?: string;
+interface PaneWords extends PaneTitles {
   todos?: readonly { text: string; activeForm?: string }[];
   subagents?: readonly { description: string }[];
   jobs?: readonly { id: string; label: string; command: string }[];
@@ -121,7 +174,7 @@ function maskPaneWords<P extends PaneWords>(pane: P): P {
 export function maskSnapshotTitles<
   S extends {
     agents: readonly PaneWords[];
-    shellPanes: readonly { terminalTitle?: string }[];
+    shellPanes: readonly PaneTitles[];
   },
 >(snapshot: S): S {
   return { ...snapshot, agents: snapshot.agents.map(maskPaneWords), shellPanes: snapshot.shellPanes.map(maskTerminalTitle) };
@@ -134,4 +187,31 @@ export function maskSnapshotTitles<
  */
 export function maskSentAnswer<T extends { entries: readonly { line: string }[] }>(answer: T): T {
   return { ...answer, entries: answer.entries.map((entry) => ({ ...entry, line: redactText(entry.line) })) };
+}
+
+/** The words of one pin (M90): its text or, in a list, its excerpt; its anchor; and the one-line input of a tool card. */
+interface PinWords {
+  text?: string;
+  excerpt?: string;
+  anchor?: string;
+  tool?: { name: string; input?: string };
+}
+
+/**
+ * A pin with every word that leaves it masked. The file keeps the log's own words; only what leaves is
+ * masked. Each mask is as wide as what it hides, so a `textLength` beside them stays true.
+ */
+export function maskPin<P extends PinWords>(pin: P): P {
+  const masked = { ...pin };
+  if (pin.text !== undefined) masked.text = redactText(pin.text);
+  if (pin.excerpt !== undefined) masked.excerpt = redactText(pin.excerpt);
+  if (pin.anchor !== undefined) masked.anchor = redactText(pin.anchor);
+  if (pin.tool?.input === undefined) return masked;
+  return { ...masked, tool: { ...pin.tool, input: redactText(pin.tool.input) } };
+}
+
+/** A pins answer, the list of a GET or the one pin of a POST or a GET by id, with every pin masked. */
+export function maskPinsAnswer<T extends { pins?: readonly PinWords[]; pin?: PinWords }>(answer: T): T {
+  const listed = answer.pins === undefined ? answer : { ...answer, pins: answer.pins.map(maskPin) };
+  return listed.pin === undefined ? listed : { ...listed, pin: maskPin(listed.pin) };
 }

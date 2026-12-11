@@ -10,6 +10,7 @@
 
 import type { CacheProbe, ChoiceOnly } from "../cache/engine.ts";
 import type { Cursor, ReadSince } from "./cursor.ts";
+import type { NameReading } from "../session-title.ts";
 import type { RowReducer } from "./reduce.ts";
 import type { ToolCall } from "./tool-call.ts";
 
@@ -37,13 +38,22 @@ export type PaneScreen = () => Promise<string | null>;
 
 /** One renderable piece of a turn. Deliberately small — the phone renders these as text nodes. */
 export type TranscriptPart =
-  | { kind: "text"; text: string; truncated?: boolean }
   /**
-   * Extended-thinking text. Whether this ever carries anything is per-harness: Claude Code persists
-   * `thinking` blocks with the text stripped (empty every time), while Codex and pi both write real
-   * reasoning summaries. The branch is universal; only the harnesses that fill it differ.
+   * `recap`: the harness wrote this text to the person as a recap of the session when they came back to it, not as a
+   * reply to a prompt. Claude Code writes it as a `system` row of subtype `away_summary` and prints it as
+   * `※ recap: …` (2.1.34x). Chat draws it apart from replies; every other reader takes it as the agent's text.
    */
-  | { kind: "thinking"; text: string; truncated?: boolean }
+  | { kind: "text"; text: string; truncated?: boolean; recap?: true }
+  /**
+   * Extended-thinking text. Whether this ever carries anything is per-harness: Claude Code mostly
+   * persists `thinking` blocks with the text stripped, while Codex and pi both write real reasoning
+   * summaries. The branch is universal; only the harnesses that fill it differ.
+   *
+   * `update`: the harness shows this text to the person as a progress line of its own, not as
+   * reasoning. Claude Code writes such a line as a thinking block on a row with
+   * `thinkingDisplay: "updates"` and prints it as `● … · summary` (2.1.33x). Chat draws it as speech.
+   */
+  | { kind: "thinking"; text: string; truncated?: boolean; update?: true }
   /** An image attachment or tool output. */
   | { kind: "image"; url: string; mimeType?: string }
   /** A tool call. `result` is filled in from the result row that answers it, when one exists. */
@@ -64,6 +74,12 @@ export type TranscriptPart =
        * fill this leaves it absent.
        */
       call?: ToolCall;
+      /**
+       * Calls a script inside this call made that draw no card of their own: today the background
+       * subagents pi records in a result's `nestedCalls` (journal/pi.ts, #795). The Agents list
+       * counts the ongoing ones; Chat draws only the call that holds them.
+       */
+      nested?: Extract<TranscriptPart, { kind: "tool" }>[];
       result?: {
         text: string;
         truncated?: boolean;
@@ -344,6 +360,21 @@ export interface JournalAdapter {
    */
   choiceProbe?(ref: AgentSessionRef): Promise<ChoiceOnly | null>;
   /**
+   * What the harness's own records call this session, or null when there is nothing to read.
+   *
+   * OPTIONAL, and present only where the records hold a name: Claude Code (`custom-title` and
+   * `agent-name` for a `/rename`, `ai-title` for its own title), pi and Oh My Pi (pi's `session_info`,
+   * Oh My Pi's `title` header and `title_change` rows) and OpenCode (the session row's `title`).
+   * `person` is a name the person set in the harness, `agent` the title the agent gave the session
+   * itself (session-title.ts `NameReading`). The raw strings come back; the tracker cleans them through
+   * the one normalizer (bridge/session-titles.ts), so no adapter decides how a name looks.
+   *
+   * Driven only by the title tracker on the state engine's own poll, keyed by the harness session id
+   * like {@link cacheProbe}. Impure (a bounded head or tail read, or one indexed query) and it never
+   * throws: a missing file or a malformed row means null or an absent field.
+   */
+  nameProbe?(ref: AgentSessionRef): Promise<NameReading | null>;
+  /**
    * The keys that make this harness take its queued messages NOW instead of at its next turn
    * boundary, in the neutral spelling (`bridge/mux/keys.ts`) — or absent when it has no such key.
    *
@@ -359,6 +390,24 @@ export interface JournalAdapter {
    */
   readonly sendQueuedNow?: readonly string[];
   /**
+   * The key that takes this harness's whole queue back into its input box, and how its journal proves
+   * that it did (ADR 0122, the 2026-11-22 addendum). OPTIONAL, and set only where a test proved both:
+   * Claude Code, whose screen says "Press up to edit queued messages" and whose log writes a `popAll`
+   * row when the queue goes back to the box.
+   *
+   * `keys` in the neutral spelling (`bridge/mux/keys.ts`); the bridge presses them, never the phone. The
+   * live window's answer carries them as `dequeueQueued` so the phone learns that the Edit button may
+   * show, and the chat route drops them where the pane's multiplexer cannot deliver them, as for
+   * {@link sendQueuedNow}.
+   *
+   * `proof` names what the journal must show after the key: `back`, a `back` move of the reducer's
+   * {@link RowReducer.queueMark} for the queue read before the key. A box read is never the proof: on an
+   * idle box the same key recalls the last prompt from the harness's history.
+   *
+   * pi, Oh My Pi and Muse have their own dequeue keys; each needs its own lab proof before it is set.
+   */
+  readonly dequeue?: { readonly keys: readonly string[]; readonly proof: "back" };
+  /**
    * This harness's journal records its message queue (its reducer's `queued()` reads real queue rows),
    * so the live window takes its queued cards from the journal and never from Collie's own receipts
    * (ADR 0122, journal/receipt-queue.ts). OPTIONAL and set only where it is true: Claude Code
@@ -367,4 +416,12 @@ export interface JournalAdapter {
    * say are queued. Data, so the shared code names no harness.
    */
   readonly recordsQueue?: true;
+  /**
+   * Whether `written`, a text this harness's journal holds for a message (a queued place or a prompt), can be
+   * its own spelling of `sent`, the text Collie sent, when the two are not equal by text. Claude Code writes
+   * each attached picture's path as `[Image #N]`, so a screenshot sent while the agent works never equals its
+   * queue row (journal/receipt-queue.ts, ONE PLACE, ONE SEND). OPTIONAL: absent, only an equal text is the
+   * same message. STRICT: a wrong yes hides a message that still waits, a wrong no only shows it twice.
+   */
+  readonly spellsSend?: (sent: string, written: string) => boolean;
 }

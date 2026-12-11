@@ -114,9 +114,9 @@ What you should see after each step of the guide:
    browser on this PC to see the dashboard.
 
 After step 7, go on with the guide's phone section. There, `collie qr` prints the address as a QR
-code, and `collie pair` prints a code of eight characters, then a line like `single-use · expires
-<time> (10 minutes)`. When the phone is paired, the dashboard shows your panes. Panes that wait for
-you come first.
+code, and `collie pair` prints a code of eight characters, then a line like
+`single-use · expires <time> (10 minutes)`. When the phone is paired, the dashboard shows your
+panes. Panes that wait for you come first.
 
 ## Install
 
@@ -559,13 +559,13 @@ not done.
 
 One host: Windows 11 on x64, with Herdr as the multiplexer.
 
-A **crew** is several machines that each run a Collie, shown behind one URL ([Crews](crew.md)).
+A **crew** is several machines that each run an [instance](terminology.md#instance), shown behind one URL ([Crews](crew.md)).
 
 | | Supported | Not supported, may work, untested |
 | --- | --- | --- |
 | Windows | Windows 11, x64 | Windows 10, Windows Server and Windows on ARM |
 | Multiplexer | Herdr 0.9.3 or newer for Windows | tmux, zellij and tuios: none has a native Windows build |
-| Service | Task Scheduler, one Collie per machine | A Windows service, winget and MSI |
+| Service | Task Scheduler, one instance per machine | A Windows service, winget and MSI |
 | Crew | Collie on one machine | Joining or leading a crew, [experimental](#crews) behind `COLLIE_CREWS_ON_WINDOWS=1` |
 | Front door | `collie start` publishes it with `tailscale serve`; the by-hand path is the fallback | A reverse proxy or another tunnel |
 | Binary | `collie.exe`, unsigned, with a sha256 | A signed binary |
@@ -576,7 +576,8 @@ These limits also hold:
 - Collie does not rotate `collie.log` ([Logs](#logs)).
 - `herdr plugin install` is not a Windows install path. Use `install.ps1`, then `collie start`.
 - Herdr's action buttons do not exist on Windows, because they need `bash`.
-- A permission that a hook holds is not on Windows yet. Collie builds no hold socket there, so every permission stays a screen ask.
+- A permission that a hook holds is not on Windows yet. Collie builds no hold socket there, so every permission stays a prompt on the screen.
+- Tricks do not run on a Windows machine yet. `collie trick on`, `collie trick add` and `collie trick view` say so, and the Tricks card in Settings, Tricks shows that one line. An agent cannot ask you or use WalkyTalky there either, because Collie builds no WalkyTalky socket on Windows.
 - The nightly harness lab runs on Linux only. It is not on Windows.
 - Herdr's Windows build is made by the Herdr project. Collie depends on it and does not control it.
 
@@ -626,8 +627,10 @@ Two words on this page have a fixed meaning:
 What the support rests on:
 
 - The `windows.yml` workflow, a CI workflow, runs the bridge, cli and scripts tests on
-  `windows-latest` for every pull request and every push to `main`. It is not yet a required check.
-  The maintainer plans to make it one after about ten green runs in a row.
+  `windows-latest` every night, on every push to a release branch, and before each release. A red
+  night opens one GitHub issue labelled `windows-nightly`, and the next green night closes it. It is
+  not a required check. The maintainer plans to make it one after about ten green nightly runs in a
+  row.
 - Each release builds `collie-<version>-windows-x64.zip` with a `.sha256` file.
 - Before each release tag, the maintainer runs a rehearsal, `make win-rehearse`. It installs a
   release on a fresh Windows 11 VM, updates it from the terminal and from the phone's endpoint,
@@ -708,7 +711,7 @@ Plain list, so nothing here reads as a promise:
 - The Task Scheduler fix on Windows Home. The route was checked with a standard user whose name held
   a space and a non-ASCII letter.
 - A FAT volume with real hardware. The "not checked" answer is covered by unit tests.
-- A second Collie's task being refused, covered by unit tests only.
+- A second instance's task being refused, covered by unit tests only.
 - Whether Explorer sees the new PATH without a sign-out, and a PATH edit by a standard user.
 - The `local-cli` voice provider with a real engine. Its cleanup was tested with a test command:
   Collie ends the command's process tree, but a process started by a helper that has already exited

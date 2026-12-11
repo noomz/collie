@@ -7,6 +7,8 @@ import type { StoredWarrant, TrustStoreData } from "../bridge/crew/trust-store.t
 import { mintWarrant } from "../bridge/crew/warrant.ts";
 import type { OpsRecord } from "../bridge/crew/ops-store.ts";
 import {
+  deputyTricksLines,
+  promoteTricksLines,
   deputyUnreachableLines,
   leadDeputyLines,
   memberWarrantLines,
@@ -76,7 +78,7 @@ describe("the lead's deputy line reads the DESIGNATION, never the warrant", () =
   // ── THE LIVE DRILL, BUG 2 ─────────────────────────────────────────────────
   // A takeover KEEPS the warrant — it carries the generation counter and it is the proof for §9's
   // reconciliation — and that warrant names the machine that took over. A surface reading the deputy
-  // off it printed `deputy minibuch` on minibuch's own lead status.
+  // off it printed `deputy workshop` on workshop's own lead status.
   test("after a takeover the new lead names NOBODY, and says the takeover spent it", () => {
     const after = tookOver();
     const rendered = text(leadDeputyLines(after, T0 + 1000));
@@ -165,7 +167,7 @@ describe("the peer's own warrant line names what THIS machine's restart activate
   };
 
   test("a WITNESS that restarted reports the anchor it built", () => {
-    const rendered = text(peerWarrantLines(witness(), marker({ anchoredGeneration: 1 }), T0, null));
+    const rendered = text(peerWarrantLines(witness(), marker({ anchoredGeneration: 1 }), T0, "collie"));
     expect(rendered).toContain('deputy "nas"');
     expect(rendered).toContain("anchored at this boot");
   });
@@ -175,7 +177,7 @@ describe("the peer's own warrant line names what THIS machine's restart activate
   // `transport.ts`'s `deputyAnchor` refuses exactly that case by name. Deriving the marker from that
   // one path reported the DEPUTY, the one machine this whole feature is about, as never activated.
   test("the DEPUTY that restarted reports its ROLE active, not an anchor it could never build", () => {
-    const rendered = text(peerWarrantLines(deputy(), marker({ anchoredGeneration: 1 }), T0, null));
+    const rendered = text(peerWarrantLines(deputy(), marker({ anchoredGeneration: 1 }), T0, "collie"));
     expect(rendered).toContain("THIS machine is the deputy");
     expect(rendered).toContain("deputy role ACTIVE at this boot");
     expect(rendered).not.toContain("NOT anchored");
@@ -183,16 +185,16 @@ describe("the peer's own warrant line names what THIS machine's restart activate
   });
 
   test("before the restart each says it is stored but not yet live, in its own words", () => {
-    expect(text(peerWarrantLines(witness(), marker(), T0, null))).toContain("stored, NOT anchored");
-    expect(text(peerWarrantLines(deputy(), marker(), T0, null))).toContain("stored, NOT active");
+    expect(text(peerWarrantLines(witness(), marker(), T0, "collie"))).toContain("stored, NOT anchored");
+    expect(text(peerWarrantLines(deputy(), marker(), T0, "collie"))).toContain("stored, NOT active");
     // Both name the same remedy, because it is the same remedy.
     for (const data of [witness(), deputy()]) {
-      expect(text(peerWarrantLines(data, marker(), T0, null))).toContain("Restart here to arm it");
+      expect(text(peerWarrantLines(data, marker(), T0, "collie"))).toContain("Restart here to arm it");
     }
     // And the remedy names the plugin id of THIS collie. On a named instance the bare `herdr.collie`
     // is the host's first Collie, so following it would restart a machine that is already armed.
-    expect(text(peerWarrantLines(witness(), marker(), T0, null))).toContain("--plugin herdr.collie`");
-    expect(text(peerWarrantLines(witness(), marker(), T0, "next"))).toContain("--plugin herdr.collie-next`");
+    expect(text(peerWarrantLines(witness(), marker(), T0, "collie"))).toContain("--plugin herdr.collie`");
+    expect(text(peerWarrantLines(witness(), marker(), T0, "collie-next"))).toContain("--plugin herdr.collie-next`");
   });
 
   test("a generation that landed AFTER this boot is not reported as live", () => {
@@ -201,20 +203,20 @@ describe("the peer's own warrant line names what THIS machine's restart activate
     const later = mintWarrant(leadStore({ peers: [member({ memberId: "nas" })] }), "nas", T0)!;
     const second = mintWarrant(later.next, "nas", T0 + 1000)!;
     const held = peerStore({ warrant: { warrant: second.result, deputyCertPem: material("nas").certPem } });
-    expect(text(peerWarrantLines(held, marker({ anchoredGeneration: 1 }), T0 + 2000, null))).toContain("stored, NOT anchored");
+    expect(text(peerWarrantLines(held, marker({ anchoredGeneration: 1 }), T0 + 2000, "collie"))).toContain("stored, NOT anchored");
   });
 
   test("a peer with no warrant, and a revoked one, are unchanged by any of this", () => {
-    expect(text(peerWarrantLines(peerStore(), marker(), T0, null))).toContain("warrant none");
+    expect(text(peerWarrantLines(peerStore(), marker(), T0, "collie"))).toContain("warrant none");
     const revoked = mintWarrant(mintWarrant(leadStore({ peers: [member({ memberId: "nas" })] }), "nas", T0)!.next, null, T0)!;
     const held = peerStore({ warrant: { warrant: revoked.result, deputyCertPem: null } });
-    expect(text(peerWarrantLines(held, marker(), T0, null))).toContain("REVOKED");
+    expect(text(peerWarrantLines(held, marker(), T0, "collie"))).toContain("REVOKED");
   });
 });
 
 // ── THE LIVE DRILL, BUG 5 (§18.17) ──────────────────────────────────────────
 // The deputy's own `crew status` said `deputy role ACTIVE at this boot` while the LEAD's said
-// `warrant stored, anchor INACTIVE — restart minibuch … a takeover from there is impossible`, about
+// `warrant stored, anchor INACTIVE — restart workshop … a takeover from there is impossible`, about
 // the same machine at the same minute. The lead's only anchor evidence was `crew-ops.json`, which
 // moves when `crew deputy`'s own restart leg completes and at no other time — so a restart done by an
 // update, by the unit, or by a hand on a keyboard left an armed crew rendered as un-armed forever.
@@ -272,5 +274,33 @@ describe("the LEAD prefers the member's own activation report over its ops recor
     const rendered = text(memberWarrantLines(leadAtTwo(), 1, null, "nas", 1));
     expect(rendered).toContain("BEHIND this lead's 2");
     expect(rendered).not.toContain("ACTIVE");
+  });
+});
+
+describe("the lead's line about its deputy's copy of the tricks (CREW_PROTOCOL §25)", () => {
+  const at = (state: "current" | "behind" | "older", tricks: number) => marker({ mode: "lead", deputyTricks: { member: "nas", state, tricks, at: T0 } });
+
+  test("an older deputy is a warning that names what a takeover would not start", () => {
+    const lines = deputyTricksLines(at("older", 3), T0 + 60_000);
+    expect(lines.map((l) => l.tone)).toEqual(["warn", "dim"]);
+    expect(lines[0]?.text).toContain('deputy "nas" runs an older Collie: it keeps no copy of the tricks');
+    expect(lines[1]?.text).toBe("  A takeover there starts none of the 3 tricks this lead runs. Update it to carry them.");
+  });
+
+  test("a current or a behind deputy is one quiet line, and no trick is no line", () => {
+    expect(deputyTricksLines(at("current", 1), T0)[0]?.text).toBe('  deputy "nas" holds a copy of the 1 trick this lead runs; a takeover there starts them again');
+    expect(deputyTricksLines(at("behind", 2), T0)[0]?.text).toContain('deputy "nas" is still taking its copy of the 2 tricks this lead runs');
+    expect(deputyTricksLines(at("current", 0), T0)).toEqual([]);
+    expect(deputyTricksLines(marker(), T0)).toEqual([]);
+    expect(deputyTricksLines(null, T0)).toEqual([]);
+  });
+
+  test("the open questions on the Hill ride the same line, and stand alone when the lead runs no trick", () => {
+    const withQuestions = (tricks: number, questions: number) => marker({ mode: "lead", deputyTricks: { member: "nas", state: "current", tricks, at: T0, questions } });
+    expect(deputyTricksLines(withQuestions(2, 3), T0)[0]?.text).toBe('  deputy "nas" holds a copy of the 2 tricks this lead runs and 3 open asks; a takeover there starts them again');
+    expect(deputyTricksLines(withQuestions(0, 1), T0)[0]?.text).toBe('  deputy "nas" holds a copy of the 1 open ask of this lead; a takeover there brings them along');
+    expect(promoteTricksLines(withQuestions(1, 2), "nas")[0]?.text).toBe('  "nas" holds a copy of the 1 trick this lead runs and 2 open asks; `collie promote` there starts them again.');
+    expect(promoteTricksLines(withQuestions(0, 2), "nas")[0]?.text).toBe('  "nas" holds a copy of the 2 open asks of this lead; `collie promote` there brings them along.');
+    expect(promoteTricksLines(withQuestions(0, 2), "attic")).toEqual([]);
   });
 });

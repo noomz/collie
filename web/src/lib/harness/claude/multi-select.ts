@@ -7,10 +7,13 @@
 //     (`←  ☐ Toppings  ✔ Submit  →` — exactly ONE question chip + the Submit chip) anchors the top.
 //     A digit N TOGGLES option N on/off (pointer-independent); Enter activates the POINTED row. The
 //     one exception is the `Type something` field: with the pointer on it a digit is typed into the
-//     field, which the model says as `pointer: "field"`.
-//   - `review`: activating Submit advances here — `Ready to submit your answers?` over
-//     `❯ 1. Submit answers` / `2. Cancel`, with the same single-question stepper. Digit 1 submits,
-//     2 cancels; a `⚠ …not answered all questions` line means `incomplete`.
+//     field, which the model says as `pointer: "field"`. Claude Code 2.1.339 draws the same question
+//     as the ASK FORM: an `Ask · Toppings` row in place of the stepper, no rule and no `Chat about
+//     this` under `Submit`, and a footer of its own (the ASK FORM below). It answers at once on Submit.
+//   - `review`: activating Submit advances here — `❯ 1. Submit answers` / `2. Cancel` (under
+//     `Ready to submit your answers?` up to Claude Code 2.1.326, with no such line from 2.1.330),
+//     with the same single-question stepper. Digit 1 submits, 2 cancels; a `⚠` line means
+//     `incomplete`.
 //
 // The last checkbox row above the advance row is the question's answer field (`Type something`, ADR
 // 0113), modelled as `field` and never an option: its digit toggles its tick, and while `❯` is on it
@@ -22,6 +25,7 @@
 import type { StyledLine } from "../../blocks";
 import type { AnswerFieldPointer } from "../prompt-model";
 import {
+  ASK_FORM_HEADER,
   classifyFooter,
   selectFooterStart,
   isBlank,
@@ -54,8 +58,8 @@ export interface MultiSelectRegion {
 }
 
 const MAX_FOOTER_GAP = 3;
-// How far above its anchor the stepper is looked for: above the "Ready…" prompt on the review screen
-// (its prompt + warning sit between), and above the first option on the checkbox screen, whose
+// How far above its anchor the stepper is looked for: above the "Ready…" prompt on the review screen,
+// or above the Submit row where Claude Code prints no prompt (the answers and warning sit between), and above the first option on the checkbox screen, whose
 // question wraps to as many rows as it needs at a narrow width. The dialog's top rule, not this
 // count, is what stops either walk.
 const REVIEW_SCAN_WINDOW = 48;
@@ -70,6 +74,17 @@ const CHAT_ESCAPE = /^chat about this\b/i;
 // own control. That is what makes the row a reliable part of this grammar rather than incidental.
 const ADVANCE_ROW = /^❯?\s*(Submit|Next)$/;
 const READY_PROMPT = /^ready to submit your answers\?/i;
+
+// The ASK FORM, Claude Code 2.1.339's single-question checkbox screen
+// (claude--v2-1-339-select-multi-*--w120.txt). It has no stepper: the row under the dialog's top rule
+// is `Ask · <header>` (ASK_FORM_HEADER, markers.ts). It has no rule under the advance row and no
+// `Chat about this` escape: `Submit` is the last row above the footer. Its footer names no
+// `Enter to select`: it reads `↑/↓ to navigate · Space to toggle · Esc to cancel` while `❯` is on an
+// option, and `… Enter to confirm …` while it is on the answer field or on Submit. A digit still
+// toggles its row whatever the pointer (measured on 2.1.339), so the choreography stays `digit`. Both
+// footer phrases are ordinary words, so this form is claimed only with its header, its checkbox rows
+// and its Submit row all in place.
+const ASK_FORM_FOOTER = /\b(?:space to toggle|enter to confirm)\b/i;
 
 // ---------------------------------------------------------------------------------------------
 // Single-question stepper
@@ -117,6 +132,31 @@ function findCheckboxStepper(
     if (wizardStepper) return { index: i, steps: wizardStepper.chips };
   }
   return null;
+}
+
+/** The ask form's `Ask · <header>` row above the first option at `firstOpt`: the first non-blank row
+ *  under the dialog's top rule, which must be found within the scan window. Its line index, or -1. */
+function findAskHeader(texts: string[], firstOpt: number): number {
+  const floor = firstOpt - REVIEW_SCAN_WINDOW;
+  let rule = -1;
+  for (let i = firstOpt - 1; i >= 0 && i >= floor; i--) {
+    if (isRuleRow(texts, i)) {
+      rule = i;
+      break;
+    }
+  }
+  if (rule < 0) return -1;
+  for (let i = rule + 1; i < firstOpt; i++) {
+    if (isBlank(texts[i]!)) continue;
+    return ASK_FORM_HEADER.test(texts[i]!.trim()) ? i : -1;
+  }
+  return -1;
+}
+
+/** findAskHeader in findCheckboxStepper's shape: a standalone question, so no steps. */
+function askFormAnchor(texts: string[], firstOpt: number): { index: number; steps: WizardStepChip[] | null } | null {
+  const index = findAskHeader(texts, firstOpt);
+  return index < 0 ? null : { index, steps: null };
 }
 
 /** Scan upward from `start` down to `floor` for the single-question stepper, stopping at a horizontal
@@ -266,10 +306,13 @@ function detectCheckboxPhase(
   texts: string[],
   fi: number,
 ): MultiSelectRegion | null {
-  if (classifyFooter(texts[fi]!, texts) !== "select") return null;
+  // Two layouts, told apart by the footer: the select footer of the stepper form (up to 2.1.337), or
+  // the ask form's own footer (2.1.339, see the ASK FORM above).
+  const askForm = classifyFooter(texts[fi]!, texts) !== "select";
+  if (askForm && !ASK_FORM_FOOTER.test(texts[fi]!)) return null;
   // The footer's first row: a footer a narrow pane wrapped onto two rows starts above `fi`, and the
   // option rows are measured to that row (`fi` stays on the last row for the pointer read).
-  const footerAt = selectFooterStart(texts, fi);
+  const footerAt = askForm ? fi : selectFooterStart(texts, fi);
 
   // Numbered rows near the footer — the trailing 1,2,…,m run (the checkbox options + the numbered
   // "Chat about this" escape); a numbered body above it drops out (same hazard as prompt-select).
@@ -300,6 +343,9 @@ function detectCheckboxPhase(
   // No rule below the options means a layout we don't know: bail rather than guess. A rule that
   // wrapped beside a theme's gutter (`isRuleRow` in markers.ts) is met at its stub first; the rule
   // itself starts at the top of the run of rule rows the stub ends (`ruleTop`).
+  //
+  // The ask form draws no rule there: its advance row is the last non-blank row above the footer, and
+  // a rule between the options and the footer is a layout we don't know, so it bails as well.
   let ruleIdx = -1;
   for (let i = footerAt - 1; i > firstOpt; i--) {
     if (isRuleRow(texts, i)) {
@@ -307,9 +353,10 @@ function detectCheckboxPhase(
       break;
     }
   }
-  if (ruleIdx < 0) return null;
+  if (askForm ? ruleIdx >= 0 : ruleIdx < 0) return null;
+  const advanceAbove = askForm ? footerAt : ruleIdx;
   let advanceIdx = -1;
-  for (let i = ruleIdx - 1; i > firstOpt; i--) {
+  for (let i = advanceAbove - 1; i > firstOpt; i--) {
     if (isBlank(texts[i]!)) continue;
     advanceIdx = i;
     break;
@@ -319,7 +366,10 @@ function detectCheckboxPhase(
   if (!advanceMatch) return null;
   const advanceLabel = advanceMatch[1]!;
 
-  const stepper = findCheckboxStepper(lines, texts, firstOpt - 1, firstOpt - REVIEW_SCAN_WINDOW);
+  // The anchor above the question: the stepper, or the ask form's `Ask · <header>` row (no steps).
+  const stepper = askForm
+    ? askFormAnchor(texts, firstOpt)
+    : findCheckboxStepper(lines, texts, firstOpt - 1, firstOpt - REVIEW_SCAN_WINDOW);
   if (!stepper) return null;
   const stepperIdx = stepper.index;
 
@@ -399,8 +449,9 @@ function detectCheckboxPhase(
 }
 
 /** The review screen. NO footer exists here (like the wizard's Submit step): the buffer tail is the
- *  "❯ 1. Submit answers / 2. Cancel" pair, with "Ready to submit your answers?" just above and the
- *  single-question stepper at the top of the region. */
+ *  "❯ 1. Submit answers / 2. Cancel" pair and the single-question stepper sits at the top of the
+ *  region. Up to 2.1.326 "Ready to submit your answers?" stood just above the Submit row; 2.1.330
+ *  and later print no such line, so the prompt is read when present and never required. */
 function detectReviewPhase(
   lines: StyledLine[],
   texts: string[],
@@ -416,23 +467,23 @@ function detectReviewPhase(
   const submit = parseOptionRow(texts[si]!);
   if (!submit || submit.n !== 1 || submit.label !== "Submit answers") return null;
 
-  // "Ready to submit your answers?" — the nearest non-blank line above the Submit row.
-  let ri = -1;
+  // "Ready to submit your answers?" — the nearest non-blank line above the Submit row, when this
+  // Claude Code prints it; without it the region's body runs up to the Submit row itself.
+  let bodyEnd = si;
   for (let i = si - 1, seen = 0; i >= 0 && seen < 4; i--, seen++) {
     if (isBlank(texts[i]!)) continue;
-    if (READY_PROMPT.test(texts[i]!.trim())) ri = i;
+    if (READY_PROMPT.test(texts[i]!.trim())) bodyEnd = i;
     break; // only the nearest non-blank line may be the prompt
   }
-  if (ri < 0) return null;
-
-  // The single-question stepper above the prompt — mutually exclusive with the wizard review (whose
+  // The single-question stepper above the prompt (or the Submit row) — mutually exclusive with the wizard review (whose
   // ≥3-chip stepper never matches isSingleQuestionStepper).
-  const stepperIdx = findSingleStepper(lines, texts, ri - 1, ri - REVIEW_SCAN_WINDOW);
+  const stepperIdx = findSingleStepper(lines, texts, bodyEnd - 1, bodyEnd - REVIEW_SCAN_WINDOW);
   if (stepperIdx < 0) return null;
 
-  // `incomplete` = a ⚠ "not answered all questions" line sits between the stepper and the prompt.
+  // `incomplete` = a ⚠ line ("You have not answered all questions", 2.1.336 "Some questions are
+  // unanswered") sits between the stepper and the prompt or the Submit row.
   let incomplete = false;
-  for (let i = stepperIdx + 1; i < ri; i++) {
+  for (let i = stepperIdx + 1; i < bodyEnd; i++) {
     if (texts[i]!.trim().startsWith("⚠")) {
       incomplete = true;
       break;

@@ -1,11 +1,14 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+
 import { describe, expect, test } from "vitest";
 
-import { decidePush, hostSlot, localisedTitle, notificationPath, tagFor } from "@/lib/push-decision";
+import { decidePush, hostSlot, localisedTitle, notificationPath, pushOptions, tagFor } from "@/lib/push-decision";
 import { scopeSearch } from "@/lib/scope";
 
 describe("decidePush", () => {
   test("a clear retracts the slot regardless of client visibility", () => {
-    const expected = { kind: "clear", tag: "collie:herd" };
+    const expected = { kind: "clear", tag: "collie:herd", tags: ["collie:herd"] };
     expect(decidePush({ type: "clear", tag: "collie:herd" }, false)).toEqual(expected);
     expect(decidePush({ type: "clear", tag: "collie:herd" }, true)).toEqual(expected);
   });
@@ -131,12 +134,13 @@ describe("decidePush", () => {
     const cleared = decidePush({ type: "clear", data }, true);
     // SAFETY: `shown` is the "show" decision produced two lines above (the input carried a title,
     // not `type: "clear"`), and every show decision carries a `tag`.
-    expect(cleared).toEqual({ kind: "clear", tag: (shown as { tag: string }).tag });
-    expect(cleared).toEqual({ kind: "clear", tag: "collie@box2:w1:p1" });
+    expect(cleared).toMatchObject({ kind: "clear", tag: (shown as { tag: string }).tag });
+    expect(cleared).toEqual({ kind: "clear", tag: "collie@box2:w1:p1", tags: ["collie@box2:w1:p1"] });
     // …and the bridge-supplied tag still wins over the fallback, in both directions.
     expect(decidePush({ type: "clear", tag: "collie:herd@box2", data }, false)).toEqual({
       kind: "clear",
       tag: "collie:herd@box2",
+      tags: ["collie:herd@box2"],
     });
   });
 
@@ -179,6 +183,7 @@ describe("localisedTitle — the headline in this device's language (ADR 0074)",
     expect(decidePush({ type: "clear", tag: "collie:herd" }, false, korean)).toEqual({
       kind: "clear",
       tag: "collie:herd",
+      tags: ["collie:herd"],
     });
   });
 });
@@ -250,6 +255,19 @@ describe("notificationPath — where a tap lands", () => {
     expect(notificationPath({ target: "machine", host: "box2" })).toBe("/machines");
   });
 
+  // An ask marked `now` (bridge/hill/push.ts) opens Asks at its card, unscoped: Asks is the lead's.
+  test("an ask push opens Asks at its card; an id of another shape opens Asks", () => {
+    expect(notificationPath({ target: "hill", decision: "ak_aaaaaaaaaaaa", host: "box2" })).toBe("/asks#ak_aaaaaaaaaaaa");
+    expect(notificationPath({ target: "hill", decision: "../settings" })).toBe("/asks");
+    expect(notificationPath({ target: "hill" })).toBe("/asks");
+  });
+
+  test("a Decision push is shown with its id, and a visible tab stands in for it as for an agent", () => {
+    const payload = { title: "Ship 1.28.1 now?", body: "It moves the pill.", tag: "collie:hill:ak_aaaaaaaaaaaa", data: { target: "hill", decision: "ak_aaaaaaaaaaaa" } };
+    expect(decidePush(payload, false)).toMatchObject({ kind: "show", title: "Ship 1.28.1 now?", tag: "collie:hill:ak_aaaaaaaaaaaa", target: "hill", decision: "ak_aaaaaaaaaaaa" });
+    expect(decidePush(payload, true)).toEqual({ kind: "suppress" });
+  });
+
   test("update push opens updates, unscoped", () => {
     expect(notificationPath({ target: "settings", host: "box2" })).toBe("/settings/updates");
   });
@@ -278,5 +296,95 @@ describe("notificationPath — where a tap lands", () => {
         `/pane/w1%3Ap1${scopeSearch(scope)}`,
       );
     }
+  });
+});
+
+// ONE CLEAR PER BURST (bridge/push.ts, rule 3): the bridge names a burst's slots in `tags`, with the
+// first also in `tag`, so the clear an older worker reads closes that one and this one closes all.
+describe("decidePush — a clear that names several slots", () => {
+  test("closes every slot it names, `tag` first, each once", () => {
+    const tags = ["collie:herd:w1:p1", "collie:herd:w2:p1", "collie:herd@box2:w1:p1"];
+    expect(decidePush({ type: "clear", tag: tags[0], tags: [...tags, tags[1]!] }, true)).toEqual({
+      kind: "clear",
+      tag: tags[0],
+      tags,
+    });
+  });
+
+  test("ignores anything in `tags` that is not a slot name", () => {
+    expect(decidePush({ type: "clear", tag: "collie:herd", tags: [1, null, { a: 1 }, "collie:herd:x"] }, false)).toEqual({
+      kind: "clear",
+      tag: "collie:herd",
+      tags: ["collie:herd", "collie:herd:x"],
+    });
+    expect(decidePush({ type: "clear", tag: "collie:herd", tags: "collie:herd:x" }, false)).toEqual({
+      kind: "clear",
+      tag: "collie:herd",
+      tags: ["collie:herd"],
+    });
+  });
+
+  test("a render carrying `tags` is still one render on its own slot", () => {
+    expect(decidePush({ title: "t", tag: "collie:herd:a", tags: ["collie:herd:b"] }, false)).toMatchObject({
+      kind: "show",
+      tag: "collie:herd:a",
+    });
+  });
+});
+
+// The bridge skips a clear once a phone's daily budget of silent pushes is spent (bridge/push.ts, rule
+// 4), and counts on the slot's next render to replace the notification the clear would have closed.
+// That holds because a render and a clear of one slot resolve the same tag here, and the worker shows
+// a render on that tag, which replaces the notification already on it (Notifications API, `tag`).
+describe("decidePush — a render replaces what a skipped clear left", () => {
+  test("a render lands on the very slot its clear names, for a pane on this machine, a session and a member", () => {
+    for (const tag of ["collie:herd:w1:p1", "collie:herd:work:w1:p1", "collie:herd@laptop:w1:p1", "collie:herd"]) {
+      const clear = decidePush({ type: "clear", tag }, false);
+      const render = decidePush({ title: "claude needs you", tag, renotify: true, data: { paneId: "w1:p1" } }, false);
+      expect(clear).toMatchObject({ kind: "clear", tag });
+      expect(render).toMatchObject({ kind: "show", tag });
+    }
+  });
+
+  test("the worker shows a render on the decided tag, so it replaces the notification on that slot", () => {
+    // The tag rides `pushOptions` (tested below), and the worker shows exactly what it builds.
+    const sw = readFileSync(resolve(import.meta.dirname, "../sw.ts"), "utf8");
+    expect(sw).toContain("await self.registration.showNotification(pushWordsOf(decision).title, pushOptions(decision, { icon: ICON, badge: BADGE }, look?.picture ?? null));");
+    expect(pushOptions({ kind: "show", title: "t", body: "", tag: "collie:herd:w1:p1", renotify: true }, { icon: "i", badge: "b" }, null).tag).toBe("collie:herd:w1:p1");
+  });
+});
+
+// THE PUSH'S PICTURE (issue 811, ADR 0160): the service worker puts the page's square copy of the pane's
+// project picture in the icon, sets no `image`, and keeps Collie's badge. With none, the icon is the mark.
+describe("pushOptions", () => {
+  const show = { kind: "show" as const, title: "Done", body: "Claude finished", tag: "collie:w1:p1", paneId: "w1:p1", host: "laptop", renotify: true };
+  const art = { icon: "/notification-icon-192x192.png", badge: "/badge-96x96.png" };
+
+  test("a found picture is the icon, the badge stays Collie's, and no `image` is set", () => {
+    const options = pushOptions(show, art, "data:image/png;base64,AAAA");
+    expect([options.icon, options.badge]).toEqual(["data:image/png;base64,AAAA", art.badge]);
+    expect("image" in options).toBe(false);
+    expect(options.data).toEqual({ paneId: "w1:p1", session: undefined, host: "laptop", target: undefined, machine: undefined, decision: undefined });
+    expect([options.tag, options.renotify, options.body]).toEqual(["collie:w1:p1", true, "Claude finished"]);
+  });
+
+  test("with no picture the icon is the Collie mark, and still no `image`", () => {
+    const options = pushOptions(show, art, null);
+    expect([options.icon, options.badge]).toEqual([art.icon, art.badge]);
+    expect("image" in options).toBe(false);
+  });
+
+  test("the service worker keeps the verdict of a push about a pane, with its own build, after it shows it", () => {
+    const sw = readFileSync(resolve(import.meta.dirname, "../sw.ts"), "utf8");
+    const shown = sw.indexOf("await self.registration.showNotification(pushWordsOf(decision).title, pushOptions(");
+    const kept = sw.indexOf("await keepPushPictureTrace(self.caches, self.location.origin, MOUNT, { verdict: look.verdict, machine, at: Date.now(), workerBuild: BUILD.id });");
+    expect(shown).toBeGreaterThan(0);
+    expect(kept).toBeGreaterThan(shown);
+    expect(sw).toContain('const machine = decision.host === undefined || decision.host === "" ? "lead" : "member";');
+  });
+
+  test("the service worker shows a push with these options and the picture it found", () => {
+    const sw = readFileSync(resolve(import.meta.dirname, "../sw.ts"), "utf8");
+    expect(sw).toContain("await self.registration.showNotification(pushWordsOf(decision).title, pushOptions(decision, { icon: ICON, badge: BADGE }, look?.picture ?? null));");
   });
 });

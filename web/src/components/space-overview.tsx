@@ -1,7 +1,9 @@
 import { Fragment, useState, type ReactNode } from "react";
-import { FolderPlus, LayoutGrid, Loader2, Search } from "lucide-react";
+import { Icon } from "@/components/icons/icon";
 
+import { shortcutTarget } from "@/lib/shortcuts/target";
 import { cn } from "@/lib/utils";
+import { SQUARE_36_TAP_TARGET } from "@/components/ui/tap-target";
 import { useMuxCapability } from "@/lib/mux-capability";
 import { SectionHeader } from "@/components/section-header";
 import { LIST_ROW_CORNERS, ListGroup } from "@/components/ui/list-group";
@@ -15,6 +17,7 @@ import {
   spaceWorktreeContext,
   type WorktreeContext,
 } from "@/lib/spaces";
+import { CrossfadeText } from "@/components/ui/crossfade-text";
 import { spaceKey } from "@/lib/hosts";
 import { TRIAGE_STATUS } from "@/lib/triage";
 import { timeAgo } from "@/lib/format";
@@ -131,13 +134,17 @@ export function SpaceOverview({
                 onClick={onNewSpace}
                 disabled={creatingSpace}
                 aria-label={t("space.overview.new.aria")}
+                {...shortcutTarget("new_space")}
                 aria-busy={creatingSpace}
-                className="flex size-9 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:scale-95 disabled:opacity-100"
+                className={cn(
+                  "flex size-9 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground active:scale-95 disabled:opacity-100",
+                  SQUARE_36_TAP_TARGET,
+                )}
               >
                 {creatingSpace ? (
-                  <Loader2 className="size-4 animate-spin" aria-hidden />
+                  <Icon name="busy" className="size-4 animate-spin" aria-hidden />
                 ) : (
-                  <FolderPlus className="size-4" />
+                  <Icon name="new-space" className="size-4" />
                 )}
               </button>
             )}
@@ -164,7 +171,7 @@ export function SpaceOverview({
               the group's rounded corner, and at Collie's 2px the radius is 0. */}
           {workspaces.length > 1 && (
             <label className="sticky top-0 z-10 flex items-center gap-2 rounded-t-[var(--row-top,0px)] bg-background px-3.5 py-2">
-              <Search className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+              <Icon name="search" className="size-4 shrink-0 text-muted-foreground" aria-hidden />
               <input
                 type="search"
                 value={query}
@@ -248,12 +255,16 @@ export function SpaceOverview({
                       <span className="size-2.5 shrink-0 rounded-full border border-muted-foreground/40" />
                     )}
                     {context === null ? (
-                      <span className="min-w-0 flex-1 truncate font-medium">{w.label}</span>
+                      <span className="min-w-0 flex-1 truncate font-medium">
+                        <CrossfadeText text={w.label} identity={key} />
+                      </span>
                     ) : (
                       // A worktree's label is its folder, the branch slug. The second line says what
                       // it is a checkout of; every other space keeps its one line, unchanged.
                       <span className="flex min-w-0 flex-1 flex-col">
-                        <span className="truncate font-medium">{w.label}</span>
+                        <span className="truncate font-medium">
+                          <CrossfadeText text={w.label} identity={key} />
+                        </span>
                         <WorktreeLine context={context} />
                       </span>
                     )}
@@ -271,7 +282,7 @@ export function SpaceOverview({
                       aria-label={tn("space.overview.paneCount", w.paneCount)}
                       className="inline-flex shrink-0 items-center gap-1 rounded-md bg-muted px-1.5 py-0.5 text-xs font-medium tabular-nums text-muted-foreground"
                     >
-                      <LayoutGrid className="size-3.5" aria-hidden />
+                      <Icon name="pane-count" className="size-3.5" aria-hidden />
                       {w.paneCount}
                     </span>
                   </div>

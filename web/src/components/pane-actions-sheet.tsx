@@ -1,9 +1,18 @@
-import { useEffect, useRef, useState } from "react";
-import { Bug, Copy, GitBranchPlus, Maximize2, MessagesSquare, Monitor, Pencil, Pin, PinOff, ScrollText, Search, SlidersHorizontal, SquareTerminal, XCircle } from "lucide-react";
+import { useEffect, useRef, useState, type RefObject } from "react";
+import { Icon } from "@/components/icons/icon";
 
 import { BottomSheet } from "@/components/ui/sheet";
-import { WalkyIcon } from "@/components/walky-icon";
+import { MoveRows, sendParent, type MoveAxis } from "@/components/move-rows";
+import { MoveUnderView } from "@/components/move-under-view";
+import { useOrder } from "@/hooks/use-order";
+import { usePaneRelation } from "@/hooks/use-pane-relation";
+import { canPlace, moveEdges, spaceMoveEdges, type SpaceRow } from "@/lib/order-move";
+import { placeTargets } from "@/lib/pane-tree";
+import { UnseenMark } from "@/components/ui/unseen-mark";
+import { WalkyIcon, WalkyOffIcon } from "@/components/walky-icon";
 import { ActionRow, DestructiveActionRow, RenameView } from "@/components/action-sheet-rows";
+import { TrickMenuGroups } from "@/components/trick-menu-group";
+import type { TricksStore } from "@/lib/tricks/store";
 import { HostChip } from "@/components/host-chip";
 import { useHostWriteBlock, useCrew } from "@/components/crew-provider";
 import { useActionEcho } from "@/hooks/use-action-echo";
@@ -12,14 +21,21 @@ import { useLocale } from "@/hooks/use-locale";
 import * as api from "@/lib/api";
 import { describeApiError, describeThrownError } from "@/lib/api-error-message";
 import { t } from "@/lib/i18n";
+import { shortcutTarget } from "@/lib/shortcuts/target";
 import { useMuxCapability, useMuxName } from "@/lib/mux-capability";
 import { branchOffOffered } from "@/lib/branch-off";
 import { setStatus } from "@/lib/status";
 import { stampTopology } from "@/lib/poll-intent";
+import { CrossfadeText } from "@/components/ui/crossfade-text";
+import { paneRowKey } from "@/lib/hosts";
 import { paneName } from "@/lib/pane-name";
 import { dropPin, pinMatcher, setPinned, usePins } from "@/lib/pins";
+import { isTrickPane } from "@/lib/tricks/places";
+import { rowMenu, type RowFacts, type RowKind } from "@/lib/row-menu";
+import { isUnseen } from "@/lib/triage";
+import { usePaneSeen } from "@/hooks/use-pane-seen";
 import type { PaneView } from "@/lib/pane-view";
-import type { AgentView } from "@/lib/types";
+import type { AgentView, TabView } from "@/lib/types";
 import type { Scope } from "@/lib/scope";
 
 interface PaneActionsSheetProps {
@@ -89,6 +105,12 @@ interface PaneActionsSheetProps {
    */
   openInRename?: boolean;
   /**
+   * Open with the Close row already armed ("Tap again to close"), so one more tap closes. The Actions
+   * palette's Close pane (ADR 0165) opens the menu this way: the confirm a person sees is this sheet's
+   * own, and nothing closes without a tap on it. Read when the sheet opens, like {@link openInRename}.
+   */
+  armCloseOnOpen?: boolean;
+  /**
    * WHICH BODY THE PANE DRAWS, and the one place that value is written (ADR 0071's shape).
    *
    * Absent is the gate, as it is for find, history and zen: the pane view always passes it since
@@ -134,6 +156,26 @@ interface PaneActionsSheetProps {
    */
   onPinChange?: (pane: AgentView, pinned: boolean) => void;
   /**
+   * WHICH ROW OPENED THIS MENU. `lib/row-menu.ts` says which entries that kind of row has, and the sheet draws
+   * exactly those, so the phone's list, the large-screen sidebar, the pane row and the pane's own header menu
+   * cannot drift. Default `list-pane`: the phone's list.
+   */
+  row?: RowKind;
+  /** The pane is the one on screen. Opening a pane marks it seen, so its menu offers no Mark as unseen. */
+  paneOpen?: boolean;
+  /**
+   * The sidebar's two acts on this device's layout (ADR 0120): put the pane in the column, or beside it. Drawn
+   * first, and only for the `sidebar-pane` row; they change no pane, so no write gate covers them. The caller
+   * closes nothing: the sheet closes itself before it runs one.
+   */
+  onOpenHere?: () => void;
+  onOpenBeside?: () => void;
+  /**
+   * Fired after a manual Mark as seen / Mark as unseen answers, so the list that holds the row can read again.
+   * The row itself is drawn by the table (`row`, `paneOpen`) and by the machine's `paneSeen`, not by this callback.
+   */
+  onSeenChange?: (paneId: string, seen: boolean) => void;
+  /**
    * Open "New agent in a worktree" for this pane (ADR 0089): the New page with "New worktree" on,
    * on this pane's repo.
    *
@@ -149,11 +191,52 @@ interface PaneActionsSheetProps {
    * closes (durable-simple, 2026-10-13).
    */
   conversation?: boolean;
+  /**
+   * AGENT VIEWS, the session's third body (components/agent-view-screen.tsx, hooks/use-agent-view-pane.ts).
+   * Absent on a pane that has none (a shell, a durable conversation, a bridge without agent views, no
+   * trick that offers one): the sheet is byte-identical to before.
+   *
+   * With a view on, the body switch row above becomes the way back: while the view shows it opens the
+   * standing body (Chat or Terminal) for this session and leaves the view on, and while that body shows a
+   * "<name> view" row returns. One switch row per trick that offers a view, labelled with the trick's
+   * name; at most one is on, and the bridge's answer is what they show. `onSwitch` is a write, absent
+   * where nothing may write, and then no switch row is drawn.
+   */
+  agentViews?: {
+    /** One per trick that offers a view: its id, its name cut for the row, and whether its view is on. */
+    rows: readonly { readonly trick: string; readonly label: string; readonly on: boolean }[];
+    /** The name of the view that is on, cut for the row; undefined with none on. */
+    label: string | undefined;
+    on: boolean;
+    /** The view is on screen. */
+    showing: boolean;
+    onShow: () => void;
+    onSwitch?: (trick: string, on: boolean) => Promise<string | null>;
+  };
+  /** The tricks store the trick groups read, for a test or the playground. Absent: the app's own. */
+  tricksStore?: TricksStore;
+  /** The button the sheet was opened from, when a tap on it opened it: on a wide window the sheet is then
+   *  a menu beside it (ui/sheet.tsx `anchor`). Absent for a hold, the Actions palette or a shortcut. */
+  anchor?: RefObject<HTMLElement | null>;
+  /** The menu was opened by the Pane menu key: beside its button, the first row takes the focus (ui/sheet.tsx `focusFirstRow`). */
+  focusFirstRow?: boolean;
+  /**
+   * The ids of the panes drawn beside this one in the list the menu was opened from, in their order, and the way
+   * that list runs, for the Move entries (ADR 0202). Absent: no Move (the header menu, a list not in place order).
+   */
+  move?: { readonly ids: readonly string[]; readonly axis: MoveAxis } | { readonly rows: readonly SpaceRow[]; readonly axis: MoveAxis };
+  /**
+   * The list the menu was opened from is in place order, and this device may write there: the row may offer Move under
+   * and Move out (ADR 0205). The sessions the picker lists come from `herd`, in the order of `tabs`. Absent: neither entry
+   * (the header menu, a list not in place order). The sheet adds the rest itself: the pane's own machine says `paneRelation`
+   * 2 or more, and the multiplexer holds no parent for the row (`canPlace`).
+   */
+  parent?: { readonly tabs?: readonly TabView[] | undefined };
 }
 
 const NO_HERD: readonly AgentView[] = [];
 
-type Mode = "actions" | "rename";
+type Mode = "actions" | "rename" | "under";
 
 // The actions for a single pane. THREE entry points, one sheet: long-pressing (or re-tapping) a pane
 // pill in the strip, the ⋮ button in the pane header — which is why find, history and zen live
@@ -166,6 +249,35 @@ type Mode = "actions" | "rename";
 // two stay identical. The label is user text rendered only into an <input> value / text node — never
 // markup — so it stays within the pane-output XSS boundary. Both actions are writes, so under
 // read-only they're replaced by a note.
+/** The icon of a row of this sheet. */
+const ROW_ICON = "size-4 shrink-0 text-muted-foreground";
+
+/**
+ * Pin or unpin a pane on this device, the Pin to top row's act: the pin store's write, then the answer,
+ * either the caller's (the dashboard moves the row and shows it) or a toast. The Actions palette's
+ * `pin_pane` runs the same function from the pane view (ADR 0165).
+ */
+export function togglePanePin(input: {
+  pane: AgentView;
+  pinned: boolean;
+  herd: readonly AgentView[];
+  onPinChange?: ((pane: AgentView, pinned: boolean) => void) | undefined;
+}): void {
+  const next = !input.pinned;
+  setPinned(input.pane, next, input.herd);
+  if (input.onPinChange) input.onPinChange(input.pane, next);
+  else setStatus(next ? t("paneActions.pin.done") : t("paneActions.unpin.done"), "success");
+}
+
+/**
+ * Where the body switch row takes the operator: the other body, or, while an agent view shows, the
+ * standing body itself (the way back from the view, which leaves it on).
+ */
+function bodyRowTarget(paneView: PaneView, viewShowing: boolean): PaneView {
+  if (viewShowing) return paneView;
+  return paneView === "chat" ? "terminal" : "chat";
+}
+
 export function PaneActionsSheet({
   open,
   onClose,
@@ -182,20 +294,40 @@ export function PaneActionsSheet({
   onReport,
   onMessages,
   openInRename = false,
+  armCloseOnOpen = false,
   onZen,
   paneView,
   onPaneViewChange,
   paneViewNote,
   herd = NO_HERD,
   onPinChange,
+  row = "list-pane",
+  paneOpen = false,
+  onOpenHere,
+  onOpenBeside,
+  onSeenChange,
   onBranchOff,
   conversation = false,
+  agentViews,
+  tricksStore: trickStore,
+  anchor,
+  focusFirstRow,
+  move,
+  parent,
 }: PaneActionsSheetProps) {
   useLocale();
   // Whether this pane is pinned on this device, read live from the store so the row's word is right
   // on every door (lib/pins.ts).
   const pins = usePins();
   const pinned = pane !== null && pinMatcher(pins)(pane);
+  // A list can refresh after a 409 while the sheet still holds the pane from the long press.
+  const currentPane = pane === null || herd === NO_HERD
+    ? pane
+    : herd.find((candidate) => paneRowKey(candidate) === paneRowKey(pane));
+  const paneUnseen = currentPane != null && isUnseen(currentPane);
+  const [markingSeen, setMarkingSeen] = useState(false);
+  // A session that turned its walky talky off (M89): the Messages row says so.
+  const walkyOff = pane?.walkyOff === true;
   const [mode, setMode] = useState<Mode>("actions");
   const [label, setLabel] = useState("");
   const [saving, setSaving] = useState(false);
@@ -208,7 +340,7 @@ export function PaneActionsSheet({
   // success branch closes the sheet — and that is correct: the pane VANISHING is the outcome, and a
   // success `setStatus` on top of it would announce a fact the screen is already making.
   const closeEcho = useActionEcho();
-  const { pending, confirm, reset } = usePendingConfirm();
+  const { pending, confirm, reset, arm } = usePendingConfirm();
   const inputRef = useRef<HTMLInputElement>(null);
   // Rename and close are writes, and both are §10.3 writes to a specific machine — the PANE's, read
   // off the row rather than from the ambient scope, because a pane's host is the only thing that
@@ -228,7 +360,40 @@ export function PaneActionsSheet({
   // is (ADR 0126), and a crew forwards the create there. In the session the sheet acts in (M55): a
   // program session makes no worktree, whatever its terminal neighbour can do.
   const canWorktree = useMuxCapability("createWorktree", paneHost);
-  const showBranchOff = onBranchOff !== undefined && branchOffOffered(canWorktree.capable);
+  // The seen route's number of the pane's own machine: the Mark seen row stays out until a bridge says it has it.
+  const paneSeen = usePaneSeen(pane?.host);
+  // The order route's number of the pane's own machine (ADR 0202): no Move entry until a bridge says it has it.
+  const order = useOrder(pane?.host);
+  // The relation contract's number of the same machine (ADR 0205): no Move under or out until it says 2 or more.
+  const relation = usePaneRelation(pane?.host);
+  const edges =
+    move !== undefined && pane !== null && (order ?? 0) >= 1
+      ? "rows" in move
+        ? spaceMoveEdges(move.rows, pane.paneId)
+        : moveEdges(move.ids, pane.paneId)
+      : undefined;
+  // THE ROW MENU TABLE (lib/row-menu.ts): which entries this row has. The capability reads above stay the
+  // truth about what the machine can do; the table takes them as facts and says which rows to draw.
+  const facts: RowFacts = {
+    kind: row,
+    can: { rename: canRename.capable, focus: canFocus.capable, close: canClose.capable, worktree: branchOffOffered(canWorktree.capable) },
+    paneSeen,
+    conversation,
+    open: paneOpen,
+    branchOff: onBranchOff !== undefined,
+  };
+  if (edges !== undefined) facts.move = edges;
+  // THE PICKER'S ROWS (ADR 0205), by the live herd so a poll that lands while the sheet is open is what it lists.
+  const targets =
+    parent !== undefined && pane !== null && currentPane != null && canPlace({ route: relation, writable: !readOnly && !savedCopy && !hostBlock, source: currentPane.relation?.source, unpaned: currentPane.unpaned === true })
+      ? placeTargets(herd === NO_HERD ? [pane] : herd, currentPane, parent.tabs)
+      : undefined;
+  if (targets !== undefined && currentPane != null) {
+    facts.parent = { source: currentPane.relation?.source, unpaned: currentPane.unpaned === true, targets: targets.length };
+  }
+  if (currentPane != null) facts.pane = { kind: currentPane.kind, status: currentPane.status, lastActiveAt: currentPane.lastActiveAt, trick: isTrickPane(currentPane) };
+  const menu = rowMenu(facts);
+  const canToggleSeen = menu.includes("mark_seen");
   const [focusing, setFocusing] = useState(false);
   // The mux name for the "Focus in <mux>" row and its toast — see `focusMux` below for why this
   // is gated to panes on the LOCAL machine before it's trusted.
@@ -252,6 +417,7 @@ export function PaneActionsSheet({
     if (!open) return;
     setLabel(pane?.paneLabel ?? "");
     reset();
+    if (armCloseOnOpen && pane && canClose.capable) arm(pane.paneId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, pane?.paneId]);
 
@@ -351,11 +517,34 @@ export function PaneActionsSheet({
    */
   function togglePin() {
     if (!pane) return;
-    const next = !pinned;
     onClose();
-    setPinned(pane, next, herd);
-    if (onPinChange) onPinChange(pane, next);
-    else setStatus(next ? t("paneActions.pin.done") : t("paneActions.unpin.done"), "success");
+    togglePanePin({ pane, pinned, herd, onPinChange });
+  }
+
+  async function toggleSeen(nextSeen: boolean) {
+    if (!pane || markingSeen || savedCopy) return;
+    const target = pane;
+    setMarkingSeen(true);
+    try {
+      const res = await api.setPaneSeen(target.paneId, nextSeen, scope);
+      if (res.ok) {
+        setStatus(t(nextSeen ? "paneActions.markSeen.done" : "paneActions.markUnseen.done"), "success");
+        onClose();
+        stampTopology();
+        onSeenChange?.(target.paneId, nextSeen);
+      } else {
+        setStatus(
+          describeApiError(res, t(nextSeen ? "paneActions.markSeen.failed" : "paneActions.markUnseen.failed")),
+          "error",
+        );
+        stampTopology();
+        onSeenChange?.(target.paneId, !nextSeen);
+      }
+    } catch (e) {
+      setStatus(describeThrownError(e), "error");
+    } finally {
+      setMarkingSeen(false);
+    }
   }
 
   const confirming = !!pane && pending === pane.paneId;
@@ -364,6 +553,8 @@ export function PaneActionsSheet({
     <BottomSheet
       open={open}
       onClose={onClose}
+      anchor={anchor}
+      focusFirstRow={focusFirstRow}
       title={
         pane ? (
           // Every row below acts on THIS pane on THIS machine — rename, close, focus — so the
@@ -378,7 +569,7 @@ export function PaneActionsSheet({
           // acting on the wrong one.
           <span className="flex min-w-0 items-center gap-1.5">
             <span data-slot="pane-actions-title-name" className="min-w-0 truncate">
-              {paneName(pane)}
+              <CrossfadeText text={paneName(pane)} identity={paneRowKey(pane)} />
             </span>
             <HostChip host={pane.host} variant="target" />
           </span>
@@ -403,10 +594,33 @@ export function PaneActionsSheet({
           types into no terminal, so a read-only device and a pane on a quiet machine can still pin. */}
       {mode === "actions" && pane && (
         <div className="mb-1 flex flex-col gap-1">
+          {/* The sidebar's own two acts lead (the table's `open_here` and `open_beside`). They put the pane in
+              this device's layout and write nothing, so they sit outside every gate below. */}
+          {menu.includes("open_here") && onOpenHere && (
+            <ActionRow
+              icon={<Icon name="open-here" className={ROW_ICON} />}
+              label={t("wide.openHere")}
+              onClick={() => {
+                onClose();
+                onOpenHere();
+              }}
+            />
+          )}
+          {menu.includes("open_beside") && onOpenBeside && (
+            <ActionRow
+              icon={<Icon name="open-beside" className={ROW_ICON} />}
+              label={t("wide.openBeside")}
+              onClick={() => {
+                onClose();
+                onOpenBeside();
+              }}
+            />
+          )}
           {onFind && (
             <ActionRow
-              icon={<Search className="size-4 shrink-0 text-muted-foreground" />}
+              icon={<Icon name="find-in-pane" className="size-4 shrink-0 text-muted-foreground" />}
               label={t("chat.find.label")}
+              target={shortcutTarget("find")}
               onClick={() => {
                 // Close FIRST, then act. Both land in one React event, so the sheet unmounts in the
                 // same commit that mounts the find bar — see the focus note in agent-chat.tsx.
@@ -417,7 +631,7 @@ export function PaneActionsSheet({
           )}
           {onHistory && (
             <ActionRow
-              icon={<ScrollText className="size-4 shrink-0 text-muted-foreground" />}
+              icon={<Icon name="history-screen" className="size-4 shrink-0 text-muted-foreground" />}
               label={t("chat.history.label")}
               onClick={() => {
                 onClose();
@@ -431,7 +645,7 @@ export function PaneActionsSheet({
               the sheet unmounts. */}
           {onCopyOutput && (
             <ActionRow
-              icon={<Copy className="size-4 shrink-0 text-muted-foreground" />}
+              icon={<Icon name="copy" className="size-4 shrink-0 text-muted-foreground" />}
               label={t("chat.copyOutput.label")}
               onClick={() => {
                 onClose();
@@ -443,8 +657,9 @@ export function PaneActionsSheet({
               the looking rows. Close-then-act, for the reason the find row states. */}
           {onMessages && (
             <ActionRow
-              icon={<WalkyIcon className="size-4 shrink-0 text-muted-foreground" />}
-              label={t("walky.sheet.row")}
+              // A session that turned its walky talky off (M89) wears the struck radio, and the row says so.
+              icon={walkyOff ? <WalkyOffIcon className={ROW_ICON} /> : <WalkyIcon className={ROW_ICON} />}
+              label={t(walkyOff ? "walky.off.row" : "walky.sheet.row")}
               onClick={() => {
                 onClose();
                 onMessages();
@@ -459,28 +674,44 @@ export function PaneActionsSheet({
           {paneView !== undefined && onPaneViewChange && (
             <ActionRow
               icon={
-                paneView === "chat" ? (
-                  <SquareTerminal className="size-4 shrink-0 text-muted-foreground" />
+                bodyRowTarget(paneView, agentViews?.showing === true) === "terminal" ? (
+                  <Icon name="view-terminal" className="size-4 shrink-0 text-muted-foreground" />
                 ) : (
-                  <MessagesSquare className="size-4 shrink-0 text-muted-foreground" />
+                  <Icon name="view-chat" className="size-4 shrink-0 text-muted-foreground" />
                 )
               }
-              label={t(paneView === "chat" ? "chat.mode.terminal" : "chat.mode.chat")}
+              label={t(bodyRowTarget(paneView, agentViews?.showing === true) === "terminal" ? "chat.mode.terminal" : "chat.mode.chat")}
+              target={shortcutTarget("toggle_chat_terminal")}
               hint={paneViewNote}
               onClick={() => {
                 onClose();
-                onPaneViewChange(paneView === "chat" ? "terminal" : "chat");
+                onPaneViewChange(bodyRowTarget(paneView, agentViews?.showing === true));
               }}
             />
           )}
+          {/* Back to the agent view, while Chat or the terminal stands in for it. Close-then-act. */}
+          {agentViews !== undefined && agentViews.on && !agentViews.showing && agentViews.label !== undefined && (
+            <ActionRow
+              icon={<Icon name="view-preview" className={ROW_ICON} />}
+              label={t("view.back", { name: agentViews.label })}
+              onClick={() => {
+                onClose();
+                agentViews.onShow();
+              }}
+            />
+          )}
+          {/* The switch of each trick that offers a view is in that trick's group, after Close
+              (TrickMenuGroups below): it is labelled with the trick's name, so it does not sit among
+              Collie's own rows. */}
           {/* Pane settings sits between the looking rows and zen: it is the one row here that opens a
               control rather than a view, and it is still the cheap, reversible half of this sheet — a
               preference on this collie, typed into no terminal. Close-then-act, for the reason the find
               row states. */}
           {onSettings && (
             <ActionRow
-              icon={<SlidersHorizontal className="size-4 shrink-0 text-muted-foreground" />}
+              icon={<Icon name="pane-settings" className="size-4 shrink-0 text-muted-foreground" />}
               label={t("paneActions.settings.label")}
+              target={shortcutTarget("pane_settings")}
               onClick={() => {
                 onClose();
                 onSettings();
@@ -494,21 +725,22 @@ export function PaneActionsSheet({
               event, so the sheet unmounts in the same commit the chrome starts leaving. */}
           {onZen && (
             <ActionRow
-              icon={<Maximize2 className="size-4 shrink-0 text-muted-foreground" />}
+              icon={<Icon name="zen-enter" className="size-4 shrink-0 text-muted-foreground" />}
               label={t("chat.zen.label")}
+              target={shortcutTarget("zen_mode")}
               onClick={() => {
                 onClose();
                 onZen();
               }}
             />
           )}
-          {!conversation && (
+          {menu.includes("pin") && (
           <ActionRow
             icon={
               pinned ? (
-                <PinOff className="size-4 shrink-0 text-muted-foreground" />
+                <Icon name="unpin" className="size-4 shrink-0 text-muted-foreground" />
               ) : (
-                <Pin className="size-4 shrink-0 text-muted-foreground" />
+                <Icon name="pin" className="size-4 shrink-0 text-muted-foreground" />
               )
             }
             label={pinned ? t("paneActions.unpin.label") : t("paneActions.pin.label")}
@@ -519,7 +751,7 @@ export function PaneActionsSheet({
               Close-then-act, for the reason the find row states. */}
           {onReport && (
             <ActionRow
-              icon={<Bug className="size-4 shrink-0 text-muted-foreground" />}
+              icon={<Icon name="report-problem" className="size-4 shrink-0 text-muted-foreground" />}
               label={t("paneActions.report.label")}
               onClick={() => {
                 onClose();
@@ -552,16 +784,16 @@ export function PaneActionsSheet({
               sheet is a list of things you can do, and a permanently dead entry in it is worse than
               a shorter list (the same argument the host block above makes about greying out). Both
               rows are present on every adapter shipped today. */}
-          {canRename.capable && (
+          {menu.includes("rename") && (
             <ActionRow
-              icon={<Pencil className="size-4 shrink-0 text-muted-foreground" />}
+              icon={<Icon name="edit" className="size-4 shrink-0 text-muted-foreground" />}
               label={t("paneActions.rename.label")}
               onClick={() => setMode("rename")}
             />
           )}
-          {canFocus.capable && (
+          {menu.includes("focus") && (
             <ActionRow
-              icon={<Monitor className="size-4 shrink-0 text-muted-foreground" />}
+              icon={<Icon name="focus-on-machine" className="size-4 shrink-0 text-muted-foreground" />}
               label={
                 focusMux
                   ? t("paneActions.focus.labelWithMux", { mux: focusMux })
@@ -572,9 +804,9 @@ export function PaneActionsSheet({
           )}
           {/* A second agent in a worktree of this pane's repo (ADR 0089). Above Close, so the
               destructive row stays last; close-then-act, so the sheet is gone before the page opens. */}
-          {showBranchOff && (
+          {menu.includes("branch_off") && (
             <ActionRow
-              icon={<GitBranchPlus className="size-4 shrink-0 text-muted-foreground" />}
+              icon={<Icon name="branch-off" className="size-4 shrink-0 text-muted-foreground" />}
               label={t("paneActions.branchOff.label")}
               onClick={() => {
                 onClose();
@@ -582,9 +814,60 @@ export function PaneActionsSheet({
               }}
             />
           )}
-          {canClose.capable && (
+          {/* Move (ADR 0202), by the table: above Mark seen and Close, so the destructive row stays last. */}
+          {pane && move !== undefined && (
+            <MoveRows
+              menu={menu}
+              level="pane"
+              id={pane.paneId}
+              {...("rows" in move ? { rows: move.rows } : { ids: move.ids })}
+              axis={move.axis}
+              scope={scope}
+              onClose={onClose}
+              onMoved={onRenamed}
+            />
+          )}
+          {/* Put the session under another one, or out of its parent (ADR 0205), by the table: right after the Move rows.
+              Move under opens the picker, a second view of this sheet as Rename is; Move out is one tap. Both
+              close the sheet and send one write, and a refusal says the bridge's own words in a toast. */}
+          {menu.includes("move_under") && (
+            <ActionRow
+              icon={<Icon name="move-right" className={ROW_ICON} />}
+              label={t("paneActions.moveUnder.label")}
+              onClick={() => setMode("under")}
+            />
+          )}
+          {menu.includes("move_out") && pane && (
+            <ActionRow
+              icon={<Icon name="move-left" className={ROW_ICON} />}
+              label={t("paneActions.moveOut.label")}
+              onClick={() => {
+                onClose();
+                void sendParent(pane.paneId, null, scope, onRenamed);
+              }}
+            />
+          )}
+          {/* Right above Close, below the Move rows (ADR 0201). A mark on a finished session (ADR 0003, 0201); the table
+              (`mark_seen`) decides that this row, this pane and this machine have it. */}
+          {canToggleSeen && (
+            <ActionRow
+              icon={
+                paneUnseen ? (
+                  <Icon name="done" className={ROW_ICON} />
+                ) : (
+                  <span aria-hidden="true" className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
+                    <UnseenMark on decorative className="size-3" />
+                  </span>
+                )
+              }
+              label={t(paneUnseen ? "paneActions.markSeen.label" : "paneActions.markUnseen.label")}
+              disabled={markingSeen}
+              onClick={() => void toggleSeen(paneUnseen)}
+            />
+          )}
+          {menu.includes("close") && (
             <DestructiveActionRow
-              icon={<XCircle className="size-4 shrink-0" />}
+              icon={<Icon name="close-pane" className="size-4 shrink-0" />}
               label={conversation ? t("paneActions.close.conversation") : t("paneActions.close.label")}
               confirmLabel={t("paneActions.close.confirm")}
               closingLabel={t("paneActions.close.closing")}
@@ -598,12 +881,22 @@ export function PaneActionsSheet({
           {/* An EMPTY sheet is the one case that must speak. Long-pressing a pane and being handed
               a blank box says nothing at all, so when every row is gone the adapter's own reason
               takes their place — hide the meaningless, explain the expected. */}
-          {!canRename.capable && !canClose.capable && !canFocus.capable && !showBranchOff && (
+          {!menu.includes("rename") && !menu.includes("close") && !menu.includes("focus") && !menu.includes("branch_off") && !canToggleSeen && edges === undefined && !menu.includes("move_under") && !menu.includes("move_out") && (
             <p className="py-2 text-sm leading-snug text-muted-foreground">
               {canRename.note || canClose.note || canFocus.note || t("paneActions.empty.fallback")}
             </p>
           )}
         </div>
+      ) : mode === "under" ? (
+        <MoveUnderView
+          targets={targets ?? []}
+          onBack={() => setMode("actions")}
+          onPick={(target) => {
+            if (!pane) return;
+            onClose();
+            void sendParent(pane.paneId, target.paneId, scope, onRenamed);
+          }}
+        />
       ) : (
         <RenameView
           inputRef={inputRef}
@@ -615,6 +908,19 @@ export function PaneActionsSheet({
           // A blank pane field clears the label (blank → null on the bridge), so Save stays enabled.
           canSave={true}
           placeholder={t("paneActions.rename.placeholder")}
+        />
+      )}
+      {/* THE TRICKS' GROUPS (the menu place, contract 2), after Collie's rows and Close, one per trick in
+          a frame of its own under "From the trick <name>": a trick's rows, and its agent view switch. The
+          rows freeze when the sheet opens. Agent sessions only; trick rows only where this device may
+          write. */}
+      {mode === "actions" && (
+        <TrickMenuGroups
+          open={open}
+          pane={pane}
+          canWrite={!readOnly && !savedCopy}
+          {...(trickStore === undefined ? {} : { store: trickStore })}
+          {...(agentViews === undefined ? {} : { views: agentViews.onSwitch === undefined ? { rows: agentViews.rows } : { rows: agentViews.rows, onSwitch: agentViews.onSwitch } })}
         />
       )}
     </BottomSheet>

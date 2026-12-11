@@ -17,7 +17,7 @@ import { SpaceOverview } from "./space-overview";
 import { SpaceStrip } from "./space-strip";
 import { TabActionsSheet } from "./tab-actions-sheet";
 import { TabStrip } from "./tab-strip";
-import { STRIP_TAP_TARGET_SQUARE, TAB_ROW_SQUARE_TAP_TARGET } from "./ui/labelled-strip";
+import { STRIP_TAP_TARGET_SQUARE } from "./ui/labelled-strip";
 import { cn } from "@/lib/utils";
 
 // EVERY CAPABILITY-GATED CONTROL, IN BOTH STATES (M10/06). One file rather than a case bolted onto
@@ -57,10 +57,11 @@ function declares(
  * `cn(reach, face)` call, so tailwind-merge drops the same overridden inset it dropped then. The
  * class SET on the primitive's button must equal it, token for token, nothing added or lost.
  */
-function handRolledPlus(reach: string, size: "size-7" | "size-8"): string[] {
+function handRolledPlus(reach: string, size: "size-6" | "size-7" | "size-8", ring = true): string[] {
   return cn(
     reach,
-    `flex ${size} shrink-0 items-center justify-center rounded-full border border-dashed border-border text-muted-foreground transition-colors hover:bg-accent active:scale-95 disabled:opacity-100`,
+    `flex ${size} shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-accent active:scale-95 disabled:opacity-100`,
+    ring && "border border-dashed border-border",
   )
     .split(/\s+/u)
     .toSorted();
@@ -249,11 +250,14 @@ describe("New tab — createTab", () => {
     expect(screen.queryByText("no tabs here.")).toBeNull();
   });
 
-  it("is the shared dashed '+', at its old 28px and its old tab-row reach", async () => {
+  it("is the shared '+', bare, drawn as the phone row's 44px square, plus the folder look's 12px gap", async () => {
     declares({ createTab: true });
     tabStrip();
     const plus = await screen.findByRole("button", { name: "New tab" });
-    expect(classSet(plus)).toEqual(handRolledPlus(TAB_ROW_SQUARE_TAP_TARGET, "size-7"));
+    // The default look is "folder": the "+" sits 12px (ml-3) off the last tab. Bare since 2026-11-06: in this row
+    // the dashed ring read as a placeholder (ui/add-button.tsx). On the phone it is the row's whole 44px, drawn
+    // rather than reached (ADR 0171), so it needs no reach of its own.
+    expect(classSet(plus)).toEqual(cn(handRolledPlus("relative", "size-8", false).join(" "), "ml-3", "size-11 rounded-md").split(" ").toSorted());
   });
 });
 
@@ -352,15 +356,16 @@ describe("The Keys tray — sendKeys and unsupportedKeys", () => {
   it("greys exactly the buttons whose chord this multiplexer refuses", async () => {
     declares({ sendKeys: true }, {}, ["Enter"]);
     render(<NavTray onSend={vi.fn(async () => true)} unsupportedKeys={["Enter"]} />);
-    expect(screen.getByRole("button", { name: "Enter" })).toBeDisabled();
+    // Greyed in place with `aria-disabled`, the tap kept: it says why (M102 spec 11).
+    expect(screen.getByRole("button", { name: "Enter" })).toHaveAttribute("aria-disabled", "true");
     // …and nothing else: the door is open, one key is simply not behind it.
-    expect(screen.getByRole("button", { name: "Tab" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Esc" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Tab" })).not.toHaveAttribute("aria-disabled");
+    expect(screen.getByRole("button", { name: "Esc" })).not.toHaveAttribute("aria-disabled");
   });
 
   it("greys a chord whose BASE key is refused, modifier and all", () => {
     render(<NavTray onSend={vi.fn(async () => true)} unsupportedKeys={["c"]} />);
-    expect(screen.getByRole("button", { name: "Ctrl+C" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Ctrl+C" })).toHaveAttribute("aria-disabled", "true");
   });
 
   it("leaves every key live when the multiplexer refuses none", () => {
@@ -500,7 +505,7 @@ describe("A pane with no screen, paneGrid", () => {
   };
 
   it("is Chat only: the durable composer replaces the terminal one, with no keys and no terminal row", async () => {
-    declares({ paneGrid: false });
+    declares({ paneGrid: false, sendTurn: true });
     chat({ turnId: "turn-1", status: "idle" });
     expect(await screen.findByPlaceholderText("Message this conversation")).toBeEnabled();
     expect(screen.queryByPlaceholderText(/type a reply/i)).toBeNull();

@@ -54,15 +54,17 @@ elif [ -n "$HC" ]; then
 fi
 say configdir "$CFG"
 say configsource "$CFGSOURCE"
-ENVHOST=""; ENVPORT=""; ENVMUX=""
+ENVHOST=""; ENVPORT=""; ENVMUX=""; ENVINSTANCE=""
 if [ -n "$CFG" ] && [ -f "$CFG/.env" ]; then
   ENVHOST=$(sed -n "s/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}COLLIE_HOST=//p" "$CFG/.env" | tail -n 1 | tr -d "\"'\r")
   ENVPORT=$(sed -n "s/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}COLLIE_PORT=//p" "$CFG/.env" | tail -n 1 | tr -d "\"'\r")
   ENVMUX=$(sed -n "s/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}COLLIE_MUX=//p" "$CFG/.env" | tail -n 1 | tr -d "\"'\r")
+  ENVINSTANCE=$(sed -n "s/^[[:space:]]*\(export[[:space:]][[:space:]]*\)\{0,1\}COLLIE_INSTANCE=//p" "$CFG/.env" | tail -n 1 | tr -d "\"'\r")
 fi
 say envhost "$ENVHOST"
 say envport "$ENVPORT"
 say envmux "$ENVMUX"
+say envinstance "$ENVINSTANCE"
 CHECKOUT=""
 for _d in '/srv/collie' '/srv/collie/current'; do
   _d=${_d%/}
@@ -89,7 +91,7 @@ if [ -n "$CHECKOUT" ] && [ -n "$GIT" ]; then
   COMMIT=$("$GIT" -C "$CHECKOUT" rev-parse HEAD 2>/dev/null) || COMMIT=""
   BRANCH=$("$GIT" -C "$CHECKOUT" symbolic-ref -q --short HEAD 2>/dev/null) || BRANCH=""
   if [ -n "$COMMIT" ]; then
-    DIRTYFILES=$("$GIT" -C "$CHECKOUT" status --porcelain 2>/dev/null | head -n 5 | tr "\n" " ")
+    DIRTYFILES=$("$GIT" -C "$CHECKOUT" status --porcelain --untracked-files=no 2>/dev/null | head -n 5 | tr "\n" " ")
     if [ -n "$DIRTYFILES" ]; then DIRTY=yes; else DIRTY=no; fi
   fi
 fi

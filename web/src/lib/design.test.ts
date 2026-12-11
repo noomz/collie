@@ -9,8 +9,12 @@ import {
   __resetDesign,
   designPrefs,
   fontClass,
+  mathEngineOf,
   parseDesignPrefs,
   setDesignFont,
+  setDesignMark,
+  setDesignMarkMoves,
+  setDesignMath,
   setDesignTheme,
 } from "./design";
 
@@ -133,5 +137,136 @@ describe("the default face", () => {
     expect(classes()).toBe("font-aldrich");
     setDesignFont("atkinson");
     expect(classes()).toBe("");
+  });
+});
+
+describe("the math field", () => {
+  it("reads an engine and treats off, or anything else, as absence", () => {
+    expect(parseDesignPrefs('{"font":"aldrich","math":"katex"}')).toEqual({ font: "aldrich", math: "katex" });
+    expect(parseDesignPrefs('{"font":"aldrich","math":"mathjax"}').math).toBe("mathjax");
+    for (const bad of ['"off"', '"KaTeX"', '"tex"', "1", "null", "true"]) {
+      expect(parseDesignPrefs(`{"font":"aldrich","math":${bad}}`)).toEqual({ font: "aldrich" });
+    }
+  });
+
+  it("defaults to off on a device that never chose", () => {
+    expect(mathEngineOf(designPrefs())).toBe("off");
+  });
+
+  it("round-trips through storage, and off stores what a device that never chose stores", () => {
+    setDesignMath("mathjax");
+    expect(stored()).toEqual({ font: "atkinson", math: "mathjax" });
+    __resetDesign();
+    expect(mathEngineOf(designPrefs())).toBe("mathjax");
+    setDesignMath("off");
+    expect(stored()).toEqual({ font: "atkinson" });
+  });
+
+  it("ignores a value that is not an engine", () => {
+    setDesignMath("katex");
+    setDesignMath("latex");
+    expect(designPrefs().math).toBe("katex");
+  });
+
+  it("survives a change of face and of theme, and keeps both when it changes", () => {
+    setDesignMath("katex");
+    setDesignFont("op:depart.woff2", { family: "Depart", basename: "depart.woff2" });
+    setDesignTheme("midnight");
+    expect(stored()).toEqual({
+      font: "op:depart.woff2",
+      operatorFont: { family: "Depart", basename: "depart.woff2" },
+      theme: "midnight",
+      math: "katex",
+    });
+    setDesignMath("mathjax");
+    expect(stored()).toEqual({
+      font: "op:depart.woff2",
+      operatorFont: { family: "Depart", basename: "depart.woff2" },
+      theme: "midnight",
+      math: "mathjax",
+    });
+  });
+});
+
+describe("the markMoves field", () => {
+  it("reads a boolean, and treats anything else as absence (a switch nobody touched)", () => {
+    expect(parseDesignPrefs('{"font":"aldrich","markMoves":false}')).toEqual({ font: "aldrich", markMoves: false });
+    expect(parseDesignPrefs('{"font":"aldrich","markMoves":true}').markMoves).toBe(true);
+    for (const bad of ['"false"', "0", "1", "null", '"no"', "[]"]) {
+      expect(parseDesignPrefs(`{"font":"aldrich","markMoves":${bad}}`)).toEqual({ font: "aldrich" });
+    }
+  });
+
+  it("is absent on a device that never touched the switch", () => {
+    expect(designPrefs().markMoves).toBeUndefined();
+  });
+
+  it("stores both values, so a touched switch survives a reload", () => {
+    setDesignMarkMoves(false);
+    expect(stored()).toEqual({ font: "atkinson", markMoves: false });
+    __resetDesign();
+    expect(designPrefs().markMoves).toBe(false);
+    setDesignMarkMoves(true);
+    expect(stored()).toEqual({ font: "atkinson", markMoves: true });
+  });
+
+  it("survives a change of face, theme, math and character, and they survive it", () => {
+    setDesignMarkMoves(false);
+    setDesignFont("system");
+    setDesignTheme("midnight");
+    setDesignMath("katex");
+    setDesignMark("pixel");
+    expect(stored()).toEqual({ font: "system", theme: "midnight", math: "katex", mark: "pixel", markMoves: false });
+    setDesignMark(null);
+    setDesignMarkMoves(true);
+    expect(stored()).toEqual({ font: "system", theme: "midnight", math: "katex", markMoves: true });
+  });
+
+  it("is kept when a retired theme id is moved to collie on load", () => {
+    localStorage.setItem(DESIGN_STORAGE_KEY, JSON.stringify({ font: "aldrich", theme: RETIRED_THEME_ID, markMoves: false }));
+    __resetDesign();
+    expect(stored()).toEqual({ font: "aldrich", markMoves: false });
+  });
+});
+
+describe("the mark field", () => {
+  it("reads one of the ids, the coat variants included, and treats anything else as absence", () => {
+    expect(parseDesignPrefs('{"font":"aldrich","mark":"kawaii"}')).toEqual({ font: "aldrich", mark: "kawaii" });
+    expect(parseDesignPrefs('{"font":"aldrich","mark":"collie-collar"}').mark).toBe("collie-collar");
+    expect(parseDesignPrefs('{"font":"aldrich","mark":"collie-blaze"}').mark).toBe("collie-blaze");
+    expect(parseDesignPrefs('{"font":"aldrich","mark":"collie"}').mark).toBe("collie");
+    for (const bad of ['"Kawaii"', '"theme"', '""', '"dog"', "1", "null", "true", '["pixel"]']) {
+      expect(parseDesignPrefs(`{"font":"aldrich","mark":${bad}}`)).toEqual({ font: "aldrich" });
+    }
+  });
+
+  it("is absent on a device that never chose", () => {
+    expect(designPrefs().mark).toBeUndefined();
+  });
+
+  it("round-trips through storage, and null (From the theme) stores what a device that never chose stores", () => {
+    setDesignMark("pixel");
+    expect(stored()).toEqual({ font: "atkinson", mark: "pixel" });
+    __resetDesign();
+    expect(designPrefs().mark).toBe("pixel");
+    setDesignMark(null);
+    expect(designPrefs().mark).toBeUndefined();
+    expect(stored()).toEqual({ font: "atkinson" });
+  });
+
+  it("survives a change of face, theme and math, and they survive it", () => {
+    setDesignMark("collie-blaze");
+    setDesignFont("system");
+    setDesignTheme("midnight");
+    setDesignMath("katex");
+    expect(stored()).toEqual({ font: "system", theme: "midnight", math: "katex", mark: "collie-blaze" });
+    setDesignMark("pixel");
+    expect(stored()).toEqual({ font: "system", theme: "midnight", math: "katex", mark: "pixel" });
+  });
+
+  it("is kept when a retired theme id is moved to collie on load", () => {
+    localStorage.setItem(DESIGN_STORAGE_KEY, JSON.stringify({ font: "aldrich", theme: RETIRED_THEME_ID, math: "katex", mark: "pixel" }));
+    __resetDesign();
+    expect(stored()).toEqual({ font: "aldrich", math: "katex", mark: "pixel" });
   });
 });

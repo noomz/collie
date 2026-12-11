@@ -1,9 +1,9 @@
-// WHICH FOLDER THE CHANGES VIEW LOOKS AT (ADR 0065, § The root is the workspace; #509).
+// WHICH FOLDER THE CHANGES VIEW LOOKS AT (ADR 0150, rule 2; #509).
 //
 // The operator thinks in workspaces (a herdr workspace, a tmux session, a zellij session), not in
 // the folder one pane happens to sit in. A pane parked in `experiments/session-stream` used to show
 // that subfolder's repo alone, which was a partial and misleading picture of the work. So the root
-// is the WORKSPACE's folder, every pane in a workspace shows the same list, and nested repo
+// is the WORKSPACE's folder, every pane inside that folder shows the same list, and nested repo
 // discovery then runs from that root exactly as it did from a pane's folder.
 //
 // One exception, and it is the whole of #509: a pane whose own folder is OUTSIDE its workspace's
@@ -115,6 +115,10 @@ export function workspaceRoot(input: WorkspaceRootInput): string | null {
  * one. Pure string rules, like the rest of this file: two spellings of one folder that differ by a
  * symlink (`/tmp` vs `/private/tmp`) read as outside here, and the server re-checks those against
  * the disk before it discards a root.
+ *
+ * When to revisit: a mux whose reported cwd lags the foreground process (a pane that `cd`s after
+ * launch and is read before the snapshot catches up keeps the root its old folder earns). That is a
+ * snapshot-freshness problem and is fixed there, never by weakening this rule.
  */
 export function rootForPane(root: string | null, cwd: string, host: Host = HOST): string | null {
   if (root === null) return null;
@@ -123,6 +127,21 @@ export function rootForPane(root: string | null, cwd: string, host: Host = HOST)
   const base = normalize(root, host);
   if (base === null) return root;
   return isInside(host, own, base) ? root : null;
+}
+
+/**
+ * The pane's own folder as a Files path under `root` (ADR 0203): `/`-separated, `""` when the folder is the
+ * root, or `null` when the cwd is not an absolute folder, sits outside the root, or passes through a `.`,
+ * `..` or `.git` segment (the Files view refuses those). The pane Files listing carries it as `cwdDir`, so
+ * no client works it out. Pure string rules, as {@link rootForPane}: the server asks the disk when they fail.
+ */
+export function cwdUnderRoot(root: string, cwd: string, host: Host = HOST): string | null {
+  const own = normalize(cwd, host);
+  const base = normalize(root, host);
+  if (own === null || base === null || !isInside(host, own, base)) return null;
+  const rest = splitPath(host, own).parts.slice(splitPath(host, base).parts.length);
+  if (rest.some((part) => part === "." || part === ".." || part.toLowerCase() === ".git")) return null;
+  return rest.join("/");
 }
 
 /** The snapshot slices the root lookup needs. `EngineSnapshot` satisfies it. */

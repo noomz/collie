@@ -5,6 +5,9 @@ import { encodeStyledRegion, styledRegionLines } from "../web/src/lib/styled-reg
 
 import {
   afterPaneInput,
+  isHeldCancel,
+  arrivedRoute,
+  SEND_OFF_TEXT,
   isPaneInput,
   isTopologyWrite,
   freeSpaceName,
@@ -22,6 +25,7 @@ import {
   checkAccess,
   launch,
   renamePane,
+  renameTab,
   createWorkspace,
   foldersBody,
   parseStarFolderRequest,
@@ -42,6 +46,7 @@ import {
   isLoopbackPeer,
   isReservedAuthPath,
   reservedAuthPlaceholder,
+  reservedAuthReturn,
   keysPane,
   cacheRulesRoute,
   launchersRoute,
@@ -86,6 +91,7 @@ import {
   arrivedOverHttps,
   chatBodyForMux,
   telemetryTroubleRoute,
+  updateNotStarted,
 } from "./server.ts";
 import { createTelemetry, readTelemetryRecord, telemetryPath, type TroubleSignal } from "./telemetry.ts";
 import {
@@ -95,11 +101,17 @@ import {
   PAIR_WINDOW_MS,
 } from "./pair-limit.ts";
 import { readFileSync } from "node:fs";
+import { API_VERSION } from "../web/src/lib/api-version.ts";
 import { mkdir, mkdtemp, realpath, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { AuditLog, type AuditEntry } from "./audit.ts";
+import { KeyGate } from "./surface/key-gate.ts";
+import { RowRing, SendProtocol, SessionLocks } from "./surface/protocol.ts";
+import { RequestStore } from "./surface/requests.ts";
+import type { SendReceipt } from "../web/src/lib/surface/send.ts";
+import type { JsonValue } from "../web/src/lib/json.ts";
 import { answerPane, memoryAnswerReceipts, NO_ANSWERS } from "./durable/answer.ts";
 import { withOpenAsks, withTurn } from "./durable/pane-asks.ts";
 import { controlPane, memoryControlReceipts, NO_CONTROLS, NO_RAW_INPUT, rawInputRefusal } from "./durable/control.ts";
@@ -168,7 +180,15 @@ import {
   type PaneWire,
   type SnapshotResponse,
 } from "./types.ts";
-import type { StateEngine } from "./state-engine.ts";
+import { StateEngine } from "./state-engine.ts";
+import { paneName } from "./pane-name.ts";
+import { HEAD_CASES, NOT_HEAD_CASES } from "./agent-view/testdata/head-cases.ts";
+import { BAD_HEAD } from "../web/src/lib/agent-view/wire.ts";
+import { readFileSync as readFixture } from "node:fs";
+import { parseAnsi } from "../web/src/lib/ansi.ts";
+import { splitLines } from "../web/src/lib/blocks.ts";
+import { detectPromptSelect } from "../web/src/lib/harness/claude/prompt-select.ts";
+import { DIALOG_CONTRACT } from "../web/src/lib/harness/dialog-contract.ts";
 
 // checkAccess is the API security gate (same-origin/CSRF + optional Tailscale identity). A
 // regression here silently opens remote shell access, so it gets the most direct coverage.
@@ -206,12 +226,14 @@ function cfg(overrides: Partial<Config> = {}): Config {
     tmuxBin: "",
     zellijBin: "",
     ternBin: "",
+    rexBin: "",
     socketPath: "/tmp/herdr.sock",
     port: 8787,
     host: "127.0.0.1",
     pollMs: 1500,
     pollIdleMs: 12_000,
     notifyDelayMs: 30_000,
+    pushWords: false,
     cacheWarnSeconds: 300,
     readLines: 200,
     transcript: true,
@@ -228,10 +250,12 @@ function cfg(overrides: Partial<Config> = {}): Config {
       openclaw: ["/nope/openclaw"],
       kiro: ["/nope/kiro"],
       "dsh-tui": ["/nope/dsh"],
+      mcode: ["/nope/mcode"],
     },
     submitKeys: ["Enter"],
     commandsFile: "/nope/commands.toml",
     keysFile: "/nope/keys.toml",
+    shortcutsFile: "/nope/shortcuts.toml",
     quickRepliesFile: "/nope/quick-replies.toml",
     themeFile: "/nope/theme.toml",
     fontsDir: "/nope/fonts",
@@ -259,11 +283,15 @@ function cfg(overrides: Partial<Config> = {}): Config {
     stateDir: "/tmp/state",
     multiSession: true,
     surfaceShadow: false,
+    inside: false,
     sendProtocol: false,
     walky: true,
-    walkyPairLimit: 6,
+    doorAllowed: true,
+    walkyPairLimit: 12,
+    projectFiles: true,
     skipServe: false,
     basePath: "/",
+    authReturn: false,
     maxUploadBytes: DEFAULT_MAX_UPLOAD_BYTES,
     uploadExtraTypes: [],
     ...overrides,
@@ -549,13 +577,15 @@ describe("sendReplySteps — two-step send & partial-failure clarity", () => {
   // A fake client that records calls and can be told to fail either step.
   class FakeClient implements ReplySender {
     readonly calls: string[] = [];
-    constructor(private readonly failOn?: "text" | "keys") {}
+    constructor(private readonly failOn?: "text" | "keys" | "text-late" | "keys-late") {}
     typeText(_paneId: string, _text: string): Promise<MuxAck> {
       this.calls.push("text");
+      if (this.failOn === "text-late") return Promise.resolve(muxUnconfirmed("the text may still arrive"));
       return this.failOn === "text" ? Promise.reject(new Error("text rejected")) : Promise.resolve(muxAck());
     }
     writeKeys(_paneId: string, _keys: readonly string[]): Promise<MuxAck> {
       this.calls.push("keys");
+      if (this.failOn === "keys-late") return Promise.resolve(muxUnconfirmed("the keys may still arrive"));
       return this.failOn === "keys" ? Promise.reject(new Error("keys rejected")) : Promise.resolve(muxAck());
     }
   }
@@ -592,6 +622,22 @@ describe("sendReplySteps — two-step send & partial-failure clarity", () => {
       detail: { reason: "text rejected" },
     });
     expect(client.calls).toEqual(["text"]); // never reached the keys step
+  });
+
+  // M100 spec 03: a write not confirmed in time may still land. Never "not submitted" (which asks for a
+  // second submit by hand), never "nothing delivered" (which lets a screen resend), and never a second key.
+  test("a submit not confirmed in time answers keys.unconfirmed, the text delivered, the key pressed once", async () => {
+    const client = new FakeClient("keys-late");
+    const out = await sendReplySteps(client, "p1", "hello", true, ["Enter"]);
+    expect(out).toMatchObject({ ok: false, textDelivered: true, code: "keys.unconfirmed", detail: { reason: "the keys may still arrive" } });
+    expect(client.calls).toEqual(["text", "keys"]);
+  });
+
+  test("text not confirmed in time: no submit follows, and it is flagged delivered", async () => {
+    const client = new FakeClient("text-late");
+    const out = await sendReplySteps(client, "p1", "hello", true, ["Enter"]);
+    expect(out).toMatchObject({ ok: false, textDelivered: true, code: "reply.send_failed", detail: { reason: "the text may still arrive" } });
+    expect(client.calls).toEqual(["text"]);
   });
 
   test("submit-only (empty text) failure is a plain failure, not the partial-delivery message", async () => {
@@ -704,7 +750,7 @@ describe("pane write prompt binding", () => {
     text?: string;
     submit?: boolean;
     id?: string;
-    expected_prompt?: string | number | null;
+    expected_prompt?: string | readonly string[] | number | null;
     expected_styled?: string | number | null;
     expected_columns?: { start: number; end: number } | number[] | string | null;
     expected_tail_lines?: number | string | null;
@@ -934,6 +980,26 @@ describe("pane write prompt binding", () => {
     expect(client.texts).toEqual([]);
     expect(client.keys).toEqual([]);
     expect(entries[0]?.detail).toMatchObject({ submitted: false, textDelivered: false, reason: "old_phone" });
+  });
+
+  test.each(HEAD_CASES.map((c) => [c.name, c.text] as const))("rule 7 (reply door with submit false, review 9 R2, shared case table): text with a view head is refused and nothing reaches the pane: %s", async (_name, text) => {
+    const client = new FakePaneClient();
+    const { audit, entries } = auditEntries();
+    const res = await replyPane(asMux(client), cfg(), "w1:p1", request({ text, submit: false }), audit, null, "default");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: false, textDelivered: false, error: BAD_HEAD, code: "reply.send_failed", detail: { reason: BAD_HEAD } });
+    expect(client.reads).toEqual([]);
+    expect(client.texts).toEqual([]);
+    expect(client.keys).toEqual([]);
+    expect(entries[0]?.detail).toMatchObject({ submit: false, submitted: false, textDelivered: false, reason: "bad_head" });
+  });
+
+  test.each(NOT_HEAD_CASES.filter((c) => !c.text.includes("\u001b")).map((c) => [c.name, c.text] as const))("rule 7 (reply door with submit false, shared case table): text with no head is typed: %s", async (_name, text) => {
+    const client = new FakePaneClient();
+    const { audit } = auditEntries();
+    const res = await replyPane(asMux(client), cfg(), "w1:p1", request({ text, submit: false }), audit, null, "default");
+    expect(res.status).toBe(200);
+    expect(client.texts).toHaveLength(1);
   });
 
   test("an old phone's keys and its raw text with submit false still work (M56 compat)", async () => {
@@ -1519,6 +1585,81 @@ describe("pane write prompt binding", () => {
       }
     });
   });
+
+  // A Claude permission with its self-answer countdown inside the dialog. The phone binds the rows
+  // above the clock sentence and the rows below it as two literal parts; the bridge checks both.
+  describe("a dialog whose own rows hold a self-answer countdown", () => {
+    const BG = readFixture(new URL("../web/src/fixtures/panes/claude--v2303-permission-bash-bg-agent-rm--w160.txt", import.meta.url), "utf8");
+    const sentence = (clock: string) =>
+      `⚠ Claude Code will automatically deny this request in ${clock}, to avoid blocking progress on an unattended session`;
+    /** The capture with the countdown under its explanation row; `other` swaps the command. */
+    function screen(clock: string, other = false): string {
+      const rows = (other ? BG.replace("level.py;", "level.sh;") : BG).split("\n");
+      const at = rows.findIndex((row) => row.includes("Dangerous rm operation"));
+      rows.splice(at + 1, 0, ` \u001b[0m\u001b[2m│\u001b[0m \u001b[38;2;255;193;7m${sentence(clock)}\u001b[0m\r`);
+      return rows.join("\n");
+    }
+    /** What the phone puts in `expected_prompt` for the dialog it showed (dialog-guard `sendBoundKeys`). */
+    function phoneBinding(text: string): string | readonly string[] {
+      const model = detectPromptSelect(splitLines(parseAnsi(text)));
+      expect(model).not.toBeNull();
+      const contract = DIALOG_CONTRACT["prompt-select"];
+      return contract.parts?.(model!) ?? contract.region(model!);
+    }
+    async function tapOn(shown: string, onScreen: string) {
+      const client = new FakePaneClient();
+      client.text = onScreen;
+      const { audit, entries } = auditEntries();
+      const res = await keysPane(asMux(client), cfg(), "w1:p1", request({ keys: ["1"], expected_prompt: phoneBinding(shown) }), audit, "phone", "default");
+      return { res, client, entries };
+    }
+
+    test("the tap in A's last moment does not answer B, another command under the same question and options", async () => {
+      expect(screen("1:20", true)).not.toBe(screen("1:20"));
+      const { res, client, entries } = await tapOn(screen("0:01"), screen("1:20", true));
+      expect(res.status).toBe(409);
+      expect(client.keys).toEqual([]);
+      expect(entries[0]?.detail).toMatchObject({ promptBinding: { checked: true, passed: false } });
+    });
+
+    test("the same dialog a second later, only the clock moved, takes the tap", async () => {
+      for (const clock of ["1:19", "0:59", "0:05"]) {
+        const { res, client } = await tapOn(screen("1:20"), screen(clock));
+        expect(res.status).toBe(200);
+        expect(client.keys).toEqual([["w1:p1", ["1"]]]);
+      }
+    });
+
+    test("the binding is a list only with a clock in the dialog; without one it stays the one string", () => {
+      const parts = phoneBinding(screen("1:20"));
+      expect(Array.isArray(parts)).toBe(true);
+      expect(parts).toHaveLength(2);
+      expect(parts[0]).toContain("level.py;");
+      for (const part of parts) expect(part).not.toContain("automatically deny");
+      expect(Array.isArray(phoneBinding(BG))).toBe(false);
+    });
+
+    test("a list this bridge cannot check is refused with nothing typed", async () => {
+      const [head, rest] = phoneBinding(screen("1:20"));
+      const bad: PaneActionBody[] = [
+        { keys: ["1"], expected_prompt: [rest!] },
+        { keys: ["1"], expected_prompt: [head!, ""] },
+        { keys: ["1"], expected_prompt: [head!, rest!, rest!, rest!, rest!] },
+        { keys: ["1"], expected_prompt: [head!, rest!], expected_styled: "x" },
+        { keys: ["1"], expected_prompt: [head!, rest!], expected_columns: { start: 0, end: 80 } },
+      ];
+      for (const body of bad) {
+        const client = new FakePaneClient();
+        client.text = screen("1:20");
+        const { audit } = auditEntries();
+        const res = await keysPane(asMux(client), cfg(), "w1:p1", request(body), audit, null, "default");
+        expect(res.status).toBe(400);
+        expect(await res.text()).toBe("bad expected_prompt");
+        expect(client.reads).toEqual([]);
+        expect(client.keys).toEqual([]);
+      }
+    });
+  });
 });
 
 describe("paneReadResponse — pane read → REST body", () => {
@@ -1987,7 +2128,7 @@ describe("pairedLabel — the name Settings credits a change to", () => {
 // Reads need the pairing token, and pairing is always on. The open-route list is short and named:
 // `/api/health` and `/api/pair`. The crew surface (`/crew/v1/*`) and the standby door have their own
 // admission and never reach `guard`. `bun test` cannot stand up `Bun.serve` (CLAUDE.md), so the
-// route table is read from the source, the way `solo-baseline.test.ts` pins it: every block that
+// route table is read from the source, the way `solo-baseline.test.ts` reads it: every block that
 // claims an `/api` path must ask a gate before it answers, except the two named here.
 describe("open routes — every /api route but health and pair asks the pairing gate", () => {
   const src = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
@@ -2017,7 +2158,16 @@ describe("open routes — every /api route but health and pair asks the pairing 
     expect(blocks.length).toBeGreaterThan(30);
     expect(blocks.map((b) => b.route)).toContain("BLOB_ROUTE");
     expect(blocks.map((b) => b.route)).toContain('"/api/snapshot"');
-    expect(blocks.filter((b) => !b.gated).map((b) => b.route).toSorted()).toEqual(['"/api/health"', '"/api/pair"']);
+    // The pairing request and its poll (ADR 0139) are open like `/api/pair`: the asking browser holds no
+    // token. They still ask `checkAccess`, pinned below.
+    expect(blocks.filter((b) => !b.gated).map((b) => b.route).toSorted()).toEqual([
+      '"/api/health"',
+      '"/api/pair"',
+      '"/api/pair/request"',
+      "PAIR_REQUEST_ROUTE",
+    ]);
+    // The approver's read and answer are gated.
+    expect(blocks.filter((b) => b.gated).map((b) => b.route)).toContain("PAIR_APPROVE_ROUTE");
   });
 
   test("open routes: the snapshot asks guard, not a bare checkAccess", () => {
@@ -2040,6 +2190,15 @@ describe("open routes — every /api route but health and pair asks the pairing 
     const at = src.indexOf('if (pathname === "/api/pair" && req.method === "POST")');
     const handler = src.slice(at, src.indexOf("\n      }\n", at));
     expect(handler).toContain('checkAccess(req, cfg, "write")');
+  });
+
+  test("open routes: the pairing request asks the front door as a write, and its poll as a read", () => {
+    const create = src.indexOf('if (pathname === "/api/pair/request" && req.method === "POST")');
+    expect(src.slice(create, src.indexOf("\n      }\n", create))).toContain('checkAccess(req, cfg, "write")');
+    const poll = src.indexOf("const pairRequestMatch = pathname.match(PAIR_REQUEST_ROUTE);");
+    expect(src.slice(poll, src.indexOf("\n      }\n", poll))).toContain('checkAccess(req, cfg, "read")');
+    const approve = src.indexOf("const pairApproveMatch = pathname.match(PAIR_APPROVE_ROUTE);");
+    expect(src.slice(approve, src.indexOf("\n      }\n", approve))).toContain("guard(req, cfg, pairApproveGateLevel(req.method), pairingGate)");
   });
 
   // The crew path, end to end, in the three pieces `bun test` can reach (ADR 0086 "the crew
@@ -2076,7 +2235,7 @@ describe("open routes — every /api route but health and pair asks the pairing 
     expect(crewGate("read", cfg(), crewDeviceOf(forwarded))).toEqual({ ok: true });
     expect(crewGate("read", cfg({ deviceHeader: "x-device", deviceAllowlist: [] }), null)).toEqual({ ok: true });
     // And the dispatch closure is the one that asks it, with no `guard` and no pairing store in it.
-    const at = src.indexOf("dispatch: async (req, url, from) => {");
+    const at = src.indexOf("dispatch: async (req, url, from, client) => {");
     expect(at).toBeGreaterThan(0);
     const dispatch = src.slice(at, src.indexOf("\n    },\n", at));
     expect(dispatch).toContain("crewGate(level, cfg, device)");
@@ -2117,6 +2276,7 @@ describe("parseNotifyPrefsPatch", () => {
     // `{ cache: true }` became an empty patch and the bridge answered with the old value.
     expect(parseNotifyPrefsPatch({ cache: true })).toEqual({ cache: true });
     expect(parseNotifyPrefsPatch({ machines: false })).toEqual({ machines: false });
+    expect(parseNotifyPrefsPatch({ decisions: false })).toEqual({ decisions: false });
     expect(parseNotifyPrefsPatch({ individual: true })).toEqual({ individual: true });
     expect(parseNotifyPrefsPatch({ individual: "yes" })).toBeNull();
     expect(parseNotifyPrefsPatch({ blocked: false, done: true, updates: false, cache: false })).toEqual({
@@ -2417,6 +2577,85 @@ describe("renamePane and its one-pane tab", () => {
   });
 });
 
+// A tab renamed from the phone renames the tab and nothing else (#810, #815). The new name reaches the session
+// through the name rule: a named one-pane tab comes before the title the agent wrote. Driven through the real
+// Herdr adapter and the real state engine, so the name is the one a screen would draw.
+describe("renameTab and the name of its one pane", () => {
+  const request = (body: string) => new Request("http://x/api/tab/w1%3At1/rename", { method: "POST", body });
+  const rig = (opts: { paneLabel?: string } = {}) => {
+    const tabRenames: Array<[string, string]> = [];
+    const paneRenames: Array<[string, string | null]> = [];
+    const wirePane = {
+      pane_id: "w1:p1",
+      terminal_id: "term",
+      workspace_id: "w1",
+      tab_id: "w1:t1",
+      focused: true,
+      cwd: "/home/op/demo",
+      agent: "claude",
+      agent_status: "idle",
+      revision: 0,
+      label: opts.paneLabel,
+    };
+    const wireTab = { tab_id: "w1:t1", workspace_id: "w1", number: 1, label: "1", focused: true, pane_count: 1, agent_status: "idle" };
+    const wireSpace = { workspace_id: "w1", number: 1, label: "Space", focused: true, pane_count: 1, tab_count: 1, active_tab_id: "w1:t1", agent_status: "idle" };
+    const fake: Partial<HerdrClient> = {
+      // SAFETY: the wire rows above are plain records; the adapter reads their fields by name.
+      sessionSnapshot: () => Promise.resolve({ version: "0.7.2", protocol: 16, workspaces: [wireSpace], tabs: [wireTab], panes: [wirePane] } as never),
+      renameTab: (id: string, label: string) => (tabRenames.push([id, label]), (wireTab.label = label), Promise.resolve()),
+      renamePane: (id: string, label: string | null) => (paneRenames.push([id, label]), Promise.resolve()),
+    };
+    // SAFETY: a poll and the two renames reach only the members above; the rest of the client is never touched.
+    const mux = new HerdrMux(fake as HerdrClient, () => []);
+    const real = new StateEngine(mux, 1500);
+    const engine = { pokeNow: () => {} };
+    const audit: AuditEntry[] = [];
+    const run = async (label: string) => {
+      const res = await renameTab(mux, engine, "w1:t1", request(JSON.stringify({ label })), { record: (entry: AuditEntry) => void audit.push(entry) }, "pixel", "default");
+      await real["poll"]();
+      return res;
+    };
+    // The pane as the phone draws it: the engine's view, with the title its agent wrote.
+    const shownName = (agentTitle?: string) => {
+      const view = real.current().agents[0]!;
+      return paneName(agentTitle === undefined ? view : { ...view, agentTitle });
+    };
+    return { tabRenames, paneRenames, audit, run, shownName, poll: () => real["poll"](), setTab: (label: string) => void (wireTab.label = label) };
+  };
+
+  test("renames the tab and nothing else, and the audit line says only that", async () => {
+    const { run, tabRenames, paneRenames, audit } = rig();
+    const res = await run("  agentbuffs ");
+    expect([res.status, await res.json()]).toEqual([200, { ok: true }]);
+    expect(tabRenames).toEqual([["w1:t1", "agentbuffs"]]);
+    expect(paneRenames).toEqual([]);
+    expect(audit).toEqual([{ action: "tab.rename", session: "default", device: "pixel", detail: { tabId: "w1:t1", label: "agentbuffs" } }]);
+  });
+
+  test("after the rename the session is named by the new tab name, not by the agent's own title", async () => {
+    const { run, poll, shownName } = rig();
+    await poll();
+    expect(shownName("Tabs naming adjustment")).toBe("Tabs naming adjustment");
+    await run("agentbuffs");
+    expect(shownName("Tabs naming adjustment")).toBe("agentbuffs");
+    expect(shownName()).toBe("agentbuffs");
+  });
+
+  test("a tab renamed on the phone and then renamed again elsewhere shows the newest tab name", async () => {
+    const { run, setTab, poll, shownName } = rig();
+    await run("agentbuffs");
+    setTab("release notes"); // the second rename: the desktop, not this route
+    await poll();
+    expect(shownName("Tabs naming adjustment")).toBe("release notes");
+  });
+
+  test("a name set on the pane itself still comes first", async () => {
+    const { run, shownName } = rig({ paneLabel: "plumbing" });
+    await run("agentbuffs");
+    expect(shownName("Tabs naming adjustment")).toBe("plumbing");
+  });
+});
+
 // A space is renamed through `POST /api/space/:id/rename` (M53 spec 05), on an adapter that has `renameSpace`.
 describe("renameSpace", () => {
   const request = (body: string) => new Request("http://x/api/space/triage/rename", { method: "POST", body });
@@ -2635,6 +2874,22 @@ describe("cacheControlFor", () => {
       "public, max-age=31536000, immutable",
     );
     expect(cacheControlFor("assets/index-abc.css")).toBe("public, max-age=31536000, immutable");
+  });
+
+  test("the hashed theme marks under marks/ are immutable too", () => {
+    expect(cacheControlFor("marks/kawaii-mark-DkeR4B3b.js")).toBe("public, max-age=31536000, immutable");
+    expect(cacheControlFor("marks/pixel-mark-axLcestm.js")).toBe("public, max-age=31536000, immutable");
+  });
+
+  test("the math engines under math/ carry no hash, so they revalidate", () => {
+    for (const rel of [
+      "math/math-markup.js",
+      "math/katex/katex.js",
+      "math/katex/KaTeX_Main-Regular.woff2",
+      "math/mathjax/greek.js",
+    ]) {
+      expect(cacheControlFor(rel)).toBe("no-cache");
+    }
   });
 
   test("sw.js and every other mutable dist-root file are no-cache", () => {
@@ -2931,7 +3186,7 @@ describe("reservedAuthPlaceholder — what /auth/ says when no proxy answers", (
     const body = await reservedAuthPlaceholder().text();
     expect(body).toContain("<code>collie pair</code>");
     expect(body).toContain("enter the code in Settings");
-    expect(body).toContain('<a href="/settings/system">Open Settings</a>');
+    expect(body).toContain('<a href="/settings/devices">Open Settings</a>');
     expect(body).toContain('<a href="/">Back to Collie</a>');
     // The operator paragraph is still there, after the pairing one.
     expect(body.indexOf("collie pair")).toBeLessThan(body.indexOf("If you are the operator"));
@@ -2940,13 +3195,33 @@ describe("reservedAuthPlaceholder — what /auth/ says when no proxy answers", (
   test("under a mount both links carry it (ADR 0052)", async () => {
     const body = await reservedAuthPlaceholder("/collie/").text();
     expect(body).toContain('<a href="/collie/">Back to Collie</a>');
-    expect(body).toContain('<a href="/collie/settings/system">Open Settings</a>');
+    expect(body).toContain('<a href="/collie/settings/devices">Open Settings</a>');
   });
 
   test("the mount is escaped, since the page is open to anyone", async () => {
     const body = await reservedAuthPlaceholder('/a"><b>/').text();
     expect(body).not.toContain('"><b>');
     expect(body).toContain('<a href="/a&#34;&#62;&#60;b&#62;/">Back to Collie</a>');
+  });
+});
+
+describe("reservedAuthReturn — /auth/ under COLLIE_AUTH_RETURN=1", () => {
+  test("a 303 to the root with no body, never cached", async () => {
+    const res = reservedAuthReturn();
+    expect(res.status).toBe(303);
+    expect(res.headers.get("location")).toBe("/");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(await res.text()).toBe("");
+  });
+
+  test("under a mount it goes to the mount (ADR 0052)", () => {
+    expect(reservedAuthReturn("/collie/").headers.get("location")).toBe("/collie/");
+  });
+
+  test("the placeholder names the setting to the operator", async () => {
+    const body = await reservedAuthPlaceholder().text();
+    expect(body).toContain("<code>COLLIE_AUTH_RETURN=1</code>");
+    expect(body.indexOf("If you are the operator")).toBeLessThan(body.indexOf("COLLIE_AUTH_RETURN"));
   });
 });
 
@@ -3018,6 +3293,42 @@ describe("bridgeConfigBody — /api/config reports the crew mode", () => {
   test("push disabled still round-trips its key untouched", () => {
     const body = bridgeConfigBody({ push: false, vapidPublicKey: "", build: "unknown", mode: "solo" });
     expect(body).toEqual({ push: false, vapidPublicKey: "", build: "unknown" });
+  });
+});
+
+describe("bridgeConfigBody: the operator's keyboard shortcuts", () => {
+  const base = { push: true, vapidPublicKey: "BKey", build: "abc123" } as const;
+
+  test("an instance with no shortcuts.toml sends the same body as before", () => {
+    const plain = JSON.stringify(bridgeConfigBody({ ...base, mode: "solo" }));
+    expect(JSON.stringify(bridgeConfigBody({ ...base, mode: "solo", operatorShortcuts: null }))).toBe(plain);
+    expect(JSON.stringify(bridgeConfigBody({ ...base, mode: "solo", operatorShortcuts: undefined }))).toBe(plain);
+    expect("operatorShortcuts" in bridgeConfigBody({ ...base, mode: "solo", operatorShortcuts: null })).toBe(false);
+  });
+
+  test("a [keys] table rides the wire as it was read, after the Keys-tray rows", () => {
+    const bindings = { prefix: ["ctrl+a"], zoom: [] };
+    const body = bridgeConfigBody({
+      ...base,
+      mode: "solo",
+      operatorKeys: [{ label: "A", keys: ["ctrl+a"], danger: false }],
+      operatorShortcuts: bindings,
+    });
+    expect(body.operatorShortcuts).toEqual(bindings);
+    expect(Object.keys(body).indexOf("operatorShortcuts")).toBe(Object.keys(body).indexOf("operatorKeys") + 1);
+  });
+});
+
+// M102 spec 14 decision 4: the API number, appended last, so the phone can tell its bundle from the bridge.
+describe("bridgeConfigBody — the API number", () => {
+  const base = { push: true, vapidPublicKey: "BKey", build: "abc123", mode: "solo" } as const;
+
+  test("rides last when passed, the handler's own number, and is absent otherwise", () => {
+    const body = bridgeConfigBody({ ...base, redact: false, apiVersion: API_VERSION });
+    expect(body.apiVersion).toBe(API_VERSION);
+    expect(Object.keys(body).at(-1)).toBe("apiVersion");
+    expect("apiVersion" in bridgeConfigBody(base)).toBe(false);
+    expect(readFileSync(join(import.meta.dir, "server.ts"), "utf8")).toContain("apiVersion: API_VERSION,");
   });
 });
 
@@ -3261,7 +3572,7 @@ describe("muxConfigBody — the capability declaration, as the phone reads it", 
     const adapter = herdrMuxFactory.create({ endpoint: "/tmp/none.sock", timeoutMs: 100, options: {} });
     const wire = muxConfigBody(withWorktreeCapability(adapter, { git: "/usr/bin/git" }));
     // The controls of a durable program (M51 spec 08, M53 spec 05) are the program's to declare, never Herdr's.
-    const program = new Set(["steerTurn", "abortTurn", "starters", "renameSpace", "programActions", "programHistory", "reopenConversation"]);
+    const program = new Set(["sendTurn", "steerTurn", "abortTurn", "starters", "renameSpace", "programActions", "programHistory", "reopenConversation"]);
     // Since M81 the bridge makes a worktree with git and Herdr opens it as a space: `createWorktree` is
     // lifted from `createSpace` by the wrapper above.
     for (const cap of MUX_CAPABILITIES) expect({ cap, on: wire.capabilities[cap] }).toEqual({ cap, on: !program.has(cap) });
@@ -3597,7 +3908,8 @@ describe("the widened snapshot composes with the host scope (M22/06)", () => {
   test("the peer surface answers the view the LEAD asked for, never a hard-coded one", () => {
     // The blocker M22/06 removed: `snapshot: (session) => localSnapshot(session, null, false)` made a
     // widened peer answer impossible, whatever the lead sent.
-    expect(src).toContain("snapshot: (view) => localSnapshot(view.session, null, view.widen),");
+    // The fourth argument is the crew body (no tricks, review row 12): the view is still the lead's.
+    expect(src).toContain("snapshot: (view) => localSnapshot(view.session, null, view.widen, true),");
     expect(src).not.toContain("localSnapshot(session, null, false)");
   });
 });
@@ -3644,7 +3956,7 @@ describe("the host gate — `?host=` selects among enrolled members and nothing 
     // The load-bearing claim: `?h=laptop` + `w1:p1` must never be served the DESK's `w1:p1`, and
     // pane ids collide across machines, so a fall-through here is a cross-host write.
     //
-    // All TWENTY-SEVEN session-scoped route handlers (tab create, workspace create, launch, this host's launcher
+    // All TWENTY-NINE session-scoped route handlers (tab create, workspace create, launch, this host's launcher
     // rows, this host's folder list and a star on it, one journal blob, a Claude subagent transcript, a workspace's Changes list,
     // a workspace's Files view, the Files existence check by pane or workspace, the Files image read
     // by pane or workspace (ADR 0090), the Claude commands a pane would load, tab action, the space rename (M53 spec 05), the pane family, "look now", the New sheet's
@@ -3654,14 +3966,17 @@ describe("the host gate — `?host=` selects among enrolled members and nothing 
     // read that checks a typed line before it runs (ADR 0095, amendment), and a durable program's
     // conversation list and the items or reopen of one (M53 spec 11), and Sent's read and its two
     // writes, served by one function with one resolve for the read and one for the writes (ADR 0107),
-    // and the New page's folder browser (#467)) reach their runtime through the caller's resolver and
+    // and the New page's folder browser (#467) and its Folder field completion, and a session's walky talky off switch (M89 spec 04), and the two routes of this machine's "Worktree folder" setting (ADR 0093, note of 2026-11-13), and
+    // this machine's accounts, one resolve for the read and one for the two writes (M101), and an
+    // answer to an ask by id, the hook hold card's tap on a member's pane (M56 spec 12)) reach their runtime through the caller's resolver and
     // nothing else. One of them, the launcher rows, hands the resolver the lead's merge (ADR 0127), and
-    // two, the launch and the branch create, hand it the lead's row carry (ADR 0127 point 3).
+    // two, the launch and the branch create, hand it the lead's row carry (ADR 0127 point 3). The project
+    // picture (ADR 0160) is one more read, resolved like a blob. The order of the rows (ADR 0202) is one more write.
     const carry = String.raw`undefined, leadRowCarry\(allowedLaunchers, homedir\(\)\)`;
-    expect([...src.matchAll(new RegExp(String.raw`await caller\.resolve\((?:leadRows|${carry})?\);`, "g"))]).toHaveLength(27);
+    expect([...src.matchAll(new RegExp(String.raw`await caller\.resolve\((?:leadRows|${carry})?\);`, "g"))]).toHaveLength(36);
     expect([...src.matchAll(/await caller\.resolve\(leadRows\);/g)]).toHaveLength(1);
     expect([...src.matchAll(new RegExp(String.raw`await caller\.resolve\(${carry}\);`, "g"))]).toHaveLength(2);
-    // Exactly eight `registry.get(` calls remain, and each is a sanctioned one, named here rather
+    // Exactly nine `registry.get(` calls remain, and each is a sanctioned one, named here rather
     // than exempted: assembling THIS collie's own snapshot body; `localRuntime`, the single
     // "(session) → runtime, or 404" helper both callers share; `/api/config`, which reports THIS
     // collie's own multiplexer (M10/06) and is not session-scoped at all; `/api/mux/logo.svg`,
@@ -3677,9 +3992,11 @@ describe("the host gate — `?host=` selects among enrolled members and nothing 
     // swept body instead, exactly as `bridge/crew/notify.ts` does, and writes to no terminal at all;
     // and the hot intent after an input FORWARDED to a member, which tightens THIS collie's primary
     // engine because the sweep that brings the member's answer back rides its tick (CREW_PROTOCOL.md
-    // §10.1). It runs after the forward has answered and writes nothing. A NINTH would be a route
-    // reaching past the gate.
-    expect([...src.matchAll(/registry\.get\(/g)]).toHaveLength(8);
+    // §10.1). It runs after the forward has answered and writes nothing; and a control token's start
+    // (M109 spec 05, ADR 0189), which is THIS machine's primary session by design: its route refuses
+    // `?host=` and every other query before it runs, so there is no member to resolve. A TENTH would be
+    // a route reaching past the gate.
+    expect([...src.matchAll(/registry\.get\(/g)]).toHaveLength(9);
     // The mux read is a read of a LOCAL session (the primary unless `?session=` names one, M55), never
     // `?host=`, because a peer's capabilities are its own business and reach the lead over the crew
     // API, never out of this registry.
@@ -3712,12 +4029,15 @@ describe("the host gate — `?host=` selects among enrolled members and nothing 
     // peer's forwarded response and cannot reach it. The peer marks it, against its own ledger,
     // because the `x-collie-seen` header is forwarded verbatim. Two machines counting one look would
     // be exactly the "one shared fact" ADR 0003 forbids.
-    const calls = [...src.matchAll(/activity\.noteSeen\(/g)];
-    expect(calls).toHaveLength(1);
-    expect(src.indexOf("activity.noteSeen(")).toBeGreaterThan(src.indexOf("await caller.resolve();"));
+    // Two calls of one site: a read (`noteLooked`, which leaves a hand-set unseen mark, ADR 0201) and a write.
+    for (const call of ["activity.noteSeen(", "activity.noteLooked("]) {
+      expect(src.split(call).length - 1).toBe(1);
+      expect(src.indexOf(call)).toBeGreaterThan(src.indexOf("await caller.resolve();"));
+    }
     // And it is still keyed by (session, paneId) alone: the ledger's host dimension exists for the
     // LEAD's own bookkeeping, not for a peer marking its own panes (bridge/activity.ts).
     expect(src).toContain("activity.noteSeen(session, paneId)");
+    expect(src).toContain("activity.noteLooked(session, paneId)");
   });
 });
 
@@ -3779,10 +4099,12 @@ describe("the update write gate — POST api/update rides the pane path's own ga
     const src = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
     const updateAt = src.indexOf('if (pathname === "/api/update" && req.method === "POST")');
     const handler = src.slice(updateAt, src.indexOf("\n      }\n", updateAt));
-    // The handoff is a plain call — nothing here awaits the child, and the answer carries the 202
-    // that says "started", not the 200 that would say "finished".
-    expect(handler).toContain("const started = action.start({ major: verdict.major, runId });");
-    expect(handler).not.toContain("await action.start");
+    // Nothing here awaits the child, and the answer carries the 202 that says "started", not the 200
+    // that would say "finished". The `await` is the LAUNCH decision (the bridge asks the service
+    // manager, patiently, before it picks a tier: 1.28.1 rehearsal d-B); `start` never waits on the
+    // runner itself, and its own seam (`launchUpdateRunner`) spawns and returns.
+    expect(handler).toContain("const started = await action.start({ major: verdict.major, runId });");
+    expect(handler).not.toContain(".exited");
     expect(handler).toContain("202,");
   });
 
@@ -3797,8 +4119,7 @@ describe("the update write gate — POST api/update rides the pane path's own ga
     // Forced preflight, the pure verdict, and a plain call into the spawn.
     expect(handler).toContain("await action.preflight(true)");
     expect(handler).toContain("rollbackVerdict(parsed, {");
-    expect(handler).toContain("const started = action.rollback({ runId: verdict.runId });");
-    expect(handler).not.toContain("await action.rollback");
+    expect(handler).toContain("const started = await action.rollback({ runId: verdict.runId });");
     // No crew run: a rollback levels nobody.
     expect(handler).not.toContain("beginCrewRun");
     expect(handler).toContain("202,");
@@ -3812,10 +4133,37 @@ describe("the update write gate — POST api/update rides the pane path's own ga
     expect(handler).toContain('const denied = browserGate("write");');
     expect(handler).toContain("await action.preflight(true)");
     expect(handler).toContain("backVerdict(parsed, {");
-    expect(handler).toContain("const started = action.back({ runId: verdict.runId, to: verdict.to });");
-    expect(handler).not.toContain("await action.back");
+    expect(handler).toContain("const started = await action.back({ runId: verdict.runId, to: verdict.to });");
     expect(handler).not.toContain("beginCrewRun");
     expect(handler).toContain("202,");
+  });
+
+  test("the three update starts hold their connection past Bun's idle cut and answer a refusal by its own code", () => {
+    // The forced preflight plus the launch's patient manager probe can outlast Bun's 10 s idle cut,
+    // which would drop the connection and the refusal with it (1.28.1 rehearsal d-B).
+    const src = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
+    for (const route of ['"/api/update"', '"/api/update/rollback"', '"/api/update/back"']) {
+      const at = src.indexOf(`if (pathname === ${route} && req.method === "POST")`);
+      expect(at).toBeGreaterThan(0);
+      const handler = src.slice(at, src.indexOf("\n      }\n", at));
+      expect(handler).toContain("server.timeout(req, UPDATE_ROUTE_BUDGET_S);");
+      expect(handler).toContain("const refused = updateNotStarted(started);");
+      expect(handler).not.toContain('apiError("update.start_failed"');
+    }
+  });
+
+  test("updateNotStarted: the launcher's refusal is a 503 with its code; a failed spawn stays update.start_failed", () => {
+    expect(updateNotStarted({ reason: "ignored", refusal: "update.manager_unreachable" })).toEqual({
+      status: 503,
+      body: {
+        code: "update.manager_unreachable",
+        error: "the update could not start: the service manager did not answer; run `collie update` in a shell on this machine",
+      },
+    });
+    expect(updateNotStarted({ reason: "spawn ENOENT" })).toEqual({
+      status: 500,
+      body: { code: "update.start_failed", error: "the update could not be started: spawn ENOENT", detail: { reason: "spawn ENOENT" } },
+    });
   });
 
   test("api/update/line: a read-gated GET, a write-gated POST with a receipt, and the switch installs nothing (M60 spec 01)", () => {
@@ -3899,8 +4247,41 @@ describe("the update write gate — POST api/update rides the pane path's own ga
         const ping = telemetryIn(dir);
         expect(telemetryTroubleRoute(ping, { ...SIGNAL }).status).toBe(204);
         expect(telemetryTroubleRoute(ping, { ...SIGNAL }).status).toBe(204);
-        expect(readTelemetryRecord(dir).trouble).toEqual([{ ...SIGNAL, count: 2 }]);
-        expect(ping.view().next?.trouble).toEqual([{ ...SIGNAL, count: 2 }]);
+        expect(readTelemetryRecord(dir).trouble).toEqual([{ ...SIGNAL, linked: false, count: 2 }]);
+        expect(ping.view().next?.trouble).toEqual([{ ...SIGNAL, linked: false, count: 2 }]);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    test("a body with a pane asks the link reader about that pane and stores only whether it was linked", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "collie-trouble-route-"));
+      try {
+        const asked: unknown[] = [];
+        const ping = createTelemetry({
+          stateDir: dir,
+          env: {},
+          origin: "env",
+          version: "1.27.0+fd5a796587",
+          installKind: "binary",
+          line: () => "stable",
+          crewMode: () => "solo",
+          now: () => Date.UTC(2026, 10, 6, 12),
+          fetch: async () => new Response("ok"),
+          os: "linux",
+          arch: "x64",
+          newId: () => "1".repeat(32),
+          linked: (where) => {
+            asked.push(where);
+            return where.paneId === "w1:p1";
+          },
+        });
+        expect(telemetryTroubleRoute(ping, { ...SIGNAL, pane: "w1:p1", session: "default" }).status).toBe(204);
+        expect(telemetryTroubleRoute(ping, { ...SIGNAL, pane: "w1:p2" }).status).toBe(204);
+        expect(asked).toEqual([{ paneId: "w1:p1", session: "default" }, { paneId: "w1:p2", session: null }]);
+        const text = readFileSync(telemetryPath(dir), "utf8");
+        expect(text).not.toContain("w1:p1");
+        expect(readTelemetryRecord(dir).trouble.map((row) => row.linked)).toEqual([true, false]);
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
@@ -3916,6 +4297,27 @@ describe("the update write gate — POST api/update rides the pane path's own ga
           expect(await res.text()).toBe("telemetry.trouble_invalid");
         }
         expect(readTelemetryRecord(dir).trouble).toEqual([]);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    test("a dialog signal with a screen hash is a 204 and counts on its own row; a send with one is a 400 (1.27.4)", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "collie-trouble-route-"));
+      try {
+        const ping = telemetryIn(dir);
+        const dialog = { kind: "dialog", harness: "codex", version: "0.167.0", mux: "herdr" } as const;
+        expect(telemetryTroubleRoute(ping, { ...dialog, screen: "634c6530" }).status).toBe(204);
+        expect(telemetryTroubleRoute(ping, { ...dialog }).status).toBe(204);
+        for (const body of [{ ...SIGNAL, screen: "634c6530" }, { ...dialog, screen: "ENTER" }, { ...dialog, screen: "634c6530", row: "enter select" }]) {
+          const res = telemetryTroubleRoute(ping, body);
+          expect(res.status).toBe(400);
+          expect(await res.text()).toBe("telemetry.trouble_invalid");
+        }
+        expect(readTelemetryRecord(dir).trouble).toEqual([
+          { ...dialog, screen: "634c6530", linked: false, count: 1 },
+          { ...dialog, linked: false, count: 1 },
+        ]);
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
@@ -4665,7 +5067,7 @@ describe("POST /api/launch and /api/worktree?host= — the lead's row rides the 
     // Nothing before the peer branch touches `write`; inside it, the rewritten request is what is sent.
     expect(peer).not.toContain("write.request");
     expect(gate).toContain("const carried = write === undefined ? { request: req, leadRow: false } : await write.request(req);");
-    expect(gate).toContain("const askReq = merge === undefined ? carried.request : new Request(askUrl, { method: req.method });");
+    expect(gate).toContain("const askReq = merge === undefined ? carried.request : mergeAskRequest(askUrl, req);");
     // The mark rides the forward as the carry's own flag, never as a header of the phone's.
     expect(gate).toContain("leadRow: carried.leadRow,");
   });
@@ -4715,8 +5117,11 @@ describe("POST /api/workspace — a create that worked records the folder the mu
       return Promise.resolve();
     }
   }
-  const engineStub: Partial<StateEngine> = { pokeNow: () => {} };
-  // SAFETY: after a create, `createWorkspace` asks the engine for exactly one thing — `pokeNow()` —
+  const engineStub: Partial<StateEngine> = {
+    pokeNow: () => {},
+    current: () => ({ agents: [], shellPanes: [], workspaces: [], tabs: [], bridge: "connected" }),
+  };
+  // SAFETY: a `createWorkspace` asks the engine for two things, `current()` (the panes it knew before the create) and `pokeNow()` —
   // and the adapter for exactly the two calls FakeSpaceMux implements. Nothing else is reachable.
   const engine = engineStub as StateEngine;
   function asSpaceMux(fake: Partial<MuxAdapter>): MuxAdapter {
@@ -5023,7 +5428,7 @@ describe("the folder routes — GET /api/folders and POST /api/folders/star", ()
     // Wired once, inside serveSessionRoute, so a crew peer's dispatch reaches it too (§5).
     expect([...src.matchAll(/await serveFolderRoute\(req, pathname, caller, folders, folderBrowse\)/g)]).toHaveLength(1);
     // And the create is handed the same store, so a peer records into its OWN list.
-    expect(src).toContain("return createWorkspace(rt.herdr, rt.engine, req, caller.audit, caller.device(), rt.name, folders, await sessionFolderOf(rt.name));");
+    expect(src).toContain("return createWorkspace(rt.herdr, rt.engine, req, caller.audit, caller.device(), rt.name, folders, await sessionFolderOf(rt.name), { receipts: launchReceipts });");
     // A launch reads the same session folder, so both creates from the dashboard open in one place.
     expect(src).toContain("sessionFolder: await sessionFolderOf(rt.name),");
   });
@@ -5246,7 +5651,7 @@ describe("update status peers — the legs of a crew-wide run", () => {
 
   test("retry crew update: a peers-only run has peer legs only and never touches a current lead", () => {
     const current = "1.5.0";
-    const behind: CrewUpdateRow = { name: "minibuch", version: "1.4.1", verdict: "green", reasons: [], asOf: 1 };
+    const behind: CrewUpdateRow = { name: "desk", version: "1.4.1", verdict: "green", reasons: [], asOf: 1 };
     const state = {
       current,
       // A current lead has nothing above it to take. That is exactly when "Retry crew update" is the
@@ -5282,14 +5687,14 @@ describe("update status peers — the legs of a crew-wide run", () => {
     expect(
       updateStartVerdict(
         { confirm: true, target: null, major: false, peersOnly: true },
-        { ...state, crew: [levelled], peers: [{ name: "minibuch", state: "rolled-back" }] },
+        { ...state, crew: [levelled], peers: [{ name: "desk", state: "rolled-back" }] },
       ),
     ).toMatchObject({ kind: "refuse", status: 409 });
   });
 
   test("retry crew update: one confirm still covers the crew, so a red member refuses it", () => {
     const red: CrewUpdateRow = {
-      name: "minibuch",
+      name: "desk",
       version: "1.4.1",
       verdict: "red",
       reasons: ["less than 200 MB free on /"],
@@ -5339,6 +5744,20 @@ describe("update status peers — the legs of a crew-wide run", () => {
     expect(peersBranch.slice(0, peersBranch.indexOf("return json"))).not.toContain("action.start");
   });
 
+  test("the verdict reads the build this process answers the crew with, and a refusal queues no leg", () => {
+    // `status.current` is `package.json`'s plain version and never says `-dev`; `opts.version` is the
+    // build the crew reads. A development build refuses as `update.dev_lead` (2026-11-09), and the
+    // refusal returns before the run id is minted or any crew run begins.
+    const src = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
+    const updateAt = src.indexOf('if (pathname === "/api/update" && req.method === "POST")');
+    const handler = src.slice(updateAt, src.indexOf("\n      }\n", updateAt));
+    expect(handler).toContain("build: opts.version,");
+    const refusedAt = handler.indexOf('if (verdict.kind === "refuse")');
+    expect(refusedAt).toBeGreaterThan(0);
+    expect(refusedAt).toBeLessThan(handler.indexOf("action.newRunId()"));
+    expect(refusedAt).toBeLessThan(handler.indexOf("action.beginCrewRun?."));
+  });
+
   test("both 202s carry the id this confirm minted, beside the record read before the start", () => {
     // `run` in the 202 is `status.run`, read BEFORE the start: on a lead that has updated before it is
     // the LAST run's record, and the new run writes its own a beat later. So the new run's id travels
@@ -5349,7 +5768,9 @@ describe("update status peers — the legs of a crew-wide run", () => {
     const accepted = [...handler.matchAll(/return json\(\s*(\{[^}]*\})/g)].map((m) => m[1] ?? "");
     expect(accepted).toHaveLength(2);
     for (const body of accepted) {
-      expect(body).toContain("run: status.run ?? null");
+      // The start's own 202 names the begun run's record once it is on disk (`awaitStartedRun`, R4),
+      // and only a record carrying this confirm's id; else the record read before the start.
+      expect(body).toMatch(/run: (begun \?\? )?status\.run \?\? null/);
       expect(body).toMatch(/\brunId\b/);
     }
   });
@@ -5434,6 +5855,84 @@ describe("readPane — the logical read is asked for only when it can repair som
     // The mirror keeps its own rows, styling and all — only the hrefs are repaired downstream.
     expect(body.text).toBe(grid);
   });
+
+  test("?logical=0 keeps the default: omitted without a split URL, SGR-stripped with one", async () => {
+    const url0 = new URL("http://x/api/pane/w1:p1?logical=0");
+    const req0 = new Request(url0);
+    const plain = paneStub("$ echo hi\nhi", "unused");
+    const resPlain = await readPane(plain.adapter, cfg(), "w1:p1", url0, req0);
+    // SAFETY: the bridge's own JSON, served by the call above.
+    const bodyPlain = (await resPlain.json()) as PaneReadResponse;
+    expect(plain.reads()).toBe(0);
+    expect(bodyPlain.logicalText).toBeUndefined();
+
+    const grid = "run:\n\u001b[36mhttps://a.dev/auth?client=1&s\u001b[0m\ntate=y then";
+    const logical = "\u001b[36mrun:\nhttps://a.dev/auth?client=1&state=y then\u001b[0m";
+    const split = paneStub(grid, logical);
+    const resSplit = await readPane(split.adapter, cfg(), "w1:p1", url0, req0);
+    // SAFETY: the bridge's own JSON, served by the call above.
+    const bodySplit = (await resSplit.json()) as PaneReadResponse;
+    expect(split.reads()).toBe(1);
+    expect(bodySplit.logicalText).toBe("run:\nhttps://a.dev/auth?client=1&state=y then");
+  });
+
+  test("?logical=1 always populates logicalText and keeps SGR styling even without a split URL", async () => {
+    const grid = "\u001b[32m$ echo hello world\u001b[0m\nhello \nworld";
+    const logical = "\u001b[32m$ echo hello world\u001b[0m\n\u001b[1mhello world\u001b[0m";
+    const { adapter, reads } = paneStub(grid, logical);
+    const logicalUrl = new URL("http://x/api/pane/w1:p1?logical=1");
+    const res = await readPane(adapter, cfg(), "w1:p1", logicalUrl, new Request(logicalUrl));
+    // SAFETY: the bridge's own JSON, served by the call above.
+    const body = (await res.json()) as PaneReadResponse;
+    expect(reads()).toBe(1);
+    expect(body.logicalText).toBe(logical);
+    expect(body.text).toBe(grid);
+
+    const etag = res.headers.get("etag");
+    expect(etag).toBeTruthy();
+    const res304 = await readPane(
+      adapter,
+      cfg(),
+      "w1:p1",
+      logicalUrl,
+      new Request(logicalUrl, { headers: { "if-none-match": etag ?? "" } }),
+    );
+    expect(res304.status).toBe(304);
+    expect(res304.headers.get("etag")).toBe(etag);
+  });
+
+  test("?logical=1 leaves logicalText absent when the multiplexer has no readLogicalText", async () => {
+    const stub: Partial<MuxAdapter> = {
+      mux: "tmux",
+      readGrid: (paneId: string) =>
+        Promise.resolve(muxOk({ paneId, text: "$ echo hi\nhi", truncated: false, revision: 7 })),
+    };
+    // SAFETY: `readPane` only reaches `mux`, `readGrid` and optional `readLogicalText`.
+    const adapter = stub as MuxAdapter;
+    const logicalUrl = new URL("http://x/api/pane/w1:p1?logical=1");
+    const res = await readPane(adapter, cfg(), "w1:p1", logicalUrl, new Request(logicalUrl));
+    // SAFETY: the bridge's own JSON, served by the call above.
+    const body = (await res.json()) as PaneReadResponse;
+    expect(body.logicalText).toBeUndefined();
+    expect("logicalText" in body).toBe(false);
+  });
+
+  test("?logical=1 with redaction masks a secret split mid-token by SGR escapes while keeping colour", async () => {
+    const keyTail = "PLACEHOLDER00000";
+    const splitAws = `AWS_ACCESS_KEY_ID=AKIA\u001b[31m${keyTail}\u001b[0m`;
+    const splitSk = `sk-proj-\u001b[32m${"1234567890".repeat(2)}\u001b[0m`;
+    const logical = `${splitAws}\n${splitSk}`;
+    const { adapter } = paneStub("$ env\n", logical);
+    const logicalUrl = new URL("http://x/api/pane/w1:p1?logical=1");
+    const res = await readPane(adapter, { ...cfg(), redact: true }, "w1:p1", logicalUrl, new Request(logicalUrl));
+    // SAFETY: the bridge's own JSON, served by the call above.
+    const body = (await res.json()) as PaneReadResponse;
+    expect(body.logicalText).toBe(
+      `AWS_ACCESS_KEY_ID=AKIA\u001b[31m${"•".repeat(16)}\u001b[0m\nsk-p${"•".repeat(4)}\u001b[32m${"•".repeat(20)}\u001b[0m`,
+    );
+    expect(body.logicalText).not.toContain(keyTail);
+    expect(body.logicalText).not.toContain("1234567890");
+  });
 });
 
 describe("the state engine's blocked hint reaches the pane's recent reads (herdr-core history reads hold keys)", () => {
@@ -5465,6 +5964,21 @@ describe("the state engine's blocked hint reaches the pane's recent reads (herdr
       ["w1:p1", "recent", { blocked: true }],
     ]);
     expect("hint" in (requests[1]?.[1] ?? {})).toBe(false);
+  });
+});
+
+describe("a pane that stopped on an error is no question (PR 787)", () => {
+  test("it gets no blocked hint, so Load older reads its history; a plain blocked and a lifted ask still get one", () => {
+    const engine = {
+      current: () => ({
+        agents: [
+          { paneId: "w1:p1", status: "blocked" as const, blockedBy: "error" as const },
+          { paneId: "w1:p2", status: "blocked" as const },
+        ],
+      }),
+    };
+    expect(paneReadHint(engine, "w1:p1")).toBeUndefined();
+    expect(paneReadHint(engine, "w1:p2")).toEqual({ blocked: true });
   });
 });
 
@@ -5517,7 +6031,7 @@ describe("an input written to a pane makes its engine hot", () => {
     expect(isPaneInput("/api/tab/w1%3At1/close", "POST")).toBe(false);
   });
 
-  // A pane launched on minibuch stayed a shell on the phone for up to 12 s (2026-10-14): the lead's
+  // A pane launched on desk stayed a shell on the phone for up to 12 s (2026-10-14): the lead's
   // sweep of the member rode a cold engine, and only inputs warmed it.
   test("isTopologyWrite names the launch, create, close and rename routes, as POSTs, and nothing else", () => {
     for (const path of ["/api/launch", "/api/workspace", "/api/worktree", "/api/tab", "/api/tab/w1%3At1/close", "/api/tab/w1%3At1/rename"]) {
@@ -5525,11 +6039,27 @@ describe("an input written to a pane makes its engine hot", () => {
     }
     expect(isTopologyWrite("/api/pane/w1%3Ap1/close", "POST")).toBe(true);
     expect(isTopologyWrite("/api/pane/w1%3Ap1/rename", "POST")).toBe(true);
+    // A walky talky switch set on a member buys the same hot spell (M89 spec 04).
+    expect(isTopologyWrite("/api/walky/off", "POST")).toBe(true);
     expect(isTopologyWrite("/api/launch", "GET")).toBe(false);
     expect(isTopologyWrite("/api/worktree/plan", "GET")).toBe(false);
     for (const path of ["/api/launch/recent/clear", "/api/launch/check", "/api/launchers", "/api/folders/star", "/api/pane/w1%3Ap1/reply", "/api/pane/w1%3Ap1/focus", "/api/pane/w1%3Ap1/upload"]) {
       expect(isTopologyWrite(path, "POST")).toBe(false);
     }
+  });
+
+  // Issue 740: the Cancel or Dismiss on a crew member's queued row rides the pane route. Only a DELETE
+  // ends a held send; any other method at `held` is answered 405 by the pane block.
+  test("isHeldCancel takes a DELETE at a pane's held route and nothing else", () => {
+    expect(isHeldCancel("/api/pane/w1%3Ap1/held", "DELETE")).toBe(true);
+    for (const method of ["GET", "HEAD", "POST", "PUT"]) expect(isHeldCancel("/api/pane/w1%3Ap1/held", method)).toBe(false);
+    expect(isHeldCancel("/api/pane/w1%3Ap1/held/req00001", "DELETE")).toBe(false);
+    expect(isHeldCancel("/api/pane/w1%3Ap1", "DELETE")).toBe(false);
+    expect(isHeldCancel("/api/pane/w1%3Ap1/pins", "DELETE")).toBe(false);
+    expect(isHeldCancel("/api/send/req00001", "DELETE")).toBe(false);
+    // The gate asks for an authorised device on every method at `held`, a GET included.
+    expect(paneGateLevel("held", "GET")).toBe("write");
+    expect(paneGateLevel("held", "DELETE")).toBe("write");
   });
 
   test("afterPaneInput tells the engine only when the write landed, and hands the response back", () => {
@@ -5548,7 +6078,8 @@ describe("an input written to a pane makes its engine hot", () => {
     expect(src).toContain("return afterPaneInput(rt.engine, await replyPane(");
     expect(src).toContain("return afterPaneInput(rt.engine, await keysPane(");
     // On the lead: the forward's answer, so the lead's sweep follows the member it typed into.
-    expect(src).toContain("const input = isPaneInput(pathname, req.method) || isTopologyWrite(pathname, req.method);");
+    // An ask answer counts too (M56 spec 12): the hold it ends on a member must leave the phone on the next sweep.
+    expect(src).toContain("const input = isPaneInput(pathname, req.method) || isTopologyWrite(pathname, req.method) || (ASK_ROUTE.test(pathname) && req.method === \"POST\");");
     expect(src).toContain("return input && own !== undefined ? afterPaneInput(own, forwarded) : forwarded;");
     expect([...src.matchAll(/afterPaneInput\(/g)]).toHaveLength(4); // the definition and three calls
   });
@@ -5582,7 +6113,7 @@ describe("security headers on the app shell", () => {
 
   test("Strict-Transport-Security is absent over plain HTTP", async () => {
     const handler = withHsts(async () => new Response("ok"));
-    const res = await handler(new Request("http://bluefin:8788/"));
+    const res = await handler(new Request("http://lodge:8788/"));
     expect(res.headers.get("strict-transport-security")).toBeNull();
   });
 
@@ -5606,16 +6137,17 @@ describe("pair attempt rate limit", () => {
   test("the 11th attempt inside a minute is refused, and the burst is flagged once", () => {
     const limiter = createPairLimiter();
     for (let i = 0; i < PAIR_ATTEMPTS_PER_WINDOW; i++) {
-      expect(limiter.hit("100.64.0.9", 1_000 + i).allowed).toBe(true);
+      expect(limiter.hit("100.64.10.2", 1_000 + i).allowed).toBe(true);
     }
-    expect(limiter.hit("100.64.0.9", 2_000)).toEqual({ allowed: false, first: true });
-    expect(limiter.hit("100.64.0.9", 2_001)).toEqual({ allowed: false, first: false });
+    // `retryAfterMs` is how long until the oldest attempt (at 1_000) leaves the window.
+    expect(limiter.hit("100.64.10.2", 2_000)).toEqual({ allowed: false, first: true, retryAfterMs: 59_000 });
+    expect(limiter.hit("100.64.10.2", 2_001)).toEqual({ allowed: false, first: false, retryAfterMs: 58_999 });
   });
 
   test("another address is not affected by the first one's burst", () => {
     const limiter = createPairLimiter();
-    for (let i = 0; i < PAIR_ATTEMPTS_PER_WINDOW + 2; i++) limiter.hit("100.64.0.9", 1_000);
-    expect(limiter.hit("100.64.0.10", 1_001).allowed).toBe(true);
+    for (let i = 0; i < PAIR_ATTEMPTS_PER_WINDOW + 2; i++) limiter.hit("100.64.10.2", 1_000);
+    expect(limiter.hit("100.64.10.10", 1_001).allowed).toBe(true);
   });
 
   test("the window slides: attempts older than a minute stop counting", () => {
@@ -5636,26 +6168,26 @@ describe("pair attempt rate limit", () => {
 
 describe("pair source key (forwarded header trust)", () => {
   test("a non-loopback peer is keyed by its socket address; an untrusted x-forwarded-for does not change it", () => {
-    const a = pairSourceKey("100.64.0.9", false, "1.1.1.1");
-    const b = pairSourceKey("100.64.0.9", false, "2.2.2.2");
-    expect(a).toBe("100.64.0.9");
+    const a = pairSourceKey("100.64.10.2", false, "1.1.1.1");
+    const b = pairSourceKey("100.64.10.2", false, "2.2.2.2");
+    expect(a).toBe("100.64.10.2");
     expect(b).toBe(a);
   });
 
   test("a loopback peer (the front door) is keyed by the RIGHTMOST x-forwarded-for entry, the one the proxy appended", () => {
     expect(pairSourceKey("127.0.0.1", true, "203.0.113.7, 10.0.0.1")).toBe("10.0.0.1");
-    expect(pairSourceKey("127.0.0.1", true, "100.64.0.9")).toBe("100.64.0.9");
+    expect(pairSourceKey("127.0.0.1", true, "100.64.10.2")).toBe("100.64.10.2");
   });
 
   test("entries a client wrote to the left of the proxy's own cannot rotate the key", () => {
-    const a = pairSourceKey("127.0.0.1", true, "1.1.1.1, 100.64.0.9");
-    const b = pairSourceKey("127.0.0.1", true, "2.2.2.2, 3.3.3.3, 100.64.0.9");
-    expect(a).toBe("100.64.0.9");
+    const a = pairSourceKey("127.0.0.1", true, "1.1.1.1, 100.64.10.2");
+    const b = pairSourceKey("127.0.0.1", true, "2.2.2.2, 3.3.3.3, 100.64.10.2");
+    expect(a).toBe("100.64.10.2");
     expect(b).toBe(a);
   });
 
   test("blank entries are skipped, so a trailing comma is not an address", () => {
-    expect(pairSourceKey("127.0.0.1", true, "100.64.0.9, ")).toBe("100.64.0.9");
+    expect(pairSourceKey("127.0.0.1", true, "100.64.10.2, ")).toBe("100.64.10.2");
     expect(pairSourceKey("127.0.0.1", true, " , ")).toBe("loopback");
   });
 
@@ -5927,9 +6459,10 @@ describe("journalRefOf — which session the history and chat routes read", () =
   // reported ref and every case above still passes while the resumed session goes unread again.
   test("every journal route reads the ref journalRefOf settles on, never the reported one", () => {
     const src = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
-    // history, chat and the subagent transcript read, each handing discovery the hints built for the
+    // history, chat, the subagent transcript read, the pins (M90) and the take-back of a waiting message (it
+    // reads the session log to check the queue came back), each handing discovery the hints built for the
     // pane (screen and argv)
-    expect([...src.matchAll(/journalRefOf\(adapter, pane, panes, await discoveryHints\(/g)]).toHaveLength(3);
+    expect([...src.matchAll(/journalRefOf\(adapter, pane, panes, await discoveryHints\(/g)]).toHaveLength(5);
     expect(src).not.toMatch(/pane\.agentSession \?\?/);
   });
 });
@@ -5962,6 +6495,20 @@ describe("asks on the pane wire", () => {
     expect(durable.answerAsk).toBeInstanceOf(Function);
     // Nothing read yet: the pane carries no field until the program has been read.
     expect(withOpenAsks(wire, durable)).toBe(wire);
+  });
+});
+
+describe("the pins route (M90)", () => {
+  test("pins: a GET reads and every other method writes, it never marks the pane seen, and it crosses a crew link", () => {
+    expect(paneGateLevel("pins", "GET")).toBe("read");
+    expect(paneGateLevel("pins", "POST")).toBe("write");
+    expect(paneGateLevel("pins", "DELETE")).toBe("write");
+    expect(paneGateLevel("pins")).toBe("write");
+    expect(marksPaneSeen(new Request("http://x/api/pane/w1/pins", { method: "POST" }), "pins")).toBe(false);
+    expect(marksPaneSeen(new Request("http://x/api/pane/w1/pins", { headers: { "x-collie-seen": "1" } }), "pins")).toBe(true);
+    expect(isPaneInput("/api/pane/w1/pins", "POST")).toBe(false);
+    expect(isTopologyWrite("/api/pane/w1/pins", "POST")).toBe(false);
+    expect(crewRouteFor("/api/pane/w1/pins")).toBe("pane/w1/pins");
   });
 });
 
@@ -6402,5 +6949,129 @@ describe("freeSpaceName — a folder-named space never takes a name already in u
     expect(freeSpaceName("app", [{ label: "app" }])).toBe("app-2");
     expect(freeSpaceName("app", [{ label: "app" }, { label: "app-2" }])).toBe("app-3");
     expect(freeSpaceName("app", [{ label: "app-2" }])).toBe("app");
+  });
+});
+
+// `POST /api/pane/:id/arrived` (M102 spec 01): the person's "It arrived" on a send Collie could not tell.
+describe("It arrived", () => {
+  const withRuntime = async (run: (kit: { rt: Parameters<typeof arrivedRoute>[0]; send: SendProtocol; store: RequestStore; audit: AuditLog; lines: string[] }) => Promise<void>): Promise<void> => {
+    const dir = await mkdtemp(join(tmpdir(), "collie-arrived-"));
+    try {
+      const store = new RequestStore(join(dir, "sends"), () => 1_000);
+      const pane = { writeKeys: () => Promise.resolve(muxAck()) };
+      const send = new SendProtocol({
+        mux: { readGrid: (paneId: string) => Promise.resolve(muxOk({ paneId, text: "", truncated: false, revision: 1 })), typeText: () => Promise.resolve(muxAck()) },
+        gate: new KeyGate(pane, () => 1_000),
+        store,
+        locks: new SessionLocks(),
+        ring: new RowRing(),
+        profile: () => Promise.resolve(null),
+        generation: () => "gen",
+      });
+      const lines: string[] = [];
+      const rt = { send, name: "main" };
+      await run({ rt, send, store, audit: new AuditLog((line) => void lines.push(line)), lines });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  };
+  /** A settled receipt on pane `paneId`, ended as `outcome`. */
+  const settle = (store: RequestStore, id: string, outcome: SendReceipt["outcome"], paneId = "%1"): void => {
+    const { record } = store.accept({ id, session: "main", paneId, paneGeneration: "gen", surfaceRevision: 0, mode: "send", text: "was it typed" });
+    const { reason: _crash, ...rest } = SendProtocol.crashReceipt(record);
+    store.settle(id, { ...rest, harness: "claude", version: "2.1.200", profileId: "claude", profileStatus: "verified", outcome });
+  };
+  const context = (audit: AuditLog, device: string | null = "phone") => ({ audit, device, acceptEncoding: null });
+
+  test("marks an unknown receipt arrived: a 200 with the word, the stored receipt and the list carry it, one audit line with no text", async () => {
+    await withRuntime(async ({ rt, send, store, audit, lines }) => {
+      settle(store, "arrived-req-0001", "unknown");
+      const res = await arrivedRoute(rt, "%1", { requestId: "arrived-req-0001" }, context(audit));
+      expect(res.status).toBe(200);
+      expect(await res.json()).toEqual({ word: "arrived" });
+      expect(store.get("arrived-req-0001")?.receipt).toMatchObject({ outcome: "unknown", word: "arrived" });
+      expect(send.recent("%1")[0]).toMatchObject({ requestId: "arrived-req-0001", outcome: "unknown", word: "arrived" });
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toContain('"action":"send-arrived"');
+      expect(lines[0]).toContain('"outcome":"marked"');
+      expect(lines[0]).not.toContain("was it typed");
+    });
+  });
+
+  test("refuses an id of another pane and an id nobody sent with the same 404", async () => {
+    await withRuntime(async ({ rt, store, audit }) => {
+      settle(store, "arrived-req-0002", "unknown", "%2");
+      const other = await arrivedRoute(rt, "%1", { requestId: "arrived-req-0002" }, context(audit));
+      const nobody = await arrivedRoute(rt, "%1", { requestId: "arrived-req-9999" }, context(audit));
+      expect([other.status, nobody.status]).toEqual([404, 404]);
+      expect(await other.text()).toBe(await nobody.text());
+      expect(store.get("arrived-req-0002")?.receipt?.word).toBeUndefined();
+    });
+  });
+
+  test("refuses a receipt that did not end unknown with a 409", async () => {
+    await withRuntime(async ({ rt, store, audit }) => {
+      settle(store, "arrived-req-0003", "sent");
+      const res = await arrivedRoute(rt, "%1", { requestId: "arrived-req-0003" }, context(audit));
+      expect(res.status).toBe(409);
+      expect(store.get("arrived-req-0003")?.receipt?.word).toBeUndefined();
+    });
+  });
+
+  test("refuses a second mark with a 409", async () => {
+    await withRuntime(async ({ rt, store, audit }) => {
+      settle(store, "arrived-req-0004", "unknown");
+      expect((await arrivedRoute(rt, "%1", { requestId: "arrived-req-0004" }, context(audit))).status).toBe(200);
+      const again = await arrivedRoute(rt, "%1", { requestId: "arrived-req-0004" }, context(audit));
+      expect(again.status).toBe(409);
+      expect(store.get("arrived-req-0004")?.receipt?.word).toBe("arrived");
+    });
+  });
+
+  test("refuses a bad id or a body that is no object with a 400, and answers 404 with the protocol off", async () => {
+    await withRuntime(async ({ rt, audit }) => {
+      for (const body of [{ requestId: "../x" }, { requestId: 5 }, {}, "arrived-req-0005", null, undefined]) {
+        // SAFETY: each case is plain JSON data (or undefined), a JsonValue.
+        expect((await arrivedRoute(rt, "%1", body as JsonValue | undefined, context(audit))).status).toBe(400);
+      }
+      const off = await arrivedRoute({ send: undefined, name: "main" }, "%1", { requestId: "arrived-req-0006" }, context(audit));
+      expect(off.status).toBe(404);
+      expect(await off.text()).toBe(SEND_OFF_TEXT);
+    });
+  });
+
+  test("the route is a write: any method at arrived asks for an authorised device", () => {
+    expect(paneGateLevel("arrived", "POST")).toBe("write");
+    expect(paneGateLevel("arrived", "GET")).toBe("write");
+    expect(isHeldCancel("/api/pane/w1%3Ap1/arrived", "DELETE")).toBe(false);
+  });
+});
+
+// ── Changes keeps the bounds of Files (ADR 0150, M103) ──────────────────────────────────────────
+// The dispatcher lives inside Bun.serve, so the wiring is pinned by source, as the Files gate is in
+// bridge/api-front-gate.test.ts. The behaviour of each scope is tested in bridge/changes-root.test.ts.
+
+describe("the changes routes read under the caller's own Files right", () => {
+  const code = readFileSync(join(import.meta.dir, "server.ts"), "utf8");
+
+  test("changes: both routes build their scope from the caller, never from a fixed level", () => {
+    expect(code).toContain("return workspaceChanges(rt.engine, workspaceId, url, req, changesScope(cfg, caller), cfg.redact);");
+    expect(code).toContain('if (action === "changes" && req.method === "GET") return paneChanges(rt.engine, paneId, url, req, changesScope(cfg, caller), cfg.redact);');
+    // The two routes are the only callers of the two handlers in the dispatcher.
+    expect([...code.matchAll(/return (paneChanges|workspaceChanges)\(/g)]).toHaveLength(2);
+  });
+
+  test("changes: the scope asks the caller's device-read gate and carries the bridge's private folders", () => {
+    const start = code.indexOf("function changesScope(");
+    expect(start).toBeGreaterThan(0);
+    const body = code.slice(start, code.indexOf("\n}\n", start));
+    expect(body).toContain('wide: caller.gate("device-read") === null');
+    expect(body).toContain("privateFolders: filesPrivateFolders(cfg)");
+  });
+
+  test("changes: a crew member's routes answer through the same closure, so its own gate decides", () => {
+    // The member's `caller.gate` is `crewGate` over the forwarded device (bridge/crew/peer-gate.ts).
+    expect(code).toContain("crewGate(level, cfg, device)");
+    expect([...code.matchAll(/serveSessionRoute\(\s*req/g)]).toHaveLength(2);
   });
 });

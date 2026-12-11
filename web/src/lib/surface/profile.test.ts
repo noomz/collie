@@ -75,6 +75,7 @@ describe("every profile file", () => {
     expect(claude.idle.frame.prompt.pattern).toContain("(?<draft>");
     expect(claude.idle.placeholders.sgr).toBe(2);
     expect(claude.idle.placeholders.texts).toContain("Press up to edit queued messages");
+    expect(claude.idle.placeholders.texts).toContain("Resend your message to try again");
     expect(claude.idle.volatile.below.maxRows).toBe(8);
     expect(claude.keys.submit).toEqual(["Enter"]);
     expect(claude.keys.interrupt).toEqual(["Escape"]);
@@ -86,7 +87,7 @@ describe("every profile file", () => {
     expect(claude.probe.status).toBe("verified");
     expect(claude.paste).toEqual({ bracketed: true, block: true, image: "\\[Image #\\d+\\]" });
     // M56 spec 08: an ask that left the screen is voided after this lifetime.
-    expect(claude.ask).toEqual({ lifetimeMs: 5000 });
+    expect(claude.ask).toEqual({ lifetimeMs: 5000, overflowRow: "^[↑↓]\\s*\\d+\\s+more\\s+lines?\\b" });
     expect(claude.hooks.PermissionRequest).toBe("ask");
     expect(claude.hooks.Stop).toBe("edge");
   });
@@ -221,6 +222,8 @@ describe("the codex profile (M56 spec 13)", () => {
     const rows = parseProfile(rawClaude()).idle.volatile.below.footerRows!;
     const nameOf = (text: string): string | null => rows.find((row) => new RegExp(row.pattern, "u").test(text))?.name ?? null;
     expect(nameOf("  ● main")).toBe("agents-panel-main");
+    expect(nameOf("  ⏺ main")).toBe("agents-panel-main");
+    expect(nameOf("❯ ⏺ main")).toBe("agents-panel-main");
     expect(nameOf("  ◯ general-purpose   Reading profileFor in profile.ts      2m 3s · ↓ 120.1k tokens")).toBe("agents-panel-agent");
     expect(nameOf("❯ ◯ alright-it-seems  alright it seems a new issue arrived      31s · ↓ 40.2k tokens")).toBe("agents-panel-agent");
     expect(nameOf("  ↓ to manage")).toBe("agents-panel-manage-hint");
@@ -228,6 +231,12 @@ describe("the codex profile (M56 spec 13)", () => {
     expect(nameOf("  ⏵⏵ bypass permissions on (shift+tab to cycle) · 1 shell · ← 11 agents")).toBeNull();
     expect(nameOf("  CTX:8% CACHE:99% LIMITS 5h:9%/4h:21m 7d:70%/4d:06h")).toBeNull();
     expect(nameOf("  [Fable·medium] ~/projects/sample-workspace on main*")).toBeNull();
+  });
+
+  it("claude: the agents panel's rows are chrome, the mode row's hint is not (field case 2026-11-13)", () => {
+    const rows = parseProfile(rawClaude()).idle.volatile.below.footerRows!;
+    const chrome = rows.filter((row) => row.chrome === true).map((row) => row.name);
+    expect(chrome).toEqual(["agents-panel-main", "agents-panel-agent", "agents-panel-more", "agents-panel-manage-hint"]);
   });
 
   it("claude: the agents screen's key-hint row under its own box is another screen's, no conversation footer is (claude-lab--agents-screen)", () => {
@@ -477,6 +486,8 @@ interface Spec14Case {
   readonly queueKey?: string;
   /** The pause after the text write the profile names (`paste.settleMs`, #507), where it names one. */
   readonly pasteSettleMs?: number;
+  /** A whole-text paste the profile measured (`paste.block`) and what its fold counts (`paste.foldLines`), where it names one. */
+  readonly pasteBlock?: { readonly foldLines: "breaks" | "lines" };
 }
 
 const SPEC14_CASES: readonly Spec14Case[] = [
@@ -498,6 +509,7 @@ const SPEC14_CASES: readonly Spec14Case[] = [
       { anchor: "top", row: "  ┃  hello there" },
     ],
     collapse: { text: "[Pasted ~12 lines]", group: "lines", value: "12" },
+    pasteBlock: { foldLines: "lines" },
     submit: ["Enter"],
     probeStatus: "provisional",
     enterWhileRunning: "queues",
@@ -507,7 +519,7 @@ const SPEC14_CASES: readonly Spec14Case[] = [
     binary: "grok",
     versionOutput: "1.0.46 (2765805b9442) [stable]\n",
     version: "1.0.46",
-    above: "1.0.52",
+    above: "1.0.78",
     takes: [
       { anchor: "top", row: "  ╭──────────────────────────────────╮" },
       { anchor: "top", row: "╭──────────────────────────────────" },
@@ -523,7 +535,9 @@ const SPEC14_CASES: readonly Spec14Case[] = [
     collapse: { text: "[Pasted 3003 chars]", group: "", value: "" },
     submit: ["Enter"],
     probeStatus: "provisional",
-    enterWhileRunning: undefined,
+    // Lab 2026-11-16 on Grok Build 1.0.77: the hint row reads `Enter:queue` in a turn, the text stood
+    // under `▾ Queued 1` over the box and ran after the turn.
+    enterWhileRunning: "queues",
   },
   {
     id: "agy",
@@ -743,7 +757,8 @@ describe.each(SPEC14_CASES)("the $id profile (M56 spec 14)", (c) => {
     expect(p.keys.queueKey).toBe(c.queueKey);
     expect(p.reservedLeads).toEqual(c.reservedLeads ?? ["/", "!", "@"]);
     expect(p.probe.char.length).toBeGreaterThan(0);
-    expect(p.paste).toEqual(c.pasteSettleMs === undefined ? { bracketed: true } : { bracketed: true, settleMs: c.pasteSettleMs });
+    const written = c.pasteSettleMs === undefined ? { bracketed: true } : { bracketed: true, settleMs: c.pasteSettleMs };
+    expect(p.paste).toEqual(c.pasteBlock === undefined ? written : { ...written, block: true, foldLines: c.pasteBlock.foldLines });
     expect(p.hooks).toBeDefined();
   });
 
@@ -803,6 +818,10 @@ describe("the frame schema of the interior walk (M56 spec 14)", () => {
     ["an underPainted flag with no under pattern", ["idle", "frame", "underPainted"], true, "idle.frame.underPainted"],
     ["an ownPrompt flag that is no boolean", ["idle", "frame", "ownPrompt"], "yes", "idle.frame.ownPrompt"],
     ["a draftLines flag that is no boolean", ["idle", "frame", "draftLines"], "yes", "idle.frame.draftLines"],
+    ["a draftCaret flag that is no boolean", ["idle", "frame", "draftCaret"], "yes", "idle.frame.draftCaret"],
+    ["a layout placeholder pattern list that is no list", ["idle", "frame", "placeholderPatterns"], "^Try", "idle.frame.placeholderPatterns"],
+    ["an empty layout placeholder pattern list", ["idle", "frame", "placeholderPatterns"], [], "idle.frame.placeholderPatterns"],
+    ["a layout placeholder pattern that is no expression", ["idle", "frame", "placeholderPatterns"], ["[unclosed"], "idle.frame.placeholderPatterns[0]"],
     ["a dialogsInBox flag that is no boolean", ["idle", "dialogsInBox"], "yes", "idle.dialogsInBox"],
     ["a promptEchoes flag that is no boolean", ["idle", "promptEchoes"], "yes", "idle.promptEchoes"],
     ["a placeholder prefix list that is no list", ["idle", "placeholders", "prefixes"], "Ask", "idle.placeholders.prefixes"],
@@ -841,11 +860,12 @@ describe("the frame schema of the interior walk (M56 spec 14)", () => {
 
   it("reads a scrolling box (`scroll`, omp gang 2026-10-25) and refuses a bad one", () => {
     expect(parseProfile(parseJsonObject(readFileSync(join(PROFILES_DIR, "omp.json"), "utf8"))!).idle.frame.scroll).toEqual({ keeps: "tail", rows: 17 });
-    expect(parseProfile(rawClaude()).idle.frame.scroll).toBeUndefined();
+    expect(parseProfile(rawClaude()).idle.frame.scroll).toEqual({ keeps: "tail", rows: 100, marker: "^↑ \\d+ more(?:\\s+─+\\s+\\S.*)?$" });
     expect(failure(change(rawClaude(), ["idle", "frame", "scroll"], { keeps: "head", rows: 17 })).path).toBe("idle.frame.scroll.keeps");
     expect(failure(change(rawClaude(), ["idle", "frame", "scroll"], { keeps: "tail", rows: 0 })).path).toBe("idle.frame.scroll.rows");
     expect(failure(change(rawClaude(), ["idle", "frame", "scroll"], { keeps: "tail", rows: 999 })).path).toBe("idle.frame.scroll.rows");
     expect(failure(change(rawClaude(), ["idle", "frame", "scroll"], "tail")).path).toBe("idle.frame.scroll");
+    expect(failure(change(rawClaude(), ["idle", "frame", "scroll"], { keeps: "tail", rows: 17, marker: "(" })).path).toBe("idle.frame.scroll.marker");
   });
 
   it("takes a widget bound (`maxWidgetRows`) only on an open box, and only above the tail bound", () => {
@@ -865,7 +885,9 @@ describe("the frame schema of the interior walk (M56 spec 14)", () => {
     expect(failure(change(own, ["idle", "frame", "rows"], undefined)).path).toBe("idle.frame.ownPrompt");
     const pi = parseProfile(parseJsonObject(readFileSync(join(PROFILES_DIR, "pi.json"), "utf8"))!);
     expect(pi.idle.frame.ownPrompt).toBeUndefined();
-    expect(pi.idle.frameAlternates?.map((frame) => frame.ownPrompt)).toEqual([true, true]);
+    // The rail layout (issue 747) names no glyph of its own: every row of it carries the rail. Nor does
+    // the `/login` sign-in field, the first alternate.
+    expect(pi.idle.frameAlternates?.map((frame) => frame.ownPrompt)).toEqual([undefined, true, true, undefined]);
   });
 
   it("names a newline draft as the box's own lines (`draftLines`) on Muse alone, never on pi (#552)", () => {
@@ -877,6 +899,17 @@ describe("the frame schema of the interior walk (M56 spec 14)", () => {
       expect(read(id).frameAlternates?.every((frame) => frame.draftLines === undefined) ?? true, id).toBe(true);
     }
     expect(parseProfile(change(rawClaude(), ["idle", "frame", "draftLines"], false)).idle.frame.draftLines).toBeUndefined();
+  });
+
+  it("names the caret-proven newline draft (`draftCaret`) on pi's main frame alone (#722)", () => {
+    const read = (id: string) => parseProfile(parseJsonObject(readFileSync(join(PROFILES_DIR, `${id}.json`), "utf8"))!).idle;
+    const named = readdirSync(PROFILES_DIR)
+      .filter((file) => file.endsWith(".json"))
+      .map((file) => file.slice(0, -".json".length))
+      .filter((id) => read(id).frame.draftCaret === true || (read(id).frameAlternates?.some((frame) => frame.draftCaret === true) ?? false));
+    expect(named).toEqual(["pi"]);
+    expect(read("pi").frameAlternates?.every((frame) => frame.draftCaret === undefined)).toBe(true);
+    expect(parseProfile(change(rawClaude(), ["idle", "frame", "draftCaret"], false)).idle.frame.draftCaret).toBeUndefined();
   });
 
   it("takes keys.interruptClearsDraft as a boolean and nothing else (M68 spec 01)", () => {
@@ -900,9 +933,10 @@ describe("the frame schema of the interior walk (M56 spec 14)", () => {
 
   it("names the alternate frame shape in the path of a bad field", () => {
     const raw = parseJsonObject(readFileSync(join(PROFILES_DIR, "omp.json"), "utf8"))!;
-    expect(failure(change(raw, ["idle", "frameAlternates", 1, "bottom", "pattern"], "[unclosed")).path).toBe("idle.frameAlternates[1].bottom.pattern");
+    expect(failure(change(raw, ["idle", "frameAlternates", 2, "bottom", "pattern"], "[unclosed")).path).toBe("idle.frameAlternates[2].bottom.pattern");
     expect(failure(change(raw, ["idle", "frameAlternates"], "no list")).path).toBe("idle.frameAlternates");
-    expect(parseProfile(raw).idle.frameAlternates).toHaveLength(6);
+    // Six box shapes and the `/login` sign-in field.
+    expect(parseProfile(raw).idle.frameAlternates).toHaveLength(7);
   });
 
   it("omp 18.11 (issue 497): the chips of every symbol preset collapse, the Nerd Font pointer points, and a skill is listed under its namespace", () => {
@@ -956,8 +990,8 @@ describe("the frame schema of the interior walk (M56 spec 14)", () => {
     expect(failure(change(rawClaude(), ["idle", "notices", 0], "no object")).path).toBe("idle.notices[0]");
     expect(parseProfile(rawClaude()).idle.notices).toEqual([
       { head: "^✦ (?:Heads up|You should know) ·(?:\\s|$)", body: true },
-      { head: "^● How is Claude doing this session\\? \\(optional\\)$" },
-      { head: "^● Can Anthropic look at your session transcript to help us improve Claude Code\\?$", letters: true },
+      { head: "^[●⏺] How is Claude doing this session\\? \\(optional\\)$" },
+      { head: "^[●⏺] Can Anthropic look at your session transcript to help us improve Claude Code\\?$", letters: true },
       { head: "^✦ Dismissed\\.(?=\\s|$)" },
     ]);
     expect(parseProfile(rawOpencode()).idle.notices).toBeUndefined();
@@ -965,7 +999,7 @@ describe("the frame schema of the interior walk (M56 spec 14)", () => {
 
   it("accepts `body: true` on a notice head and rejects any other value", () => {
     expect(parseProfile(change(rawClaude(), ["idle", "notices", 1, "body"], true)).idle.notices?.[1]).toEqual({
-      head: "^● How is Claude doing this session\\? \\(optional\\)$",
+      head: "^[●⏺] How is Claude doing this session\\? \\(optional\\)$",
       body: true,
     });
     for (const bad of [false, "true", 1, null, {}]) {
@@ -975,7 +1009,7 @@ describe("the frame schema of the interior walk (M56 spec 14)", () => {
 
   it("accepts `letters: true` on a notice head and rejects any other value", () => {
     expect(parseProfile(change(rawClaude(), ["idle", "notices", 1, "letters"], true)).idle.notices?.[1]).toEqual({
-      head: "^● How is Claude doing this session\\? \\(optional\\)$",
+      head: "^[●⏺] How is Claude doing this session\\? \\(optional\\)$",
       letters: true,
     });
     for (const bad of [false, "true", 1, null, {}]) {
@@ -1033,6 +1067,7 @@ describe("parseProfile names the failing field", () => {
     ["a footer row name used twice", ["idle", "volatile", "below", "footerRows", 1, "name"], "agents-panel-main", "idle.volatile.below.footerRows[1].name"],
     ["a footer row that is no expression", ["idle", "volatile", "below", "footerRows", 0, "pattern"], "[unclosed", "idle.volatile.below.footerRows[0].pattern"],
     ["a footer row that matches a blank row", ["idle", "volatile", "below", "footerRows", 0, "pattern"], "^\\s*$", "idle.volatile.below.footerRows[0].pattern"],
+    ["a footer row's chrome mark that is not true", ["idle", "volatile", "below", "footerRows", 0, "chrome"], false, "idle.volatile.below.footerRows[0].chrome"],
     ["other screens that are no list", ["idle", "volatile", "below", "otherScreens"], "enter to return", "idle.volatile.below.otherScreens"],
     ["an other screen with no name", ["idle", "volatile", "below", "otherScreens", 0, "name"], undefined, "idle.volatile.below.otherScreens[0].name"],
     ["an other screen row that is no expression", ["idle", "volatile", "below", "otherScreens", 0, "pattern"], "[unclosed", "idle.volatile.below.otherScreens[0].pattern"],

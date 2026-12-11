@@ -3,64 +3,29 @@ import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-
-import { CREW_PROTOCOL_VERSION } from "../bridge/crew/enrollment.ts";
 import { leadStore, member, CREW, peerStore, T0 } from "../bridge/crew/fixtures.ts";
-import { binaryName, HOST, hostFor } from "../bridge/host.ts";
+import { HOST, hostFor } from "../bridge/host.ts";
 import { markerFor, NO_RUNTIME_FACTS } from "../bridge/crew/staleness.ts";
-import { serializeTrustStore, TrustStore, type TrustStoreData, type TrustStoreIo } from "../bridge/crew/trust-store.ts";
-import { fakeBeaconReader, FAKE_BEACON_NOW, type FakeBeacon } from "../bridge/beacon/fake.ts";
-import { BEACON_SCHEMA_VERSION } from "../bridge/beacon/types.ts";
 import type { JsonObject } from "../bridge/json.ts";
+import { localSnapshotView } from "../bridge/local-key.ts";
 import { FakeDurableProgram, SOCKET_ONLY_SKIP } from "../bridge/mux/durable/fixture.ts";
 import { SYSTEM_PROBE, type SocketProbe } from "../bridge/mux/durable/client.ts";
-import { BEACON_HOOKS } from "./beacon.ts";
+import { hookTargetFileName, hookTargetsDir } from "../bridge/beacon/hook-targets.ts";
+import { linkRecordPath, partsRoot } from "../bridge/inside/links.ts";
+import { claudePartDir, linkFindings, marketplaceText } from "./harness-link.ts";
 import { durableFindings } from "./durable-findings.ts";
-import type { CliContext } from "./context.ts";
-import {
-  accountWindowsFinding,
-  cmdDoctor,
-  type DoctorDeps,
-  type Finding,
-  LONG_PATHS_KEY,
-  secretsPrivate,
-  telemetryFindings,
-  windowsLongPaths,
-  windowsTask,
-} from "./doctor.ts";
-import type { AclTool, SaveResult } from "../bridge/icacls.ts";
-import type { OwnerOnlyDeps } from "../bridge/owner-only.ts";
-import { HOOK_MARKER, HOOK_MARKER_PREFIX } from "./hooks.ts";
+import { accountWindowsFinding, statusLineWrap, cmdDoctor, type DoctorDeps, type Finding, LONG_PATHS_KEY, secretsPrivate, telemetryFindings, windowsLongPaths, windowsTask } from "./doctor.ts";
+import { HOOK_MARKER_PREFIX } from "./hooks.ts";
 import type { LinkProbe } from "./link.ts";
-import type { DoctorView, Ui } from "./render.ts";
-import {
-  capture,
-  context,
-  CONFIG,
-  fakeExec,
-  fakeFiles,
-  fakeLinkFs,
-  fakeOps,
-  HOME,
-  ROOT,
-  type Scripted,
-  type SeededFiles,
-  type SeededOps,
-  STATE,
-} from "./fakes.ts";
+import { context, CONFIG, fakeExec, fakeFiles, fakeLinkFs, HOME, ROOT, type Scripted, type SeededFiles, type SeededOps, STATE } from "./fakes.ts";
 import { EXIT } from "./io.ts";
 import type { BinaryRead } from "../bridge/surface/binary-version.ts";
 import { loadProfiles } from "../web/src/lib/surface/profile.ts";
 import type { HarnessFinding, ReadHarness } from "./harness-findings.ts";
-import type { PairedDevice } from "../bridge/pairing.ts";
-import { POWERSHELL_UTF8 } from "./sys.ts";
+import { POWERSHELL_UTF8, realFiles } from "./sys.ts";
 import { collieBinary } from "./unit.ts";
-import {
-  configFilePaths,
-  readConfigFilesSync,
-  type ConfigFileLayer,
-  type ConfigFileReader,
-} from "../bridge/config-source.ts";
+import { configFilePaths, readConfigFilesSync, type ConfigFileLayer, type ConfigFileReader } from "../bridge/config-source.ts";
+import { HANDLER, LINK_DIR, LINK_AT, OWN_BINARY, PATH_COLLIE, PATH_OTHER_COLLIE, SOCKET, HOSTPORT, PROXY, SERVE_OK, NETMAP_OPEN, NETMAP_DENY, netmapAnswers, HEALTHY_ANSWERS, CERTS_ONLY, healthyFiles, LINK_CHECKS, SENDS_CHECKS, PAIRED_DEVICES, pairedRegistry, ACL_TIMED_OUT, ACL_NO_LIST, fakeOwnerOnly, WIN_HOME, WIN_SID, fakeUi, harness, hello, type JsonRun, findings, LEAD, markerFile, without, SETTINGS, settingsWith, hookCommand, beacon } from "./doctor.rig.ts";
 
 // `collie doctor`, against fakes for every seam. Like cli/crew.test.ts, NOTHING here reaches a
 // service manager, a tailnet, a real trust store or a network — and unlike it, there is nothing to
@@ -69,341 +34,6 @@ import {
 // anyway (the fake filesystem records every write), because the read-only contract is the reason
 // this verb is safe to run on a machine that is already misbehaving.
 
-const HANDLER = `${CONFIG}/tailscale-managed-handler`;
-/** The name `collie link` publishes, and the directory it lives in (ADR 0021). Built with `join`, as the code builds it. */
-const LINK_DIR = join(HOME, ".local", "bin");
-const LINK_AT = join(LINK_DIR, "collie");
-/** This checkout's compiled binary: `bin/collie` on POSIX, `bin/collie.exe` on Windows. */
-const OWN_BINARY = collieBinary(ROOT);
-/**
- * A PATH entry that holds a `collie`, as a package or the Windows installer leaves one. Both names,
- * so a test that pins another host than the machine's still finds its own.
- */
-const PATH_DIR = "/usr/local/bin";
-const PATH_COLLIE = join(PATH_DIR, binaryName(HOST));
-const PATH_COLLIE_OTHER = join(PATH_DIR, binaryName(hostFor(HOST.platform === "win32" ? "linux" : "win32")));
-const SOCKET = "/home/pat/.config/herdr/herdr.sock";
-const HOSTPORT = "laptop.tail.ts.net:443";
-const PROXY = "http://127.0.0.1:8787";
-
-/** A `tailscale serve status --json` in which Collie's own root mount is live. */
-const SERVE_OK = JSON.stringify({
-  TCP: { "443": { HTTPS: true } },
-  Web: { [HOSTPORT]: { Handlers: { "/": { Proxy: PROXY } } } },
-});
-/** A netmap whose inbound packet filter admits somebody — the "can't disprove" case. */
-const NETMAP_OPEN = JSON.stringify({ PacketFilter: [{ IPProto: ["tcp"] }] });
-/** A netmap whose inbound packet filter is EMPTY — deny-all, the only thing this probe can prove. */
-const NETMAP_DENY = JSON.stringify({ PacketFilter: [] });
-
-/** The netmap probe is bounded by the `Exec` seam itself, so the call is plain `tailscale debug netmap`. */
-const netmapAnswers = (json: string): NonNullable<Scripted["answers"]> => [["tailscale debug netmap", { stdout: json }]];
-
-/** `herdr integration status` on a host where every journalled agent's hook is current (issue #137). */
-const INTEGRATION_OK = [
-  "claude: installed (/home/pat/.claude/hooks/herdr-agent-state.sh)",
-  "codex: installed (/home/pat/.codex/herdr-agent-state.sh)",
-  "pi: installed (/home/pat/.pi/agent/extensions/herdr-agent-state.ts)",
-  "opencode: installed (/home/pat/.config/opencode/plugins/herdr-agent-state.js)",
-  "grok: installed (/home/pat/.grok/hooks/herdr-agent-state.sh)",
-].join("\n");
-
-const HEALTHY_ANSWERS: Scripted["answers"] = [
-  // At or above the Windows minimum (`HERDR_MIN_WINDOWS`), because this suite runs on the real host
-  // and a Windows run would otherwise warn on a healthy fixture.
-  ["herdr --version", { stdout: "herdr 0.9.3\n" }],
-  // A healthy checkout can say where it came from: `update` asserts `origin` against the configured
-  // update source before it fetches, so an origin-less checkout is a real (reported) problem.
-  [`git -C ${ROOT} remote get-url origin`, { stdout: "https://github.com/AltanS/collie.git\n" }],
-  [`git -C ${ROOT} symbolic-ref --short HEAD`, { stdout: "main\n" }],
-  ["herdr integration status", { stdout: INTEGRATION_OK }],
-  [
-    "tailscale status --json",
-    // `CertDomains` is what says this tailnet HAS https at all — without it the front-door check
-    // reports a tailnet that can carry no door (#172), which is not what these fixtures describe.
-    { stdout: JSON.stringify({ Self: { DNSName: "laptop.tail.ts.net." }, CertDomains: ["laptop.tail.ts.net"] }) },
-  ],
-  ["tailscale serve status --json", { stdout: SERVE_OK }],
-  ...netmapAnswers(NETMAP_OPEN),
-];
-
-/** A status that names no node but DOES name a certificate domain: no hostname, https available. */
-const CERTS_ONLY = JSON.stringify({ CertDomains: ["laptop.tail.ts.net"] });
-
-/**
- * The files a healthy install has: a built bundle, a Herdr socket, an ownership record — and the
- * agent's own settings carrying a current emitter entry pinned to a binary that exists.
- *
- * The emitter is in the BASELINE so the contract test above it can go on asserting that a healthy
- * install warns about nothing. Its absence is a warn rather than an error (a Herdr operator never
- * installs one), and that case is seeded explicitly by the tests that are about it.
- */
-function healthyFiles(): SeededFiles {
-  return {
-    [SETTINGS]: settingsWith(hookCommand(OWN_BINARY)),
-    [OWN_BINARY]: "#!/bin/sh",
-    [`${ROOT}/web/dist/index.html`]: "<!doctype html>",
-    [`${ROOT}/web/dist/assets/app.js`]: "//",
-    [`${ROOT}/web/dist/build-info.json`]: JSON.stringify({ version: "1.0.0-alpha.12" }),
-    [SOCKET]: "",
-    [HANDLER]: `https:443|${HOSTPORT}|${PROXY}\n`,
-    // One journal root with something in it. In the BASELINE for the same reason the emitter is:
-    // `journal-roots` warns when no root is there at all, and the contract test above asserts a
-    // healthy install warns about nothing (issue #137).
-    [`${HOME}/.claude/projects/-home-pat-repo/9f3c.jsonl`]: "{}",
-    // One paired device. Pairing is always on (ADR 0086), so a healthy install has one: with none,
-    // `pairing` warns that every route but health and pair answers `device not paired`.
-    [PAIRED_DEVICES]: pairedRegistry([{ label: "phone" }]),
-    // A `collie` on PATH: a fresh install with none warns on `path-link` (the setup check).
-    [PATH_COLLIE]: "",
-    [PATH_COLLIE_OTHER]: "",
-  };
-}
-
-/** One `sends-<harness>` row per harness with a profile (M71 spec 01), there whether or not a send ran. */
-const SENDS_CHECKS = [...loadProfiles().keys()].map((id) => `sends-${id}`);
-
-/** Where the bridge keeps its paired devices, under the fake state dir. */
-const PAIRED_DEVICES = `${STATE}/paired-devices.json`;
-
-/** A `paired-devices.json` body: hash-shaped entries only, never a real token. */
-function pairedRegistry(devices: { label: string; expiresAt?: number }[]): string {
-  return JSON.stringify({
-    devices: devices.map((d, i): PairedDevice => {
-      const row: PairedDevice = { label: d.label, tokenHash: String(i).repeat(64), createdAt: 1, lastSeenAt: 1 };
-      if (d.expiresAt !== undefined) row.expiresAt = d.expiresAt;
-      return row;
-    }),
-  });
-}
-
-/**
- * The owner-only seams with no disk and no `icacls`. `trees[path]` is what `icacls /save /T` wrote
- * for that folder (lines captured on the VM); a folder not named reads as a private profile folder.
- * `absent` paths do not exist; a name ending in `.env`, `.json` or `.toml` is a file. `owners` is
- * what one `Get-Acl` would answer. The repair and mkdir seams throw: doctor changes nothing.
- */
-/** A `/save` that ran out of time, as the fake's answer for a folder. */
-const ACL_TIMED_OUT = "\u0000timed-out";
-/** A `/save` that wrote no list (FAT, exFAT, a share: simulated). */
-const ACL_NO_LIST = "\u0000no-list";
-
-function fakeOwnerOnly(
-  trees: Record<string, string>,
-  over: { absent?: readonly string[]; owners?: Record<string, string>; lists?: Record<string, string[]> } = {},
-): OwnerOnlyDeps {
-  const fail = (): never => {
-    throw new Error("doctor must never change an access list");
-  };
-  const acl: AclTool = {
-    save: (path) => {
-      const answer = trees[path] ?? `x\r\nD:(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;${WIN_SID})\r\n`;
-      if (answer === ACL_TIMED_OUT) return { kind: "timed-out" } satisfies SaveResult;
-      return { kind: "ok", code: answer === ACL_NO_LIST ? 1 : 0, text: answer === ACL_NO_LIST ? "" : answer } satisfies SaveResult;
-    },
-    icacls: fail,
-    reset: fail,
-    whoami: () => ({ code: 0, stdout: `"pc\\pat","${WIN_SID}"\r\n`, timedOut: false }),
-    descriptors: (paths) => new Map(paths.flatMap((p) => (over.owners?.[p] === undefined ? [] : [[p, over.owners[p]!] as const]))),
-  };
-  return {
-    acl,
-    stat: (path) => ((over.absent ?? []).includes(path) ? null : { dir: !/(\.env|\.json|\.toml)$/.test(path), mode: 0o600, nlink: 1 }),
-    isLink: () => false,
-    realpath: (path) => path,
-    list: (path) => over.lists?.[path] ?? [],
-    mkdir: fail,
-    writeBackup: fail,
-    removeFile: fail,
-    env: { USERPROFILE: WIN_HOME, APPDATA: `${WIN_HOME}\\AppData\\Roaming`, LOCALAPPDATA: `${WIN_HOME}\\AppData\\Local`, SystemRoot: "C:\\Windows" },
-    home: WIN_HOME,
-    now: () => T0,
-  };
-}
-
-/** A width no row reaches, so a plain row stays one line. */
-const WIDE = 10_000;
-
-const WIN_HOME = "C:\\Users\\Rehearse Ünal";
-const WIN_SID = "S-1-5-21-1678274354-1849132225-3673151578-1000";
-
-interface Harness {
-  deps: DoctorDeps;
-  io: ReturnType<typeof capture>;
-  files: ReturnType<typeof fakeFiles>;
-  requests: string[];
-  /** Every request with the headers it carried — the identity `doctor` shows its own bridge (#238). */
-  sent: { url: string; headers: Record<string, string> }[];
-  /** Every `<tool> <args…>` this run spawned — how the mux probe's ONE invocation is pinned. */
-  calls: string[];
-}
-
-/**
- * Build a harness. `initial` is the trust store on disk (`null` = never enrolled), `replies` answers
- * each `hello` in order, and `over` replaces any seam or the seeded filesystem.
- */
-/** What {@link fakeUi} hands back: the renderer seam, and the views it was handed. */
-interface FakeUi {
-  ui: Ui;
-  views: DoctorView[];
-}
-
-/**
- * A recording stand-in for the terminal renderer. Its presence is the whole of the seam: `doctor`
- * hands it the findings it would otherwise have formatted, and prints nothing itself.
- */
-function fakeUi(): FakeUi {
-  const views: DoctorView[] = [];
-  return {
-    views,
-    ui: {
-      doctor: async (view) => void views.push(view),
-      status: async () => {},
-      crewMembers: async () => {},
-    },
-  };
-}
-
-/** The context overrides this harness passes through, built one property at a time. */
-function contextOver(over: {
-  root?: string;
-  configLayer?: ConfigFileLayer;
-}): Partial<CliContext> {
-  const out: Partial<CliContext> = { socket: SOCKET };
-  if (over.root !== undefined) out.root = over.root;
-  if (over.configLayer !== undefined) out.configLayer = over.configLayer;
-  return out;
-}
-
-function harness(
-  initial: TrustStoreData | null,
-  replies: (Response | Error)[] = [],
-  over: {
-    env?: Record<string, string | undefined>;
-    files?: Record<string, string>;
-    answers?: Scripted["answers"];
-    absent?: string[];
-    /** What is at `~/.local/bin/collie`; absent — nothing linked — is the default. */
-    link?: Record<string, LinkProbe>;
-    /** The beacon directory this host has right now; empty is the default. */
-    beacons?: FakeBeacon[];
-    /** The plugin root this Collie resolved — a staged checkout's is a worktree under `versions/`. */
-    root?: string;
-    /** The two `config.toml` files this run read. No file at all is the default. */
-    configLayer?: ConfigFileLayer;
-    /** Wires the ops store, seeded with these records — which is what turns `crew-candidates` on. */
-    ops?: SeededOps;
-  } = {},
-): Harness {
-  const contents = initial === null ? null : serializeTrustStore(initial);
-  const io: TrustStoreIo = {
-    read: async () => contents,
-    write: async () => {
-      throw new Error("doctor must never write the trust store");
-    },
-  };
-  const out = capture();
-  const files = fakeFiles(over.files ?? healthyFiles());
-  const exec = fakeExec({ answers: over.answers ?? HEALTHY_ANSWERS, absent: over.absent });
-  const requests: string[] = [];
-  const sent: { url: string; headers: Record<string, string> }[] = [];
-  let n = 0;
-  return {
-    deps: {
-      // As in cli/crew.test.ts: the peer client races the fake fetch against a REAL timer, so the
-      // budget is set far above anything this process could stall for.
-      ctx: context({ COLLIE_CREW_TIMEOUT_MS: "60000", PATH: PATH_DIR, ...over.env }, contextOver(over)),
-      host: HOST,
-      io: out,
-      exec,
-      files,
-      link: fakeLinkFs(over.link),
-      store: new TrustStore(STATE, io),
-      ops: over.ops === undefined ? undefined : fakeOps(over.ops),
-      fetch: async (url, init) => {
-        requests.push(url);
-        sent.push({ url, headers: Object.fromEntries(new Headers(init?.headers)) });
-        // The telemetry row asks the bridge on its own route. A case that is not about it scripts no
-        // answer, and the row must not take a reply meant for a later read: the bridge is silent.
-        if (url.endsWith("/api/telemetry")) throw new Error("no bridge answered /api/telemetry");
-        const reply = replies[n++];
-        if (reply === undefined) return hello();
-        if (reply instanceof Error) throw reply;
-        return reply;
-      },
-      // An in-memory beacon directory (bridge/beacon/fake.ts): no state directory, no live process,
-      // and — the point of the seam — nothing `doctor` could write even if it tried.
-      beacons: fakeBeaconReader(over.beacons ?? []),
-      now: () => T0,
-      // Every secret path present and owner-only. The `secrets-private` cases build their own.
-      ownerOnly: fakeOwnerOnly({}),
-      // Wide enough that no row wraps: the cases below read one row as one line. The layout has its
-      // own suite (doctor-layout.test.ts), and the golden below runs at 80.
-      columns: WIDE,
-    },
-    io: out,
-    files,
-    requests,
-    sent,
-    calls: exec.calls,
-  };
-}
-
-/** §5's body: the two required fields, and the version a member may or may not name. */
-interface HelloBody {
-  protocol: number;
-  member: string;
-  version?: string;
-  surfaceVersion?: number;
-}
-
-/** A `hello` answer: §6's two headers, the optional §5 `version`, and an HTTP `Date` the clock reads. */
-function hello(
-  over: { version?: string | null; date?: number | null; memberId?: string; surfaceVersion?: number } = {},
-): Response {
-  const headers = new Headers({
-    "content-type": "application/json",
-    "x-crew-protocol": String(CREW_PROTOCOL_VERSION),
-    "x-crew-member": over.memberId ?? "laptop",
-  });
-  if (over.date !== null) headers.set("date", new Date(over.date ?? T0).toUTCString());
-  const version = over.version === undefined ? "1.0.0-alpha.12" : over.version;
-  const body: HelloBody = { protocol: CREW_PROTOCOL_VERSION, member: over.memberId ?? "laptop" };
-  if (version !== null) body.version = version;
-  if (over.surfaceVersion !== undefined) body.surfaceVersion = over.surfaceVersion;
-  return new Response(JSON.stringify(body), { status: 200, headers });
-}
-
-/** A `--json` run read back: its exit code, its findings in order, and the same keyed by check. */
-interface JsonRun {
-  code: number;
-  byCheck: Map<string, Finding>;
-  raw: Finding[];
-}
-
-/** The `--json` findings, keyed by check. Every assertion below reads the contract, not the prose. */
-async function findings(h: Harness): Promise<JsonRun> {
-  const code = await cmdDoctor(h.deps, ["--json"]);
-  // SAFETY: `--json` prints exactly the `Finding[]` `cmdDoctor` serialised, on stdout, and nothing
-  // else — which is what the "prints an array on stdout and nothing else" test below pins. A run
-  // that printed anything else fails to parse here, which is the failure this suite wants.
-  const raw = JSON.parse(h.io.stdout.join("\n")) as Finding[];
-  return { code, byCheck: new Map(raw.map((f) => [f.check, f])), raw };
-}
-
-const LEAD = leadStore({ peers: [member({ memberId: "laptop" })] });
-
-/** A boot marker that matches a store exactly — the "the running bridge holds this roster" case. */
-const markerFile = (data: TrustStoreData): SeededFiles => ({
-  [`${STATE}/crew-runtime.json`]: JSON.stringify(markerFor(data, T0, 42)),
-});
-
-/** A seed with one path taken out of it — the "that file is simply not there" cases. */
-function without(files: SeededFiles, path: string): SeededFiles {
-  const rest = { ...files };
-  delete rest[path];
-  return rest;
-}
 
 // ── The contract ─────────────────────────────────────────────────────────────
 
@@ -434,6 +64,9 @@ describe("collie doctor — the contract", () => {
       // Windows only, and this suite runs on the real host.
       ...(HOST.platform === "win32" ? ["windows-task", "windows-long-paths", "secrets-private"] : []),
       "beacon-hooks-claude",
+      "statusline-claude",
+      "ask-reminder-claude",
+      "beacon-hooks-codex",
       "beacons",
       "skill-walky-talky",
       "account-windows",
@@ -446,6 +79,7 @@ describe("collie doctor — the contract", () => {
       "integration-grok",
       "integration-hermes",
       "integration-kiro",
+      "integration-mcode",
       "integration-muse",
       "integration-openclaw",
       "integration-opencode",
@@ -459,6 +93,8 @@ describe("collie doctor — the contract", () => {
       "cache-claims",
       "cache-rules",
       "cache-env",
+      // One row per harness for the data path (M99 spec 09); none linked here.
+      ...LINK_CHECKS,
       ...SENDS_CHECKS,
       "holds",
       "restart-pending",
@@ -545,8 +181,9 @@ describe("collie doctor — the contract", () => {
       // alone) and a screen row `harness` (spec 02); no other finding carries a fifth key.
       const keys = Object.keys(f).toSorted();
       const extra = f.check === "collie" ? ["instance", "stateDir"] : f.check.startsWith("sends-") ? ["byCollie", "counts", "harness", "window"] : f.check.startsWith("holds") ? ["harness", "holds"] : f.check.startsWith("screen-") ? ["harness"] : [];
-      expect(keys.filter((k) => k !== "scope" && !extra.includes(k))).toEqual(["check", "detail", "remedy", "status"]);
+      expect(keys.filter((k) => k !== "scope" && k !== "blocksUpdate" && !extra.includes(k))).toEqual(["check", "detail", "remedy", "status"]);
       if (keys.includes("scope")) expect(f.scope).toBe("crew");
+      if (keys.includes("blocksUpdate")) expect(f.status).toBe("error");
       expect(["ok", "warn", "error", "skipped"]).toContain(f.status);
     }
   });
@@ -671,7 +308,7 @@ describe("collie doctor — the local checks", () => {
   test("path-link: a fresh install with no `collie` on PATH warns, with the profile line", async () => {
     const files = healthyFiles();
     delete files[PATH_COLLIE];
-    delete files[PATH_COLLIE_OTHER];
+    delete files[PATH_OTHER_COLLIE];
     const { code, byCheck } = await findings(harness(null, [], { files, env: { PATH: "/usr/bin" } }));
     const f = byCheck.get("path-link");
     expect(f?.status).toBe("warn");
@@ -796,6 +433,7 @@ describe("collie doctor — the local checks", () => {
     expect(bind?.status).toBe("error");
     expect(bind?.detail).toContain("probe has not landed yet");
     expect(bind?.detail).not.toContain("never lands");
+    expect(bind?.blocksUpdate).toBeUndefined();
     expect(bind?.remedy).toContain("COLLIE_HOST=laptop.tail.ts.net");
   });
 
@@ -823,6 +461,7 @@ describe("collie doctor — the local checks", () => {
     expect(solo.byCheck.get("bind")?.status).toBe("error");
     expect(solo.byCheck.get("bind")?.remedy).toContain("COLLIE_ALLOW_NON_LOOPBACK_BIND=1");
     expect(solo.code).toBe(EXIT.FAIL);
+    expect(solo.byCheck.get("bind")?.blocksUpdate).toBe(true);
 
     const hatched = await findings(
       harness(null, [], { env: { COLLIE_HOST: "10.0.0.4", COLLIE_ALLOW_NON_LOOPBACK_BIND: "1" } }),
@@ -1117,6 +756,7 @@ describe("collie doctor — the local checks", () => {
     );
     expect(byCheck.get("front-door")?.status).toBe("error");
     expect(byCheck.get("front-door")?.remedy).toContain("collie unserve");
+    expect(byCheck.get("front-door")?.blocksUpdate).toBeUndefined();
   });
 
   test("front-door: COLLIE_SKIP_SERVE=1 with a leftover record warns; without one it passes", async () => {
@@ -1217,6 +857,7 @@ describe("collie doctor — the local checks", () => {
     const f = (await findings(h)).byCheck.get("versions");
     expect(f?.status).toBe("error");
     expect(f?.detail).toContain("resolves to no version");
+    expect(f?.blocksUpdate).toBe(true);
   });
 
   test("versions: a worktree git records with no directory on disk is reconciled and warned about", async () => {
@@ -1263,6 +904,7 @@ describe("collie doctor — the local checks", () => {
     expect(f?.detail).toContain("youngsecurity/collie");
     expect(f?.remedy).toContain("docs/upgrading.md");
     expect(code).toBe(EXIT.FAIL);
+    expect(f?.blocksUpdate).toBe(true);
   });
 
   test("update-source: a fork the operator chose is a warning, not a failure", async () => {
@@ -1434,6 +1076,7 @@ describe("collie doctor — the crew checks", () => {
     expect(byCheck.get("store-drift")?.detail).toContain("laptop");
     expect(byCheck.get("store-drift")?.remedy).toContain("collie restart");
     expect(code).toBe(EXIT.FAIL);
+    expect(byCheck.get("store-drift")?.blocksUpdate).toBeUndefined();
   });
 
   test("store-drift: no marker at all is skipped — no process exists for the store to be ahead of", async () => {
@@ -1466,15 +1109,15 @@ describe("collie doctor — the crew checks", () => {
   });
 
   test("member-reach: a silent peer with a portless address gets the exact set-address command", async () => {
-    const portless = leadStore({ peers: [member({ memberId: "laptop", address: "100.64.0.9" })] });
+    const portless = leadStore({ peers: [member({ memberId: "laptop", address: "192.0.2.9" })] });
     const { byCheck } = await findings(
       harness(portless, [new Error("connection refused")], { files: { ...healthyFiles(), ...markerFile(portless) } }),
     );
     const f = byCheck.get("member-reach");
     expect(f?.detail).toContain(
-      "laptop at 100.64.0.9 — ",
+      "laptop at 192.0.2.9 — ",
     );
-    expect(f?.detail).toContain("→ `collie crew set-address laptop 100.64.0.9:8787` (8787 unless that machine set COLLIE_PORT)");
+    expect(f?.detail).toContain("→ `collie crew set-address laptop 192.0.2.9:8787` (8787 unless that machine set COLLIE_PORT)");
     // The generic remedy is still there for the rest.
     expect(f?.remedy).toContain("collie crew set-address <member> <host:port>");
   });
@@ -1532,6 +1175,9 @@ describe("collie doctor — the crew checks", () => {
     });
     const { byCheck } = await findings(h);
     expect(h.requests).not.toContain("https://desk.example:8787/crew/v1/snapshot");
+    // A member's listener is mutual TLS only: its own snapshot is not dialled, and the history row says why.
+    expect(h.requests.filter((r) => r.endsWith("/api/snapshot"))).toEqual([]);
+    expect(byCheck.get("agent-sessions")?.detail).toContain("this machine is a crew member");
     const f = byCheck.get("lead-reach");
     expect(f?.status).toBe("ok");
     expect(f?.detail).toContain("answered `hello`");
@@ -1661,37 +1307,9 @@ describe("collie doctor — the crew checks", () => {
 // is the tier — a missing install is a `warn` and the run still exits 0, because a Herdr operator
 // will never install one.
 
-/** The Claude settings file `hooks install claude` writes on a default host. */
-const SETTINGS = `${HOME}/.claude/settings.json`;
 
-/** A settings document carrying our entry on every registered event, at `version`. */
-function settingsWith(command: string): string {
-  const hooks: JsonObject = {};
-  for (const registration of BEACON_HOOKS) {
-    hooks[registration.event] = [{ matcher: registration.matcher, hooks: [{ type: "command", command }] }];
-  }
-  return JSON.stringify({ hooks }, null, 2);
-}
 
-/** The command an install at `version` would have written, pinned to `binary`. */
-const hookCommand = (binary: string, version = HOOK_MARKER): string => `${binary} beacon emit ${version}`;
 
-/** One beacon on disk, alive or not. Markers are opaque here — this suite only counts. */
-function beacon(pid: number, alive: boolean): FakeBeacon {
-  return {
-    alive,
-    record: {
-      schemaVersion: BEACON_SCHEMA_VERSION,
-      harness: "claude",
-      session: { kind: "id", value: `session-${String(pid)}` },
-      status: "idle",
-      pid,
-      pidStartTime: pid * 10,
-      markers: [{ namespace: "fixture", scope: "/socket", pane: `%${String(pid)}` }],
-      heartbeatMs: FAKE_BEACON_NOW - 1000,
-    },
-  };
-}
 
 // ── What a missing install costs depends on the MULTIPLEXER ──────────────────
 // Herdr names the agent from its own wire (`agentDetection`), so nobody will ever install the
@@ -1776,7 +1394,7 @@ describe("mux", () => {
     const finding = byCheck.get("mux")!;
     expect(finding.status).toBe("error");
     expect(finding.detail).toContain("no multiplexers are running");
-    expect(finding.remedy).toContain("COLLIE_MUX=<durable|herdr|herdr-core|tern|tmux|tuios|zellij> collie start");
+    expect(finding.remedy).toContain("COLLIE_MUX=<durable|herdr|herdr-core|rex|tern|tmux|tuios|zellij> collie start");
   });
 
   test("nothing configured and two multiplexers running is an error naming both", async () => {
@@ -1961,6 +1579,9 @@ describe("the finding set is scoped by the chosen multiplexer", () => {
       "mux",
       ...(HOST.platform === "win32" ? ["windows-task", "windows-long-paths", "secrets-private"] : []),
       "beacon-hooks-claude",
+      "statusline-claude",
+      "ask-reminder-claude",
+      "beacon-hooks-codex",
       "beacons",
       "skill-walky-talky",
       "account-windows",
@@ -1970,6 +1591,8 @@ describe("the finding set is scoped by the chosen multiplexer", () => {
       "cache-claims",
       "cache-rules",
       "cache-env",
+      // One row per harness for the data path (M99 spec 09); none linked here.
+      ...LINK_CHECKS,
       ...SENDS_CHECKS,
       "holds",
       "restart-pending",
@@ -2182,6 +1805,7 @@ describe("beacon-hooks-claude", () => {
 
 describe("skill-walky-talky", () => {
   const SKILL = join(HOME, ".claude", "skills", "collie-walky-talky", "SKILL.md");
+  // An installed copy from a build before format 2 (before the skill taught the hill and tricks).
   const STAMP = "<!-- collie-skill walky-talky v1 collie 0.0.1 -->";
 
   test("no install anywhere is OK, because nothing writes the skill unless the operator asks", async () => {
@@ -2199,6 +1823,59 @@ describe("skill-walky-talky", () => {
     expect(finding.detail).toContain("claude");
     expect(finding.remedy).toContain("collie skill install all");
     expect(code).toBe(EXIT.OK);
+  });
+
+  test("an old block an earlier build left in AGENTS.md is a copy behind this build (#770)", async () => {
+    const old = `# Mine\n\n<!-- collie:walky-talky v1 begin -->\nold\n${STAMP}\n<!-- collie:walky-talky v1 end -->\n`;
+    const h = harness(null, [], { files: { ...healthyFiles(), [join(HOME, ".codex", "AGENTS.md")]: old } });
+    const finding = (await findings(h)).byCheck.get("skill-walky-talky")!;
+    expect(finding.status).toBe("warn");
+    expect(finding.detail).toContain("codex");
+  });
+
+  test("an old block whose markers are damaged warns, names the file and says to cut it by hand", async () => {
+    const file = join(HOME, ".pi", "agent", "AGENTS.md");
+    const h = harness(null, [], { files: { ...healthyFiles(), [file]: "# Mine\n<!-- collie:walky-talky v1 begin -->\nhalf\n" } });
+    const finding = (await findings(h)).byCheck.get("skill-walky-talky")!;
+    expect(finding.status).toBe("warn");
+    expect(finding.detail).toContain(file);
+    expect(finding.detail).toContain("not one begin and one end");
+    expect(finding.remedy).toContain("by hand, from the first `collie:walky-talky` begin marker to the last end marker");
+  });
+
+  test("an old block Collie may not cut does not hide a stale copy in another harness", async () => {
+    const pi = join(HOME, ".pi", "agent", "AGENTS.md");
+    const h = harness(null, [], { files: { ...healthyFiles(), [SKILL]: `# older advice\n${STAMP}\n`, [pi]: "# Mine\n<!-- collie:walky-talky v1 begin -->\nhalf\n" } });
+    const finding = (await findings(h)).byCheck.get("skill-walky-talky")!;
+    expect(finding.status).toBe("warn");
+    expect(finding.detail).toContain("behind this build (claude)");
+    expect(finding.detail).toContain(pi);
+    expect(finding.remedy).toContain("collie skill install all");
+    expect(finding.remedy).toContain("by hand");
+  });
+});
+
+// Review 9 R8: the Morph skill an earlier build installed tells agents to obey `[morph ` heads. This build
+// cannot remove it (its skill code no longer knows the skill); doctor names each copy and the steps.
+describe("skill-old-morph", () => {
+  const FILE = join(HOME, ".claude", "skills", "collie-morph", "SKILL.md");
+  const AGENTS = join(HOME, ".config", "opencode", "AGENTS.md");
+  const BLOCK = "<!-- collie:morph v1 begin -->\n# Morph\n<!-- collie:morph v1 end -->\n";
+
+  test("no old copy writes no row: a machine that never had Morph reads as before", async () => {
+    expect((await findings(harness(null))).byCheck.has("skill-old-morph")).toBe(false);
+  });
+
+  test("a stamped file and a block each warn, with the manual steps; a person's own file of that name is not named", async () => {
+    const files = { ...healthyFiles(), [FILE]: "---\nname: collie-morph\n---\n<!-- collie-skill morph v1 collie 1.29.0 -->\n", [AGENTS]: `# mine\n${BLOCK}` };
+    const finding = (await findings(harness(null, [], { files }))).byCheck.get("skill-old-morph")!;
+    expect(finding.status).toBe("warn");
+    expect(finding.detail).toContain("claude, opencode");
+    expect(finding.detail).toContain("[morph");
+    expect(finding.remedy).toContain(`delete the folder ${join(HOME, ".claude", "skills", "collie-morph")}`);
+    expect(finding.remedy).toContain(`in ${AGENTS}, delete the lines from`);
+    const own = (await findings(harness(null, [], { files: { ...healthyFiles(), [FILE]: "# my own morph notes\n" } }))).byCheck;
+    expect(own.has("skill-old-morph")).toBe(false);
   });
 });
 
@@ -2219,66 +1896,36 @@ describe("walky-refusals", () => {
 });
 
 describe("account-windows", () => {
-  const CLAUDE_PART = "claude: on (reads ~/.claude/.credentials.json";
-  const UNVERIFIED_OFF =
-    "opencode: off by default, unverified (COLLIE_ACCOUNT_WINDOWS=all); grok: off by default, unverified (COLLIE_ACCOUNT_WINDOWS=all)";
+  const CLAUDE = "claude: from the wrapped statusLine, whatever COLLIE_ACCOUNT_WINDOWS says; no login is read";
+  const CODEX_ON = "codex: on (reads ~/.codex/sessions; no login is read)";
 
-  test("one ok row: by default claude and codex are on, opencode and grok off and unverified; 0 says off", async () => {
+  test("one ok row: Claude's statusLine road and Codex on by default, no login file and no host; 0 turns Codex off only", async () => {
     const on = (await findings(harness(null))).byCheck.get("account-windows")!;
     expect(on.status).toBe("ok");
-    expect(on.detail).toMatch(
-      /^claude: on \(reads .*\.credentials\.json, asks api\.anthropic\.com\); codex: on \(reads .*sessions\); opencode: off by default, unverified \(COLLIE_ACCOUNT_WINDOWS=all\); grok: off by default, unverified \(COLLIE_ACCOUNT_WINDOWS=all\)$/,
-    );
+    expect(on.detail).toMatch(/^claude: from the wrapped statusLine, whatever COLLIE_ACCOUNT_WINDOWS says; no login is read; codex: on \(reads .*sessions; no login is read\)$/);
+    expect(on.detail).not.toMatch(/credentials|auth\.json|anthropic|Keychain/);
     const off = (await findings(harness(null, [], { env: { COLLIE_ACCOUNT_WINDOWS: "0" } }))).byCheck.get("account-windows")!;
     expect(off.status).toBe("ok");
-    expect(off.detail).toBe("off, every source is turned off by COLLIE_ACCOUNT_WINDOWS: no login or session file is read and nothing is asked");
+    expect(off.detail).toBe(`${CLAUDE}; codex: off (turned off by COLLIE_ACCOUNT_WINDOWS: no session file is read)`);
   });
 
-  test("the row names the default files under the operator's home", () => {
-    const finding = accountWindowsFinding({ ctx: context({}, {}), host: HOST, files: fakeFiles({}) });
-    expect(finding.detail).toBe(
-      `${CLAUDE_PART}${HOST.platform === "darwin" ? " or the Keychain" : ""}, asks api.anthropic.com); codex: on (reads ~/.codex/sessions); ${UNVERIFIED_OFF}`,
-    );
+  test("the row names Codex's default folder under the operator's home", () => {
+    expect(accountWindowsFinding({ ctx: context({}, {}) }).detail).toBe(`${CLAUDE}; ${CODEX_ON}`);
   });
 
-  test("all lists opencode and grok on and unverified, with their file and host once they have a login, and nothing of the files is printed", () => {
-    const ctx = context({ COLLIE_ACCOUNT_WINDOWS: "all" }, {});
-    const files = fakeFiles({
-      [`${ctx.home}/.local/share/opencode/auth.json`]: JSON.stringify({ "opencode-go": { type: "api", key: "sk-ant-oat01-fake-token-for-tests" } }),
-      [`${ctx.home}/.grok/auth.json`]: "{}",
-    });
-    const detail = accountWindowsFinding({ ctx, host: HOST, files }).detail;
-    expect(detail).toContain("opencode: on, unverified (reads ~/.local/share/opencode/auth.json, asks opencode.ai)");
-    expect(detail).toContain("grok: on, unverified (reads ~/.grok/auth.json, asks cli-chat-proxy.grok.com)");
-    expect(detail).not.toContain("sk-ant-oat01");
+  test("a list without codex turns Codex off, and claude in it draws no warning", () => {
+    expect(accountWindowsFinding({ ctx: context({ COLLIE_ACCOUNT_WINDOWS: "claude" }, {}) }).detail).toBe(`${CLAUDE}; codex: off (not in your list)`);
   });
 
-  test("an auth store without the Go entry stays at no Go key once opencode is on", () => {
-    const ctx = context({ COLLIE_ACCOUNT_WINDOWS: "opencode" }, {});
-    const files = fakeFiles({ [`${ctx.home}/.local/share/opencode/auth.json`]: JSON.stringify({ openrouter: { type: "api", key: "placeholder" } }) });
-    expect(accountWindowsFinding({ ctx, host: HOST, files }).detail).toContain("opencode: on, unverified (no Go key)");
-  });
-
-  test("a named list shows the named harnesses on and the others off", () => {
-    const ctx = context({ COLLIE_ACCOUNT_WINDOWS: "codex" }, {});
-    expect(accountWindowsFinding({ ctx, host: HOST, files: fakeFiles({}) }).detail).toBe(
-      "claude: off (not in your list); codex: on (reads ~/.codex/sessions); opencode: off (not in your list); grok: off (not in your list)",
-    );
-  });
-
-  test("an off harness's login file is never looked at, not even for existence", () => {
-    const ctx = context({}, {});
-    const asked: string[] = [];
-    const files = { ...fakeFiles({}), read: (path: string) => (asked.push(path), null), exists: (path: string) => (asked.push(path), false) };
-    accountWindowsFinding({ ctx, host: HOST, files });
-    expect(asked).toEqual([]);
+  test("opencode and grok are named as removed, because Collie no longer reads another program's login", () => {
+    const detail = accountWindowsFinding({ ctx: context({ COLLIE_ACCOUNT_WINDOWS: "codex,opencode,grok" }, {}) }).detail;
+    expect(detail).toStartWith(`${CLAUDE}; ${CODEX_ON}`);
+    expect(detail).toContain(`COLLIE_ACCOUNT_WINDOWS: "opencode", "grok" ignored: removed, because Collie no longer reads another program's login`);
   });
 
   test("an unknown id is named and ignored, and only the known ids are on", () => {
-    const ctx = context({ COLLIE_ACCOUNT_WINDOWS: "claude,gork" }, {});
-    const detail = accountWindowsFinding({ ctx, host: HOST, files: fakeFiles({}) }).detail;
-    expect(detail).toContain("claude: on (");
-    expect(detail).toContain("codex: off (not in your list)");
+    const detail = accountWindowsFinding({ ctx: context({ COLLIE_ACCOUNT_WINDOWS: "codex,gork" }, {}) }).detail;
+    expect(detail).toContain(CODEX_ON);
     expect(detail).toContain('COLLIE_ACCOUNT_WINDOWS: unknown id "gork" ignored');
   });
 });
@@ -2304,12 +1951,21 @@ describe("beacons", () => {
 
   test("an empty directory on a platform with no start-time probe says no agent writes one here (M80 spec 11)", async () => {
     const h = harness(null);
-    h.deps = { ...h.deps, host: hostFor("win32") };
+    h.deps = { ...h.deps, host: hostFor("freebsd") };
     const finding = (await findings(h)).byCheck.get("beacons")!;
     expect(finding.status).toBe("skipped");
     expect(finding.detail).toContain("on this platform");
     expect(finding.detail).not.toContain("not yet");
     expect(finding.detail).not.toContain("written one yet");
+    expect(finding.remedy).toContain("Windows");
+  });
+
+  test("Windows has the probe now, so an empty directory there waits for the first hook like Linux (#798)", async () => {
+    const h = harness(null);
+    h.deps = { ...h.deps, host: hostFor("win32") };
+    const finding = (await findings(h)).byCheck.get("beacons")!;
+    expect(finding.detail).not.toContain("on this platform");
+    expect(finding.detail).toContain("no agent has written one yet");
   });
 
   test("an agent that has ended leaves an expired beacon, and that is still `ok`", async () => {
@@ -2340,7 +1996,7 @@ describe("the terminal renderer", () => {
     const h = harness(null);
     expect(await cmdDoctor({ ...h.deps, ui }, [])).toBe(EXIT.OK);
     expect(h.io.stdout).toEqual([]);
-    expect(views[0]!.instance).toBe(`instance: default · state ${STATE}`);
+    expect(views[0]!.instance).toBe(`instance: collie · state ${STATE}`);
     expect(views).toHaveLength(1);
     // The same findings, not a re-derived summary of them.
     expect(views[0]!.local.map((f) => f.check)).toEqual((await plainFindings()).map((f) => f.check));
@@ -2536,6 +2192,25 @@ describe("collie doctor — a packaged install", () => {
     const f = (await findings(harness(null, [ownSnapshot({ restartNeeded: true })]))).byCheck.get("restart-pending");
     expect(f?.status).toBe("skipped");
     expect(f?.detail).toContain("records no version");
+  });
+
+  // The bridge answers its own local key a text-free view of the snapshot (bridge/local-key.ts). The
+  // restart row must read the same from it as from the phone's body.
+  test("`restart-pending` reads the same off the local key's view as off the full snapshot", async () => {
+    const full = {
+      agents: [{ paneId: "w1:p1", kind: "agent", agent: "claude", status: "blocked", terminalTitle: "a title an agent wrote", asks: [{ question: "Delete it?" }] }],
+      shellPanes: [],
+      sessions: [],
+      update: { restartNeeded: true, restartCommand: "systemctl --user restart collie", current: "1.5.2", latest: null, installKind: "packaged" },
+    };
+    const run = async (body: JsonObject): Promise<string> => {
+      const h = systemOwned({}, [], [new Response(JSON.stringify(body), { status: 200 })]);
+      await cmdDoctor(h.deps, []);
+      return h.io.stdout.join("\n");
+    };
+    const said = await run(full);
+    expect(said).toContain("nothing restarted it");
+    expect(await run(localSnapshotView(full))).toBe(said);
   });
 
   test("a linked clone still gets every one of those answers the old way", async () => {
@@ -2867,6 +2542,33 @@ describe("windows-task", () => {
     expect(run([[QUERY, { code: 1 }]]).status).toBe("skipped");
     expect(run([], ["powershell"]).status).toBe("skipped");
   });
+
+  // #762: a PowerShell that runs past its bound said "no task is registered" on a machine whose task was fine.
+  test("a task that cannot be read in time is not 'not registered': it says so, with the time limit", () => {
+    const f = run([
+      ["schtasks /Query", { code: 1 }],
+      [QUERY, { code: 124 }],
+    ]);
+    expect(f.status).toBe("skipped");
+    expect(f.detail).toBe("could not read the task herdr.collie (PowerShell did not answer within 60s)");
+    expect(f.detail).not.toContain("registered");
+    expect(f.remedy).toBe("run `collie doctor` again, or `schtasks /query /tn herdr.collie` from a terminal");
+  });
+
+  test("a task that schtasks reads is judged without PowerShell; one that does not exist is still 'not registered'", () => {
+    const xml = `<Task><Settings><Enabled>true</Enabled></Settings><Exec><Command>C:\\conhost.exe</Command><Arguments>--headless ${BIN} _supervise</Arguments></Exec></Task>`;
+    const exec = fakeExec({ answers: [["schtasks /Query", { stdout: xml }]] });
+    const f = windowsTask({ ctx: context(), exec, host: WIN, link: fakeLinkFs() });
+    expect(f.status).toBe("ok");
+    expect(f.detail).toBe(`Task herdr.collie runs ${BIN} (registered)`);
+    expect(exec.calls.some((c) => c.startsWith("powershell"))).toBe(false);
+
+    const none = run([
+      ["schtasks /Query", { code: 1 }],
+      [QUERY, { code: 1 }],
+    ]);
+    expect(none.detail).toBe("no task herdr.collie is registered");
+  });
 });
 
 // ── POSIX parity (M43 spec 04) ──────────────────────────────────────────────
@@ -2897,8 +2599,11 @@ describe("plain output parity (M43 spec 04, wrapped at 80 by M71 spec 03)", () =
   // spec 02 (no screen row: a harness with no receipt has none) (the healthy solo fixture, then a config.toml
   // secret the mode rule could not tighten). M71 spec 03 moved it once more: rows wrap at 80 columns, so a
   // long detail continues under the value column. M79 spec 02 turned integration-omp ok: pi's adapter
-  // finds its own session now, so an omp pane needs no Herdr hook. The
-  // `secrets-private` line is Windows-only: on a POSIX host it does not exist at all.
+  // finds its own session now, so an omp pane needs no Herdr hook. M99 spec 09 added the four
+  // `link-*` rows, none linked in this fixture. MiniMax Code (mcode) added its `integration-mcode`
+  // row and a twelfth `sends-*` row, and its root is one more in the journal-roots count. The
+  // `secrets-private` line is Windows-only: on a POSIX host it does not exist at all. The reminder of open
+  // asks (.adr/0178) added the `ask-reminder-claude` row, in place of 0177's `ask-check-claude`.
   test("the plain doctor output on a POSIX host matches the golden, wrapped at 80 columns", async () => {
     const out = `${await render()}---\n${await render(blocked())}`;
     const golden = readFileSync(GOLDEN, "utf8");
@@ -3277,30 +2982,43 @@ describe("doctor: the first line names the state it reads (1.24.1)", () => {
   test("the plain output opens with the instance and the state directory", async () => {
     const h = harness(null);
     await cmdDoctor(h.deps, []);
-    expect(h.io.stdout[0]).toBe(`instance: default · state ${STATE}`);
+    expect(h.io.stdout[0]).toBe(`instance: collie · state ${STATE}`);
     expect(h.io.stdout[1]).toStartWith("collie doctor — ");
   });
 
   test("a named instance shows its name and its own state directory", async () => {
     const h = harness(null);
-    const deps: DoctorDeps = { ...h.deps, ctx: { ...h.deps.ctx, instance: "next", stateDir: "/home/pat/.local/state/collie-next" } };
+    const deps: DoctorDeps = { ...h.deps, ctx: { ...h.deps.ctx, instance: "collie-next", stateDir: "/home/pat/.local/state/collie-next" } };
     await cmdDoctor(deps, []);
-    expect(h.io.stdout[0]).toBe("instance: next · state /home/pat/.local/state/collie-next");
+    expect(h.io.stdout[0]).toBe("instance: collie-next · state /home/pat/.local/state/collie-next");
+  });
+
+  test("an install 1.31.0 ran under a doubled name gets one plain note, and no line to edit (ADR 0194)", async () => {
+    const h = harness(null);
+    const configDir = `${h.deps.ctx.home}/.config/herdr/plugins/config/herdr.collie-x`;
+    h.files.write(`${configDir}/.env`, "COLLIE_INSTANCE=collie-x\n", 0o600);
+    h.files.write(`${h.deps.ctx.home}/.config/systemd/user/collie-collie-x.service`, "[Unit]\n", 0o644);
+    const ctx = { ...h.deps.ctx, instance: "collie-collie-x", configDir, env: { ...h.deps.ctx.env, COLLIE_INSTANCE: "collie-x" } };
+    await cmdDoctor({ ...h.deps, ctx }, []);
+    expect(h.io.stdout[1]).toBe(
+      "note: this instance is named collie-collie-x, because COLLIE_INSTANCE=collie-x takes the short word and Collie adds collie- in front. It has run under that name before, so it keeps that name and keeps working. A command reaches it with --instance collie-collie-x. Nothing is wrong. Do not edit that line: the instance would get another name and a second service.",
+    );
+    expect(h.io.stdout[2]).toStartWith("collie doctor — ");
   });
 
   test("--json carries instance and stateDir on the collie finding, and still starts with an array", async () => {
     const h = harness(null);
-    const deps: DoctorDeps = { ...h.deps, ctx: { ...h.deps.ctx, instance: "next", stateDir: "/home/pat/.local/state/collie-next" } };
+    const deps: DoctorDeps = { ...h.deps, ctx: { ...h.deps.ctx, instance: "collie-next", stateDir: "/home/pat/.local/state/collie-next" } };
     await cmdDoctor(deps, ["--json"]);
     expect(h.io.stdout[0]).toStartWith("[");
     // SAFETY: `--json` prints the findings array and nothing else (pinned in the contract suite above); the fields read are asserted below.
     const raw = JSON.parse(h.io.stdout.join("\n")) as (Finding & { instance?: string | null; stateDir?: string })[];
-    expect(raw[0]).toMatchObject({ check: "collie", instance: "next", stateDir: "/home/pat/.local/state/collie-next" });
+    expect(raw[0]).toMatchObject({ check: "collie", instance: "collie-next", stateDir: "/home/pat/.local/state/collie-next" });
   });
 
-  test("--json on the default instance says null", async () => {
+  test("--json on the default instance says `collie`", async () => {
     const { raw } = await findings(harness(null));
-    expect(raw[0]).toMatchObject({ check: "collie", instance: null, stateDir: STATE });
+    expect(raw[0]).toMatchObject({ check: "collie", instance: "collie", stateDir: STATE });
   });
 });
 
@@ -3472,5 +3190,207 @@ describe("the telemetry row (M86 spec 01)", () => {
     const { byCheck } = await findings(h);
     expect(byCheck.get("telemetry")?.detail).toContain("as this shell sees it");
     expect(byCheck.has("telemetry-switch")).toBe(false);
+  });
+});
+
+// ── link-* (M99 spec 09) ─────────────────────────────────────────────────────
+// One row per harness, read from the parts folder and its link records alone: no harness runs.
+
+describe("the link rows (M99 spec 09)", () => {
+  const made: string[] = [];
+  afterEach(() => {
+    for (const dir of made.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+  function lab(options: { readonly version?: string; readonly managed?: string } = {}) {
+    const root = mkdtempSync(join(tmpdir(), "collie-doctor-link-"));
+    made.push(root);
+    const home = join(root, "home");
+    const managed = join(root, "managed.json");
+    if (options.managed !== undefined) writeFileSync(managed, options.managed);
+    const ctx = context({ HOME: home }, { home });
+    const deps = { ctx, files: realFiles, managedSettings: managed, version: options.version };
+    /** Write a linked Claude part of `version`, as `collie harness link claude` leaves it. */
+    const linkClaude = (version: string): void => {
+      const dir = claudePartDir(ctx);
+      mkdirSync(join(dir, ".claude-plugin"), { recursive: true });
+      writeFileSync(join(dir, ".claude-plugin", "plugin.json"), JSON.stringify({ name: "collie", version }));
+      writeFileSync(join(dir, ".claude-plugin", "marketplace.json"), marketplaceText());
+      writeFileSync(linkRecordPath(ctx.env, home, "claude"), JSON.stringify({ harness: "claude", version, at: 1 }));
+    };
+    return { deps, linkClaude };
+  }
+  const row = (rows: readonly Finding[], check: string) => rows.find((f) => f.check === check);
+
+  test("not linked: ok, one row per harness", () => {
+    const rows = linkFindings(lab().deps, () => null);
+    expect(rows.map((f) => [f.check, f.status])).toEqual([
+      ["link-claude", "ok"],
+      ["link-pi", "ok"],
+      ["link-omp", "ok"],
+      ["link-opencode", "ok"],
+    ]);
+  });
+
+  test("linked with this build's part: ok, the version named", () => {
+    const r = lab({ version: "1.29.0" });
+    r.linkClaude("1.29.0");
+    expect(row(linkFindings(r.deps, () => "2.1.330"), "link-claude")).toMatchObject({ status: "ok", detail: "linked, plugin 1.29.0" });
+  });
+
+  test("a part older than the bridge: warn, with the verb that writes this build's", () => {
+    const r = lab({ version: "1.29.0" });
+    r.linkClaude("1.28.0");
+    expect(row(linkFindings(r.deps, () => null), "link-claude")).toMatchObject({ status: "warn", remedy: "`collie harness link claude` writes this build's plugin" });
+  });
+
+  test("blocked by policy: warn", () => {
+    const r = lab({ version: "1.29.0", managed: '{"allowManagedHooksOnly":true}' });
+    r.linkClaude("1.29.0");
+    const found = row(linkFindings(r.deps, () => null), "link-claude");
+    expect(found?.status).toBe("warn");
+    expect(found?.detail).toContain("blocked by policy");
+  });
+
+  test("link-folder: only once something is linked; it compares the bridge's folder with this shell's", () => {
+    const r = lab({ version: "1.29.0" });
+    expect(linkFindings(r.deps, () => null).map((f) => f.check)).not.toContain("link-folder");
+    r.linkClaude("1.29.0");
+    const ctx = r.deps.ctx;
+    // No bridge running: skipped.
+    expect(row(linkFindings(r.deps, () => null), "link-folder")?.status).toBe("skipped");
+    const target = join(hookTargetsDir(ctx.env, ctx.home), hookTargetFileName(ctx.stateDir));
+    mkdirSync(join(target, ".."), { recursive: true });
+    const record = (parts?: string) => JSON.stringify({ schemaVersion: 1, stateDir: ctx.stateDir, pid: 1, pidStartTime: null, bootedAt: 1, parts });
+    // An older bridge names no folder.
+    writeFileSync(target, record());
+    expect(row(linkFindings(r.deps, () => null), "link-folder")?.status).toBe("skipped");
+    writeFileSync(target, record(partsRoot(ctx.env, ctx.home)));
+    expect(row(linkFindings(r.deps, () => null), "link-folder")?.status).toBe("ok");
+    // A unit written before the folder moved: the bridge reads the default, this shell another.
+    writeFileSync(target, record("/elsewhere/collie/inside"));
+    const moved = row(linkFindings(r.deps, () => null), "link-folder");
+    expect(moved?.status).toBe("warn");
+    expect(moved?.detail).toContain("the bridge does not see the link");
+  });
+
+  test("a harness version not verified for the data path: warn", () => {
+    const r = lab({ version: "1.29.0" });
+    r.linkClaude("1.29.0");
+    const found = row(linkFindings(r.deps, () => "2.1.300"), "link-claude");
+    expect(found?.status).toBe("warn");
+    expect(found?.detail).toContain("Claude Code 2.1.300 is not verified for the data path");
+  });
+});
+
+describe("statusline-claude: does Claude Code state the context window (.adr/0115, amended 2026-11-13)", () => {
+  const posix = hostFor("linux");
+  const own = "bash /home/pat/.claude/statusline-command.sh";
+  const wrapped = `/opt/collie/bin/collie beacon statusline ${Buffer.from(own, "utf8").toString("base64url")} # collie-statusline v1`;
+  /** The row for a settings file's TEXT (null: no file). */
+  const rowFor = (text: string | null, platform: "linux" | "win32" = "linux", installed = true) => {
+    const files = fakeFiles(text === null ? {} : { [SETTINGS]: text });
+    return statusLineWrap({ ctx: context({}, {}), files, host: platform === "linux" ? posix : hostFor("win32") }, installed);
+  };
+  const row = (settings: JsonObject, platform: "linux" | "win32" = "linux", installed = true) => rowFor(JSON.stringify(settings), platform, installed);
+
+  test("a plain statusLine is a hint, with the install and its undo; never an error", () => {
+    const [finding] = row({ statusLine: { type: "command", command: own } });
+    expect(finding?.status).toBe("warn");
+    expect(finding?.detail).toContain("token count, not a percent");
+    expect(finding?.remedy).toContain("`collie hooks install claude`");
+    expect(finding?.remedy).toContain("--no-statusline");
+  });
+
+  test("a wrapped statusLine, none at all, and Windows are ok, and say what the phone shows", () => {
+    expect(row({ statusLine: { type: "command", command: wrapped } })[0]).toMatchObject({ status: "ok", remedy: null });
+    expect(row({})[0]?.detail).toContain("no statusLine configured, and Collie adds none");
+    expect(row({ statusLine: { type: "command", command: own } }, "win32")[0]).toMatchObject({ status: "ok" });
+    expect(row({ statusLine: { type: "command", command: own } }, "win32")[0]?.detail).toContain("token count");
+  });
+
+  test("no row without the hooks, and a file that does not parse is not this row's to judge", () => {
+    expect(row({ statusLine: { type: "command", command: own } }, "linux", false)).toEqual([]);
+    expect(rowFor("{ // a comment\n }")[0]?.status).toBe("ok");
+  });
+});
+
+// ── The local key's snapshot view (bridge/local-key.ts) prints what the full snapshot prints ─────
+
+describe("doctor over the local key's view of the snapshot", () => {
+  // Every field the phone gets, with text in the ones the view leaves out: a title, an ask, a held send.
+  const pane = (over: JsonObject): JsonObject => ({
+    paneId: "w1:p1",
+    workspaceId: "w1",
+    workspaceLabel: "collie",
+    workspaceNumber: 1,
+    tabId: "w1:t1",
+    agent: "claude",
+    status: "idle",
+    cwd: "/home/someone/private-project",
+    focused: false,
+    kind: "agent",
+    terminalTitle: "a title an agent wrote",
+    agentTitle: "Fixing the build",
+    subtitle: "leak.person@example.org",
+    asks: [{ id: "a1", question: "Shall I delete the production database now?" }],
+    held: [{ requestId: "r1", text: "push it to main" }],
+    ...over,
+  });
+  const FULL: JsonObject = {
+    bridge: "connected",
+    agents: [
+      pane({ paneId: "w1:p1", hasSession: true }),
+      pane({ paneId: "w1:p2", hasSession: false }),
+      pane({ paneId: "w2:p1", agent: "codex", hasSession: false }),
+      pane({ paneId: "w2:p2", agent: "pi", status: "working" }),
+    ],
+    shellPanes: [pane({ paneId: "w3:p1", agent: "shell", kind: "shell" })],
+    workspaces: [],
+    tabs: [],
+    sessions: [{ name: "default", isPrimary: true, reachable: true, agents: 4, working: 1, blocked: 0 }],
+    update: { restartNeeded: false, current: "1.5.2", latest: null },
+    ts: 1_800_000_000_000,
+  };
+
+  async function plain(body: JsonObject, args: string[] = []): Promise<string> {
+    const h = harness(null);
+    const base = h.deps.fetch;
+    h.deps = {
+      ...h.deps,
+      fetch: async (url, init) => {
+        if (url.endsWith("/api/snapshot")) return new Response(JSON.stringify(body), { status: 200 });
+        return await base(url, init);
+      },
+    };
+    await cmdDoctor(h.deps, args);
+    return h.io.stdout.join("\n");
+  }
+
+  // `collie update --check` (and the phone's preflight behind it) reads doctor's `--json` findings
+  // (`doctorCheck`, cli/update-check.ts), so the same findings from either body is the same preflight.
+  test("the --json findings the update preflight reads are the same", async () => {
+    const said = await plain(FULL, ["--json"]);
+    expect(said).toContain("agent-sessions");
+    expect(await plain(localSnapshotView(FULL), ["--json"])).toBe(said);
+  });
+
+  test("the history rows (agent-sessions, integration-*) print the same, line for line", async () => {
+    const said = await plain(FULL);
+    // The fixture reaches the rows that read panes: a journalled pane with no session is named.
+    expect(said).toContain("w1:p2 (claude)");
+    expect(await plain(localSnapshotView(FULL))).toBe(said);
+  });
+});
+
+describe("the shortcuts-file row (M108)", () => {
+  const FILE = `${CONFIG}/shortcuts.toml`;
+  const run = (files: SeededFiles) => findings(harness(LEAD, [hello()], { files: { ...healthyFiles(), ...files } }));
+
+  test("a broken file warns with the dropped lines, a clean or missing file says nothing", async () => {
+    const broken = await run({ [FILE]: '[keys]\nZoom = "z"\nnew_tab = "ctrl+alt+c"\nzen_mode = "prefix+"\n' });
+    expect(broken.byCheck.get("shortcuts-file")?.status).toBe("warn");
+    expect(broken.byCheck.get("shortcuts-file")?.detail).toContain('"Zoom"');
+    expect((await run({ [FILE]: '[keys]\nnew_tab = "ctrl+alt+c"\n' })).byCheck.has("shortcuts-file")).toBe(false);
+    expect((await run({})).byCheck.has("shortcuts-file")).toBe(false);
   });
 });

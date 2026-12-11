@@ -2,7 +2,8 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-11
-- **Shipped in:** pending (1.20.0, with the voice takeover)
+- **Amended in scope by:** [ADR 0192](./0192-speech-uses-no-other-vendors-login.md): the host's switch
+  in Settings is between Whistle and Off, and Whistle is what `collie stt setup` offers first.
 - **Amends in scope:** [ADR 0029](./0029-speech-to-text-is-a-provider-seam-collie-owns.md), whose
   *What would justify revisiting* names this case: "an on-device transcription path good enough on
   a phone". The provider seam, the lead-only rule and the hands-free rule all stand. Two things

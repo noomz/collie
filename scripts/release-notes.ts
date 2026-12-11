@@ -11,8 +11,9 @@
 // The shape it reads: a version's section groups its bullets under `### Added`, `### Changed`,
 // `### Fixed`, `### Packaging` and `### Docs`, and every bullet opens with a bold lead sentence
 // (`- **Lead sentence.** detail …`). The page lists the leads, one line per bullet, under the
-// group's name, and links the changelog for the detail. That is the whole reason the lead is
-// bold and short: it is the release page's own sentence, written once.
+// group's name, and links the changelog for the detail. The groups come in the order the section's
+// headings stand, so a patch may open with its fixes. That is the whole reason the lead is bold and
+// short: it is the release page's own sentence, written once.
 //
 // A lead keeps its credit. When the bullet's detail credits someone ("Thanks @x (#12).",
 // "Reported by @y (#34)."), the page line ends with that credit, so a reader sees who did what,
@@ -20,10 +21,10 @@
 // `creditsOf` for which @ counts. A bullet may wrap onto indented continuation lines; they are
 // folded into the bullet before the lead and the credits are read (see `foldBullets`).
 //
-// The order on the page is the reader's, not the file's. A phone arrives here from the in-app
-// update banner to copy one command, so the update block is FIRST and is never folded into a
-// `<details>` a thumb has to find. What changed comes second. Only the by-hand checksum recipe is
-// folded, because the reader who wants it goes looking for it.
+// The page carries no update commands (Altan, 2026-11-18): `docs/upgrading.md` keeps them, and the
+// in-app update banner shows its own. The page opens with what changed. An Edge build's page says
+// what it is first. Only the by-hand checksum recipe is folded, because the reader who wants it goes
+// looking for it.
 //
 // Exit 1, with the reason on stderr, when the section cannot be read that way: no heading for the
 // version, a bullet with no bold lead, a bullet sitting above any group heading, or a group
@@ -34,7 +35,8 @@ import { readFileSync } from "node:fs";
 
 import { isEdgeVersion, sectionVersion } from "./release-version.ts";
 
-/** The five group headings, in the order the release page prints them. */
+/** The five group headings the changelog may use. The release page prints the groups in the order a
+ *  section's own headings stand, not in this order (see `groupsOf`). */
 export const GROUPS = ["Added", "Changed", "Fixed", "Packaging", "Docs"] as const;
 
 export type GroupName = (typeof GROUPS)[number];
@@ -268,7 +270,11 @@ function groupsOf(lines: string[], where: string): Group[] {
 		current.credits.push(creditsOf(line));
 	}
 
-	groups.sort((a, b) => GROUPS.indexOf(a.name) - GROUPS.indexOf(b.name));
+	// THE SECTION'S OWN ORDER. A patch may open with its fixes: the page lists the groups as the
+	// headings stand. A group named twice keeps one block per heading, and the later block is pulled up
+	// beside the first one, so a repeat is never split by another group (the old fixed order did the same).
+	const firstSeen = (name: GroupName): number => groups.findIndex((group) => group.name === name);
+	groups.sort((a, b) => firstSeen(a.name) - firstSeen(b.name));
 	return groups;
 }
 
@@ -388,39 +394,18 @@ export function changelogAnchor(version: string, date: string): string {
 }
 
 /**
- * The update commands, open on the page and first on it. A phone reader arrives from the in-app
- * update banner (web/src/components/update-banner.tsx) to copy one command, so this may never sit
- * behind a `<details>` and may never sit below the change list.
+ * The line an Edge build's page opens with. A Stable page has none: it opens with what changed.
+ * The update commands are not on the page; `docs/upgrading.md` keeps them.
  */
-function updateBlock(edge: boolean): string[] {
-	// AN EDGE BUILD IS A PRE-RELEASE (M60 spec 01). A Stable install never takes it on its own, and
-	// the routine command below would not either, so the page says what it is instead of printing a
-	// command that lands somewhere else. Stable supersedes it: the release of the same version is
-	// newer than every Edge build of it.
-	if (edge) {
-		return [
-			"## Update",
-			"",
-			"**This is an Edge build**, a pre-release for volunteers. A Stable install does not take it,",
-			"and the Stable release of the same version supersedes it.",
-		];
-	}
+function editionNote(edge: boolean): string[] {
+	// AN EDGE BUILD IS A PRE-RELEASE (M60 spec 01). A Stable install never takes it on its own, so
+	// the page says what it is. Stable supersedes it: the release of the same version is newer than
+	// every Edge build of it.
+	if (!edge) return [];
 	return [
-		"## Update",
+		"**This is an Edge build**, a pre-release for volunteers. A Stable install does not take it,",
+		"and the Stable release of the same version supersedes it.",
 		"",
-		"**Already on 1.x?** One command, then the phone updates itself within a minute.",
-		"",
-		// Two spellings, because there are two kinds of install and neither command works on the
-		// other: a Herdr-managed checkout has plugin actions, a downloaded binary install has
-		// `collie` on PATH (M14/01 §8).
-		"```",
-		"collie update                                              # downloaded install (install.sh or a tarball below)",
-		"herdr plugin action invoke update --plugin herdr.collie    # Herdr plugin install",
-		"```",
-		"",
-		"Check with `collie version` or `herdr plugin action invoke version --plugin herdr.collie`.",
-		// The 0.x crossing no longer rides here: `docs/upgrading.md` keeps it ("Upgrading from 0.x
-		// to 1.0"), and a release page of the 1.x line does not repeat it.
 	];
 }
 
@@ -485,12 +470,11 @@ export function renderBody(
 	const heading = sectionVersion(version);
 	const anchor = changelogAnchor(heading, section.date);
 	// THE URGENT LINE STAYS AS IT WAS WRITTEN, AND IT GOES FIRST (ADR 0046). It is the one sentence a
-	// reader has to see before the update command, so it sits above the block a phone came here to
-	// copy from. One line, the author's own, with no wrapper around it.
+	// reader has to see before anything else. One line, the author's own, with no wrapper around it.
 	const urgent = parseUrgent(changelog, version);
 	const lines: string[] = [];
 	if (urgent) lines.push(`**Urgent.** ${urgent.reason}`, "");
-	lines.push(...updateBlock(isEdgeVersion(version)), "", "## What changed", "");
+	lines.push(...editionNote(isEdgeVersion(version)), "## What changed", "");
 
 	for (const group of section.groups) {
 		if (group.leads.length === 0) continue;

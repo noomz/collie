@@ -1,4 +1,4 @@
-import { legStillFailed } from "./crew-level";
+import { leadLevelsCrew, legStillFailed } from "./crew-level";
 import { asJsonBoolean, asJsonNumber, asJsonString, parseJsonObject } from "./json";
 import { t, tn } from "./i18n";
 import type {
@@ -38,9 +38,19 @@ export interface Dismissal {
 //   (c) bundle             this bundle is behind the bridge and the page may reload onto it
 //   (a) available          a newer release exists upstream
 //
-// The two download states stay here because they are about the PWA and not about a run: with no run
-// to be about, the sheet shows nothing and this row is the whole story (2026-09-12). The sheet shows
-// this device's download only as part of a run.
+// The two download states stay in this READING because they are about the PWA and not about a run,
+// and because the download still outranks everything below it: while it is on, nothing else in this
+// list is the band's to say (2026-09-12). The sheet shows this device's download only as part of a
+// run.
+//
+// ── BUT THE BAND NO LONGER DRAWS THEM (2026-11-06) ──────────────────────────
+// Altan asked for the header mark to carry a bundle being applied, every bead turning in the update
+// colour, and for the dashboard's update line to say what is happening. So `UpdateRibbon` posts
+// nothing for (i) and (c) ({@link carriedByMark}); `lib/bundle-apply.ts` is the fact the mark and
+// the dashboard read. The kinds and their precedence stay here unchanged, rather than leaving the
+// reading through a new input, for two reasons. The download still has to outrank (f) and (a): a
+// peer failure or an offer posted under a turning mark would be the band and the mark talking about
+// two updates at once. And every precedence case below stays pinned exactly as it was.
 //
 // ── THE BUNDLE AND COLLIE ARE TWO DIFFERENT UPDATES ──────────────────────────
 // `lib/self-update.ts` updates the BUNDLE; the update card updates COLLIE. The band renders both,
@@ -245,7 +255,7 @@ export function legsStillMoving(
 /**
  * How long a crew run runs before the band stops assuming the operator will simply wait (M20/04).
  *
- * On 2026-09-07 an operator watched "Updating 1 peer: minibuch" for twelve minutes with no elapsed
+ * On 2026-09-07 an operator watched "Updating 1 peer: workshop" for twelve minutes with no elapsed
  * time, no reassurance and nothing a tap could change, and did the only thing left: tapped again,
  * many times. Two minutes is longer than every healthy leg the drill has produced and short enough
  * that a stuck one is named while the operator is still looking.
@@ -319,7 +329,10 @@ export function readRun(input: {
     settledAt,
     moving,
     movingLegs,
-    failed: legs.find((leg) => legStillFailed(leg, input.crew ?? [], input.update?.current ?? "")) ?? null,
+    // A lead on a development build can hand nobody a turn, so no leg of its is a failure to act on.
+    failed: leadLevelsCrew(input.update?.build)
+      ? (legs.find((leg) => legStillFailed(leg, input.crew ?? [], input.update?.current ?? "")) ?? null)
+      : null,
     managed: legs.filter((leg) => leg.state === "package-managed"),
     elapsedMs,
     slow: elapsedMs !== null && elapsedMs >= CREW_PATIENCE_MS,
@@ -386,21 +399,15 @@ export function dismissTarget(view: RibbonView): Dismissal | null {
 }
 
 /**
- * The states put down in THIS DOCUMENT rather than on the bridge (2026-09-12).
+ * The states the HEADER MARK carries in place of the band (2026-11-06).
  *
- * `bundle-installing` is the only one, and it is not in {@link dismissTarget} on purpose: nothing
- * was declined. The install goes on in the background, the controller swap still reloads the page
- * when it lands, and a version posted to `dismissUpdate` would tell the machine the operator said
- * no to a release they are in fact downloading.
- *
- * It is closable at all because the download is the one band state that can wait forever. A worker
- * stuck in `installing` on a dead link is waited on with no timer and no forced reload — deliberate,
- * since the page must not reload before the new worker is in control — so the escape is the other
- * one: put the row down and keep using the app you already have. The close hides the row for this
- * document only, and a LATER worker raises it again.
+ * Both bundle states. The download and the reload are the app on this phone changing, which the mark
+ * now says by turning every bead in the update colour, and the dashboard's update line says in
+ * words. `UpdateRibbon` posts no row for either, so the band and the mark never say it twice. This
+ * replaced `dismissesLocally`: the download row's own close went with the row.
  */
-export function dismissesLocally(view: RibbonView): boolean {
-  return view.kind === "bundle-installing";
+export function carriedByMark(view: RibbonView): boolean {
+  return view.kind === "bundle-installing" || view.kind === "bundle";
 }
 
 /** The version a failed leg's close is keyed by: what the run was heading for when a record names it,
@@ -417,7 +424,7 @@ function targetOf(input: RibbonInput, to: string | null): string | null {
  * nothing read it: M28/01 moved the moving-peer states to the update screen and took the one line
  * that compared `dismissedCrewVersion` with them, while the failed-leg branch above it never had
  * one. So the ✕ posted, the bridge wrote `dismissedCrewVersion`, and the red row stayed. Seen on the
- * release lane on 2026-10-13, a 1.21.0 crew run that settled with minibuch unreachable.
+ * release lane on 2026-10-13, a 1.21.0 crew run that settled with workshop unreachable.
  *
  * A close covers ONE run. The version must match, and the run must have settled no later than the
  * close: a retry of the same version that settles afterwards is a new run, and its failure is a new

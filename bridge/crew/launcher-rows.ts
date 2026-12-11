@@ -18,6 +18,9 @@ import { forwardError, type LeadMerge } from "./forward.ts";
 // lead's home is asked as `~/...`, so the member reads it under ITS home: `/var/home/op/src` on the
 // lead is `/home/op/src` on a member whose home is `/home/op`. A member that predates 0127 answers no
 // `folders`, and the lead's rows then read as available, as the harness check alone says.
+//
+// Not built: a per-row `hosts` filter, a member switch to decline the lead's rows, and an "adopt to the
+// lead" action that moves a member's old row into the lead's list.
 
 /** The query key of one folder question on the forwarded read. */
 export const CWD_PARAM = "cwd";
@@ -321,9 +324,9 @@ export interface LeadWrite {
 
 /**
  * The lead's {@link LeadWrite} for a launch: the body with {@link withLeadRow} applied, and `leadRow`
- * set when that put a row on it. `rows` is read once per forward, the list a launch on the lead itself
- * would match. A body that is not a JSON object, or one with no `row` that names no lead row, goes on
- * untouched and unmarked.
+ * set when that put a row on it. `rows` is read at most once per forward when a command is named, the
+ * list a launch on the lead itself would match. A body that is not a JSON object, or one with no `row`
+ * that names no lead row, goes on untouched and unmarked.
  */
 export function leadRowCarry(rows: () => Promise<Launcher[]>, leadHome: string): LeadWrite {
   return {
@@ -337,12 +340,15 @@ export function leadRowCarry(rows: () => Promise<Launcher[]>, leadHome: string):
         return untouched;
       }
       if (!isObject(body)) return untouched;
-      const out = withLeadRow(body, await rows(), leadHome);
+      const command = typeof body.command === "string" ? body.command.trim() : "";
+      const leadRows = command === "" ? [] : await rows().catch(() => []);
+      const out = withLeadRow(body, leadRows, leadHome);
       if (body[ROW_FIELD] === undefined && out[ROW_FIELD] === undefined) return untouched;
       const headers = new Headers(req.headers);
       headers.delete("content-length");
       return {
-        request: new Request(req.url, { method: req.method, headers, body: JSON.stringify(out) }),
+        // The phone's signal stays on the rebuilt request, so a phone that goes away aborts the dial.
+        request: new Request(req.url, { method: req.method, headers, body: JSON.stringify(out), signal: req.signal }),
         leadRow: out[ROW_FIELD] !== undefined,
       };
     },

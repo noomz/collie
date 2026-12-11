@@ -11,6 +11,8 @@ import { trailingTaskChecklistStart } from "../web/src/lib/task-checklist.ts";
 // anchors. It feeds a SHADOW observation only (composerBelowShadow); it never refuses a tap.
 import { findInputFrame, plainRows } from "../web/src/lib/surface/frame.ts";
 import { loadProfiles } from "../web/src/lib/surface/profile.ts";
+// The rows a list binding leaves out are checked by the one countdown matcher the phone cut them with.
+import { holdsOnlyCountdown } from "../web/src/lib/harness/claude/countdown.ts";
 
 /**
  * Normalize a rendered prompt region for comparison across terminal redraws.
@@ -223,6 +225,56 @@ export function verifyPromptBinding(
     }
   }
   return { ok: true, styled: "checked" };
+}
+
+/** The most parts one list binding may hold. */
+export const MAX_PROMPT_PARTS = 4;
+/**
+ * How many rows may sit between two parts of a list binding, at most. A part boundary leaves out the
+ * rows the phone saw redraw by themselves (a countdown sentence, which rewraps to one to three rows as
+ * its clock changes width), and nothing else: at least one row, never more than this. What those rows
+ * hold is checked too ({@link verifyPromptParts}).
+ */
+export const MAX_PART_GAP_ROWS = 4;
+
+/**
+ * The binding check for an `expected_prompt` given as ORDERED LITERAL PARTS: every part is on the
+ * read, in order, the last one where a single region would be (its last match, ending inside the last
+ * `tailLines` rows, a trailing task checklist and a named footer run handled as `verifyExpectedPrompt`
+ * does), and each earlier part ends 1 to {@link MAX_PART_GAP_ROWS} rows above the start of the part
+ * after it. Normalized rows, as the single check counts them.
+ *
+ * The parts come from the phone, and the bridge is the gate: the rows between two parts must be one
+ * self-answer countdown sentence and nothing else (`holdsOnlyCountdown`, the matcher the phone cut
+ * them with). A gap that holds anything else, a command row or a sentence with other words beside it,
+ * is refused as a changed prompt (`not_found`), so a forged list cannot leave a row of the dialog
+ * unchecked.
+ */
+export function verifyPromptParts(
+  freshText: string,
+  parts: readonly string[],
+  tailLines = DEFAULT_PROMPT_TAIL_LINES,
+): PromptBindingResult {
+  if (parts.length < 2 || parts.length > MAX_PROMPT_PARTS) return { ok: false, reason: "empty" };
+  const expected = parts.map(normalizePromptRegion);
+  if (expected.some((lines) => lines.length === 0)) return { ok: false, reason: "empty" };
+  const freshLines = normalizePromptRegion(freshText);
+  const last = matchText(freshText, freshLines, parts.at(-1)!, tailLines);
+  if (!last.ok) return { ok: false, reason: last.reason };
+  let nextStart = last.start;
+  for (let k = expected.length - 2; k >= 0; k--) {
+    const lines = expected[k]!;
+    let found = -1;
+    for (let gap = 1; gap <= MAX_PART_GAP_ROWS && found < 0; gap++) {
+      const start = nextStart - gap - lines.length;
+      if (start < 0) break;
+      if (!lines.every((line, offset) => freshLines[start + offset] === line)) continue;
+      if (holdsOnlyCountdown(freshLines.slice(start + lines.length, nextStart))) found = start;
+    }
+    if (found < 0) return { ok: false, reason: "not_found" };
+    nextStart = found;
+  }
+  return { ok: true };
 }
 
 /** The refusal a shadow observation WOULD give. It is recorded in the audit line, never returned as a

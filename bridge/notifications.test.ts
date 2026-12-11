@@ -1,15 +1,21 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
+import { ActivityLedger } from "./activity.ts";
 import {
   NotificationCoordinator,
   makeNotifySink,
   paneClears,
   paneTag,
+  pushName,
   type HerdSummary,
   type NotifyClock,
   type NotifySink,
 } from "./notifications.ts";
-import { paneTopic, topicIsSendable, type PushMessage } from "./push.ts";
+import { loadConfig } from "./config.ts";
+import { paneTopic, Push, topicIsSendable, type PushMessage } from "./push.ts";
 import type { AgentStatus, AgentView } from "./types.ts";
 
 // The coordinator decides whether/when a blocked/done transition becomes a push, and collapses the
@@ -333,6 +339,65 @@ describe("an ask's push words (durable/ask-push.ts)", () => {
   });
 });
 
+describe("what a blocked pane waits on, in the agent's words (push_words, ADR 0186)", () => {
+  function setupWords(words: Record<string, { title?: string; line?: string }>) {
+    const clock = new FakeClock();
+    const sink = new RecordingSink();
+    const asked: string[] = [];
+    const coord = new NotificationCoordinator(clock, sink, 30_000, (s) => s === "blocked" || s === "done", () => false, (paneId) => {
+      asked.push(paneId);
+      return words[paneId];
+    });
+    return { clock, sink, coord, asked };
+  }
+  const named = (paneId: string, status: AgentStatus) => agentNamed(paneId, "claude", status, { paneLabel: "api" });
+
+  test("the words follow the pane's push name and carry no code; the line is the body", () => {
+    const { clock, sink, coord } = setupWords({ p1: { title: "Run the database migrations", line: "bun run db:migrate" } });
+    coord.onTransition(named("p1", "blocked"), "working", "blocked");
+    clock.fireAll();
+    expect(sink.last).toMatchObject({ title: "api: Run the database migrations", body: "bun run db:migrate" });
+    expect(sink.last?.titleCode).toBeUndefined();
+  });
+
+  test("they are asked for when the alert fires, after the debounce, not when the pane turns blocked", () => {
+    const { clock, coord, asked } = setupWords({});
+    coord.onTransition(named("p1", "blocked"), "working", "blocked");
+    expect(asked).toEqual([]);
+    clock.fireAll();
+    expect(asked).toEqual(["p1"]);
+  });
+
+  test("a title alone keeps the place as the body; no words keep the generic push", () => {
+    const { clock, sink, coord } = setupWords({ p1: { title: "Which branch should I deploy?" } });
+    coord.onTransition(named("p1", "blocked"), "working", "blocked");
+    clock.fireAll();
+    expect(sink.last).toMatchObject({ title: "api: Which branch should I deploy?", body: "demo" });
+    const other = setupWords({});
+    other.coord.onTransition(named("p2", "blocked"), "working", "blocked");
+    other.clock.fireAll();
+    expect(other.sink.last).toMatchObject({ title: "claude needs you", titleCode: "agent.blocked", body: "demo" });
+  });
+
+  test("a finished pane, an ask and a digest are not asked and do not change", () => {
+    const { clock, sink, coord, asked } = setupWords({ p1: { title: "ignored" }, p2: { title: "ignored" } });
+    coord.onTransition(named("p1", "working"), "working", "done");
+    clock.fireAll();
+    expect(sink.last?.title).toBe("claude is done");
+    coord.onTransition(agentNamed("p2", "durable", "blocked", { paneLabel: "Triage" }), "working", "blocked", "ask");
+    clock.fireAll();
+    expect(asked).toEqual([]);
+    expect(sink.last?.titleCode).toBe("herd.mixed");
+  });
+
+  test("control and direction characters are stripped from the words", () => {
+    const { clock, sink, coord } = setupWords({ p1: { title: "Run‮ it\u0007", line: "a\u0000b" } });
+    coord.onTransition(named("p1", "blocked"), "working", "blocked");
+    clock.fireAll();
+    expect(sink.last).toMatchObject({ title: "api: Run it", body: "ab" });
+  });
+});
+
 describe("NotificationCoordinator — multi-agent digest labels (#215)", () => {
   test("several panes of the SAME agent kind are told apart by their pane label", () => {
     const { clock, sink, coord } = setup();
@@ -502,6 +567,17 @@ describe("NotificationCoordinator — a finished pane you opened", () => {
     expect(sink.last).toMatchObject({ paneId: "p1", renotify: false, badge: 1 });
   });
 
+  test("retracts the alert of a pane that stopped on an error, as for a finished one, and still pushes it first (PR 787)", () => {
+    const { clock, sink, coord } = setup();
+    coord.onTransition(agentNamed("p1", "claude", "blocked", { blockedBy: "error" }), "working", "blocked");
+    clock.fireAll();
+    expect(sink.last).toMatchObject({ paneId: "p1", title: "claude needs you", renotify: true, badge: 1 });
+    coord.retractSeen([{ paneId: "p1", lastActiveAt: 20, lastSeenAt: 10 }]);
+    expect(sink.last).toMatchObject({ paneId: "p1" });
+    coord.retractSeen([{ paneId: "p1", lastActiveAt: 10, lastSeenAt: 20 }]);
+    expect(sink.events.at(-1)).toEqual({ kind: "clear" });
+  });
+
   test("clears the herd when it was the last alert, and cancels one still in its window", () => {
     const { clock, sink, coord } = setup();
     coord.onTransition(agent("p1", "done"), "working", "done");
@@ -577,6 +653,26 @@ describe("NotificationCoordinator — type preferences", () => {
     expect(sink.events).toEqual([]); // still debouncing
     clock.fireAll();
     expect(sink.last?.title).toBe("claude is done");
+  });
+
+  test("a child the multiplexer recorded (quietWhenDone) pushes no done, retracts a prior blocked, and still pushes blocked (ADR 0204)", () => {
+    const { clock, sink, coord } = setup({ blocked: true, done: true });
+    const childDone = { ...agent("t2", "done"), quietWhenDone: true as const };
+    const childIdle = { ...agent("t2", "idle"), quietWhenDone: true as const };
+    const childBlocked = { ...agent("t2", "blocked"), quietWhenDone: true as const };
+
+    coord.onTransition(childDone, "working", "done");
+    coord.onTransition(childIdle, "working", "idle");
+    clock.fireAll();
+    expect(sink.events).toEqual([]);
+
+    coord.onTransition(childBlocked, "working", "blocked");
+    clock.fireAll();
+    expect(sink.last?.title).toBe("claude needs you");
+
+    coord.onTransition(childDone, "blocked", "done");
+    clock.fireAll();
+    expect(sink.events.at(-1)).toEqual({ kind: "clear" });
   });
 
   test("with blocked disabled, a blocked transition doesn't push", () => {
@@ -896,5 +992,169 @@ describe("NotificationCoordinator — Bidi and C0/C1 control character stripping
     clock.fireAll();
     expect(sink.last?.title).toBe("Triage: Run exe.sh");
     expect(sink.last?.body).toBe("Line one");
+  });
+});
+
+// ── The ten-session case, through the real Push (1.27.1) ─────────────────────────────────────────
+// "One notification per agent" made each agent its own render and its own clear. With ten sessions
+// those clears are what spent Chrome's silent-push budget. Each session's coordinator still retracts
+// its own pane; the device gets them as one push.
+describe("one notification per agent — ten sessions retracting at once", () => {
+  test("ten coordinators clearing in one tick reach each device as ONE clear naming all ten slots", async () => {
+    const sent: { endpoint: string; body: { type?: string; tags?: string[] } }[] = [];
+    const push = new Push({ ...loadConfig(), stateDir: "/nonexistent" }, (s, payload) => {
+      sent.push({ endpoint: s.endpoint, body: JSON.parse(payload) });
+      return Promise.resolve();
+    });
+    push["_enabled"] = true;
+    for (const endpoint of ["phone", "laptop"]) push["subs"].set(endpoint, { endpoint, keys: { p256dh: "p", auth: "a" } });
+    const coords = Array.from({ length: 10 }, (_, i) => {
+      const clock = new FakeClock();
+      const sink = makeNotifySink(push, { isMuted: () => false }, `collie:herd:s${i}`, { session: `s${i}` });
+      const coord = new NotificationCoordinator(clock, sink, 0, (s) => s === "blocked", () => true);
+      coord.onTransition(agent("p1", "blocked"), "working", "blocked");
+      clock.fireAll();
+      return coord;
+    });
+    await Bun.sleep(0);
+    expect(sent.filter((x) => x.body.type === undefined)).toHaveLength(20);
+    sent.length = 0;
+    for (const coord of coords) coord.onTransition(agent("p1", "working"), "blocked", "working");
+    await Bun.sleep(0);
+    expect(sent).toHaveLength(2);
+    for (const { body } of sent) {
+      expect(body.type).toBe("clear");
+      expect(body.tags).toEqual(Array.from({ length: 10 }, (_, i) => paneTag(`collie:herd:s${i}`, "p1")));
+    }
+  });
+});
+
+// ── Clear all (`POST /api/notifications/clear`) ───────────────────────────────────────────────────
+// One tap is what opening every pane does: every pane seen, every finished alert retracted the way any
+// retraction goes, a blocked alert kept. The route that composes it is in notifications-clear-route.test.ts.
+describe("clear all — the coordinator's half", () => {
+  test("retracts every finished alert, shown or still debouncing, and keeps the blocked one", () => {
+    const { clock, sink, coord } = setup();
+    coord.onTransition(agent("p1", "blocked"), "working", "blocked");
+    coord.onTransition(agent("p2", "done"), "working", "done");
+    clock.fireAll();
+    coord.onTransition(agent("p3", "done"), "working", "done"); // still in its window
+    coord.onTransition(agent("p4", "blocked"), "working", "blocked"); // still in its window
+    expect(clock.armed).toBe(2);
+    coord.retractFinished();
+    // The finished one in its window never fires; the blocked one in its window still does.
+    expect(clock.armed).toBe(1);
+    expect(sink.last).toMatchObject({ paneId: "p1", renotify: false, badge: 1 });
+    expect(coord.outstandingPaneIds()).toEqual(["p1"]);
+    clock.fireAll();
+    expect(coord.outstandingPaneIds()).toEqual(["p1", "p4"]);
+  });
+
+  test("a blocked alert whose pane finished inside the debounce goes with the pending finish", () => {
+    const { clock, sink, coord } = setup();
+    coord.onTransition(agent("p1", "blocked"), "working", "blocked");
+    clock.fireAll();
+    // Answered and finished, but the done alert is still in its window: the pane's latest status is done.
+    coord.onTransition(agent("p1", "done"), "blocked", "done");
+    expect(clock.armed).toBe(1);
+    coord.retractFinished();
+    expect(clock.armed).toBe(0);
+    expect(coord.outstandingPaneIds()).toEqual([]);
+    expect(sink.events.at(-1)).toEqual({ kind: "clear" });
+  });
+
+  test("a finished pane that is blocked again inside the debounce keeps its blocked timer", () => {
+    const { clock, sink, coord } = setup();
+    coord.onTransition(agent("p1", "done"), "working", "done");
+    clock.fireAll();
+    coord.onTransition(agent("p1", "blocked"), "done", "blocked");
+    coord.retractFinished();
+    expect(clock.armed).toBe(1);
+    clock.fireAll();
+    expect(sink.last).toMatchObject({ paneId: "p1", renotify: true });
+    expect(coord.outstandingPaneIds()).toEqual(["p1"]);
+  });
+
+  test("closes the summary when only finished alerts were out, and does nothing when none were", () => {
+    const { clock, sink, coord } = setup();
+    coord.retractFinished();
+    expect(sink.events).toEqual([]);
+    coord.onTransition(agent("p1", "done"), "working", "done");
+    clock.fireAll();
+    coord.retractFinished();
+    expect(sink.events.at(-1)).toEqual({ kind: "clear" });
+  });
+
+  test("one notification per agent: closes each finished pane's own and leaves the blocked pane's", () => {
+    const { clock, sink, coord } = setup({ blocked: true, done: true, individual: true });
+    coord.onTransition(agent("p1", "blocked"), "working", "blocked");
+    coord.onTransition(agent("p2", "done"), "working", "done");
+    coord.onTransition(agent("p3", "done"), "working", "done");
+    clock.fireAll();
+    const before = sink.events.length;
+    coord.retractFinished();
+    expect(sink.events.slice(before)).toEqual([
+      { kind: "clearPane", paneId: "p2" },
+      { kind: "clearPane", paneId: "p3" },
+    ]);
+    expect(coord.outstandingPaneIds()).toEqual(["p1"]);
+  });
+});
+
+describe("clear all — the seen ledger", () => {
+  test("marks every pane of the session seen, leaves when each last moved, and survives a reload", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "collie-clear-seen-"));
+    let now = 100;
+    const activity = new ActivityLedger({ stateDir: dir }, () => now);
+    try {
+      activity.ensure("default", "w1:p1");
+      activity.ensure("default", "w1:p2");
+      activity.ensure("work", "w2:p1");
+      now = 200;
+      activity.noteActive("default", "w1:p2");
+      now = 300;
+      expect(activity.noteAllSeen("default")).toEqual(["w1:p1", "w1:p2"]);
+      expect(activity.get("default", "w1:p1")).toEqual({ activeAt: 100, seenAt: 300 });
+      expect(activity.get("default", "w1:p2")).toEqual({ activeAt: 200, seenAt: 300 });
+      // Another session is its own key, stamped only when its own target is.
+      expect(activity.get("work", "w2:p1")).toEqual({ activeAt: 100, seenAt: 100 });
+      // A session with no panes is not created.
+      expect(activity.noteAllSeen("gone")).toEqual([]);
+      expect(activity.snapshot()).not.toHaveProperty("gone");
+
+      // The stamps are written like any other seen (ADR 0003), so a restart keeps the dots cleared.
+      await activity.flush();
+      const reloaded = new ActivityLedger({ stateDir: dir }, () => now);
+      await reloaded.load();
+      expect(reloaded.get("default", "w1:p2")).toEqual({ activeAt: 200, seenAt: 300 });
+      expect(reloaded.get("work", "w2:p1")).toEqual({ activeAt: 100, seenAt: 100 });
+      reloaded.stop();
+    } finally {
+      activity.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("pushName — the given name, never the terminal title", () => {
+  const base = { agent: "claude", kind: "agent" as const };
+
+  test("names a pane by the agent's own session title when nobody set a name (2026-11-13)", () => {
+    expect(pushName({ ...base, agentTitle: "Lodge Silverblue to NixOS migration", terminalTitle: "Reviewing the diff" })).toBe(
+      "Lodge Silverblue to NixOS migration",
+    );
+  });
+
+  test("keeps the order of the one name rule: Collie rename, person's name, tab, agent's title", () => {
+    const all = { ...base, paneLabel: "release", sessionName: "migrate", agentTitle: "Auto title", soleTabName: "work" };
+    expect(pushName(all)).toBe("release");
+    expect(pushName({ ...all, paneLabel: undefined })).toBe("migrate");
+    expect(pushName({ ...all, paneLabel: undefined, sessionName: undefined })).toBe("work");
+    expect(pushName({ ...all, paneLabel: undefined, sessionName: undefined, soleTabName: undefined })).toBe("Auto title");
+  });
+
+  test("never falls back to the terminal title, and strips control and bidi characters", () => {
+    expect(pushName({ ...base, terminalTitle: "cat ~/.ssh/id_ed25519" })).toBe("claude");
+    expect(pushName({ ...base, agentTitle: "‮evil‬ title" })).toBe("evil title");
   });
 });

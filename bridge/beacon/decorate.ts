@@ -231,6 +231,8 @@ function declarationFor(
     // appearing is noticed. That is still the wrapped adapter's census, and claiming otherwise here
     // would be the decorator declaring a promise it makes nothing keep.
     topologyLatency: adapter.capabilities.topologyLatency,
+    // Carried through: a beacon changes what a pane IS, never which signals its multiplexer reports.
+    paneSignals: adapter.capabilities.paneSignals,
   });
 }
 
@@ -372,6 +374,7 @@ export function withAgentBeacons(
     closePane: (paneId) => adapter.closePane(paneId),
     setFocus: (paneId) => adapter.setFocus(paneId),
     createTab: (request) => adapter.createTab(request),
+    splitPane: (request) => adapter.splitPane(request),
     renameTab: (tabId, label) => adapter.renameTab(tabId, label),
     closeTab: (tabId) => adapter.closeTab(tabId),
     createSpace: (request) => adapter.createSpace(request),

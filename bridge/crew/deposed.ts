@@ -234,7 +234,7 @@ export const STANDBY_HEALTH_PATH = "/standby/health";
  * Failing the health check is what makes the un-torn-down door harmless in the meantime, and the page
  * names the command.
  */
-export function deposedPage(state: DeposedState, outcome: DeposedOutcome, instance: string | null): string {
+export function deposedPage(state: DeposedState, outcome: DeposedOutcome, instance: string): string {
   const crew = state.crewName === null ? "this crew" : `"${state.crewName}"`;
   const lead = state.leadMemberId === null ? "another machine" : `"${state.leadMemberId}"`;
   const when = new Date(state.at).toISOString();
@@ -261,7 +261,7 @@ export function deposedPage(state: DeposedState, outcome: DeposedOutcome, instan
 export function deposedOutcomeLines(
   state: DeposedState,
   outcome: DeposedOutcome,
-  instance: string | null,
+  instance: string,
 ): string[] {
   if (outcome === "healed") {
     return [
@@ -299,7 +299,7 @@ export function deposedAnswer(
   state: DeposedState,
   outcome: DeposedOutcome,
   url: URL,
-  instance: string | null,
+  instance: string,
 ): Response {
   if (url.pathname === STANDBY_HEALTH_PATH) {
     return new Response(JSON.stringify({ state: "deposed", outcome }), {
@@ -311,4 +311,14 @@ export function deposedAnswer(
     status: 200,
     headers: { "content-type": "text/plain; charset=utf-8" },
   });
+}
+
+/**
+ * Whether this machine's Hill is no longer the crew's (CREW_PROTOCOL §25): it is deposed, or its trust
+ * store names a lead. The second covers the old lead after `approve-promote`, whose store says peer
+ * while the process still runs as the lead it booted as, and any machine that boots as a peer with
+ * open Decisions left on disk. Its Hill takes no post and no answer; they belong to the lead.
+ */
+export function hillMovedAway(deposed: DeposedState | null, held: TrustStoreData | null): boolean {
+  return deposed !== null || (held !== null && held.lead !== null);
 }

@@ -1,6 +1,6 @@
 import { type Host } from "../bridge/host.ts";
 import { answersThisBuild } from "../bridge/version.ts";
-import { HEALTH_TIMEOUT_ENV } from "../bridge/update.ts";
+import { HEALTH_TIMEOUT_ENV, mirrorValue, runnerSetenvArgs } from "../bridge/update.ts";
 import {
   inFlight,
   LOCK_MAX_HOLD_MS,
@@ -244,6 +244,30 @@ export function readLock(files: Files, stateDir: string): UpdateLock | null {
   return parseUpdateLock(files.read(updateLockPath(stateDir)));
 }
 
+/**
+ * The `_apply-update` child's mark on this instance's update lock (`UpdateLock.child`): its own pid
+ * beside its parent's, with `at` refreshed. Only over the parent's own entry, and by write-to-temp and
+ * rename as `beatInstallLock` does, so a reader never sees half a file and a take between the two
+ * reads keeps its own entry.
+ */
+export function markLockChild(files: Files, stateDir: string, a: { readonly parent: number; readonly child: number; readonly now: number }): void {
+  const file = updateLockPath(stateDir);
+  const text = files.read(file);
+  const held = parseUpdateLock(text);
+  if (held === null || held.pid !== a.parent || a.parent === a.child) return;
+  const temp = `${file}.${String(a.child)}.child`;
+  try {
+    files.write(temp, `${JSON.stringify({ pid: held.pid, at: a.now, child: a.child })}\n`, RUN_FILE_MODE);
+    if (files.read(file) !== text) {
+      files.remove(temp);
+      return;
+    }
+    files.rename(temp, file);
+  } catch {
+    /* a mark that cannot be written leaves the parent's entry; the lock then reads as before */
+  }
+}
+
 /** Take the lock for `pid`. The caller has already asked {@link lockVerdict} whether it may. */
 export function takeLock(files: Files, stateDir: string, pid: number, now: number): void {
   files.mkdirp(stateDir, 0o700);
@@ -262,7 +286,7 @@ export { HEALTH_TIMEOUT_ENV };
 /**
  * 30 s, which is a MEASURED bound and not a law: it has to clear a cold start on the slowest lane
  * actually in use, and a timeout tuned on fast hardware turns a healthy slow machine into a spurious
- * rollback. The slowest lane measured so far (minibuch, the tmux mux) takes **190 ms** from unit stop
+ * rollback. The slowest lane measured so far (workshop, the tmux mux) takes **190 ms** from unit stop
  * to listening, so 30 s is two orders of magnitude of headroom and stays the default.
  * `COLLIE_UPDATE_HEALTH_TIMEOUT_MS` is how a machine slower than that says so.
  */
@@ -389,7 +413,7 @@ function settledOutcome(run: UpdateRun): RunOutcome {
 // `http://127.0.0.1:<port>/api/health` is right for most installs and WRONG for two real ones, both
 // measured on live machines rather than imagined:
 //
-//   1. A wide bind. `COLLIE_HOST=100.64.0.8` with `COLLIE_ALLOW_NON_LOOPBACK_BIND=1` is a listener
+//   1. A wide bind. `COLLIE_HOST=100.64.10.8` with `COLLIE_ALLOW_NON_LOOPBACK_BIND=1` is a listener
 //      that is not on loopback at all, so the loopback URL connects to nothing.
 //   2. A PEER. A collie that pins a lead serves its main port behind mutual TLS
 //      (`peerListenerTls`, ADR 0013/§8.1), so a plain-HTTP GET there gets an empty reply — BoringSSL
@@ -715,6 +739,11 @@ export interface LaunchPlan {
  * **Linux without `systemd-run` falls back to the same double fork**, and the record says so — an
  * unsupervised host is a real deployment (`cli/lifecycle.ts`'s `unsupervised` tier), not a
  * misconfiguration to refuse.
+ *
+ * **The transient unit does not inherit the caller's environment** (#754): it starts with the user
+ * manager's, which has no `COLLIE_INSTANCE`, so a runner started for `collie-core` updated and
+ * restarted `collie.service` instead. The systemd-run tier therefore names the instance with the same
+ * `--setenv=` arguments the API runner passes ({@link runnerSetenvArgs}).
  */
 export function launchPlan(a: {
   readonly host: Host;
@@ -724,6 +753,13 @@ export function launchPlan(a: {
   readonly stamp: string;
   readonly hasSystemdRun: boolean;
   readonly hasSetsid: boolean;
+  /** The environment the caller runs under, `.env` and config layer applied (`CliContext.env`). */
+  readonly env: Environment;
+  /**
+   * The config folder the caller resolved (`CliContext.configDir`). A shell resolves it by convention,
+   * so `env` does not hold it; the runner gets it as `HERDR_PLUGIN_CONFIG_DIR` ({@link runnerSetenvArgs}).
+   */
+  readonly configDir: string | null;
 }): LaunchPlan {
   if (a.host.platform === "linux" && a.hasSystemdRun) {
     return {
@@ -734,6 +770,7 @@ export function launchPlan(a: {
         "--collect",
         "--unit",
         `${a.unit}-update-${a.stamp}`,
+        ...runnerSetenvArgs({ env: a.env, configDir: a.configDir, mirror: mirrorValue(a.env) }),
         a.binary,
         ...a.args,
       ],
@@ -741,6 +778,8 @@ export function launchPlan(a: {
       confirms: "manager",
     };
   }
+  // The two tiers below need no `--setenv`: their child is spawned directly, and the spawn hands it
+  // the runner's environment (`runnerEnv` in `cli/update.ts`), `COLLIE_INSTANCE` and the folder included.
   if (a.hasSetsid) {
     return {
       kind: "setsid",

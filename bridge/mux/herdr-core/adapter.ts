@@ -32,6 +32,7 @@
 
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
+import { isQuestionPane } from "../../types.ts";
 import { declareCapabilities } from "../capabilities.ts";
 import type { ForegroundProcess } from "../../journal/types.ts";
 import { EXTENDED_ONLY_CHORDS } from "../keys.ts";
@@ -56,10 +57,11 @@ import {
   type MuxSnapshot,
   type MuxSpaceRequest,
   type MuxSubscription,
+  type MuxSplitRequest,
   type MuxTabRequest,
   type MuxWatchOptions,
 } from "../types.ts";
-import { DEFAULT_HC_TIMEOUT_MS, defaultHcSocket, HC_GENERATION, HcClient, HcError, HcTimeout, type HcRpc, type WireForeground, type WireLayout, type WireRead, type WireTerminal } from "./client.ts";
+import { DEFAULT_HC_TIMEOUT_MS, defaultHcSocket, HC_GENERATION, HcClient, HcError, HcNoReply, HcTimeout, type HcRpc, type WireForeground, type WireLayout, type WireRead, type WireTerminal } from "./client.ts";
 import { routeEvent } from "./events.ts";
 import { herdrCoreMachineCandidates } from "./machine-list.ts";
 import { herdrCoreBeaconMatcher } from "./markers.ts";
@@ -94,7 +96,7 @@ const HERDR_CORE_CAPABILITIES = declareCapabilities({
     agentDetection:
       "herdr-core names the agent in a terminal from the agent's own status report. A program that sends no report is named from the process in the foreground, through the same table (omp sends none), and then has no status. A shell, or a process Collie has no harness for, reads as a shell.",
     agentSessionRef:
-      "herdr-core keeps an agent's status but not its conversation id. The agent's own hook supplies it: install the hooks with `collie hooks install claude`. A `<harness>.session_file` terminal label is read as a discovery hint (ADR 0024), not reported as a ref.",
+      "herdr-core keeps an agent's status but not its conversation id. The agent's own hook supplies it: install the hooks with `collie hooks install claude`, and for Codex `collie hooks install codex --native`. A `<harness>.session_file` terminal label is read as a discovery hint (ADR 0024), not reported as a ref.",
     sendKeys:
       "herdr-core presses keys by name. A Super or Command chord, Ctrl+Enter, and a modified key it has no name for (such as Ctrl+$) are refused.",
     renamePane: "herdr-core has no command that renames a terminal.",
@@ -124,6 +126,16 @@ const GONE_KINDS: ReadonlySet<string> = new Set(["not_found", "finished", "machi
 function refusalFor<T>(err: T): MuxRefusalOutcome {
   if (err instanceof HcError) return GONE_KINDS.has(err.kind) ? muxGone(err.message) : muxRefused(err.message);
   return muxUnreachable(err instanceof Error ? err.message : String(err));
+}
+
+/**
+ * The refusal for a failure of a CREATE call. A `runShell` the core did not answer in time, or whose
+ * connection closed after it carried the request, may still have started the shell, so it is
+ * `unconfirmed` and not `unreachable`: the route looks in the snapshot before it says anything
+ * (bridge/create-confirm.ts).
+ */
+function createRefusal<T>(err: T): MuxRefusalOutcome {
+  return err instanceof HcTimeout || err instanceof HcNoReply ? muxUnconfirmed(err.message) : refusalFor(err);
 }
 
 /** A pane id this adapter may address: a local terminal. Another machine's is `gone` here. */
@@ -222,7 +234,10 @@ export class HerdrCoreMux implements MuxAdapter {
 
   /** Per pane, the history read the core still runs, until it settles; Collie's budget does not end it. */
   private readonly historyPending = new Map<string, Promise<WireRead>>();
-  /** Panes whose program reported `blocked` in the last snapshot: a dialog is up. */
+  /**
+   * Panes whose program reported `blocked` in the last snapshot: a dialog is up. Not a pane that stopped
+   * on an error (`blockedBy: "error"`): no dialog is open there, so Load older reads its history.
+   */
   private readonly blockedPanes = new Set<string>();
   private readonly historyBudgetMs: number;
   private readonly log: (line: string) => void;
@@ -357,7 +372,10 @@ export class HerdrCoreMux implements MuxAdapter {
    *
    * At most one history read per pane runs on the core. While the program reports `blocked` or the
    * bridge's hint does (`hintBlocked`), none starts and the screen answers with
-   * {@link OLDER_NOTE_BLOCKED}. While one runs, a second `older` read waits for that one within the
+   * {@link OLDER_NOTE_BLOCKED}. A pane that stopped on an error is neither (`noteHistoryState`,
+   * server.ts `paneReadHint`), so its history is read. On a full-screen program the core may answer
+   * that read with the screen alone and `complete: false`; that answer carries no note, because
+   * neither note is true for it. While one runs, a second `older` read waits for that one within the
    * budget. Past the budget the screen answers with {@link OLDER_NOTE_READING}.
    */
   private async olderRows(paneId: string, lines: number, hintBlocked: boolean): Promise<{ read: WireRead; screen: WireRead; note?: string }> {
@@ -403,7 +421,7 @@ export class HerdrCoreMux implements MuxAdapter {
   private gridOf(paneId: string, read: WireRead, screen: WireRead, cut: { keep: number | null; truncated: boolean; note?: string | undefined }): MuxGrid {
     const rows = read.text.replace(/\n$/u, "").split("\n");
     const text = (cut.keep === null ? rows : rows.slice(-cut.keep)).join("\n");
-    const grid: MutableGrid = { paneId, text, truncated: cut.truncated, revision: this.revisionFor(paneId, screen.text.replace(/\n$/u, "")) };
+    const grid: MutableGrid = { paneId, text, truncated: cut.truncated, unstyled: true, revision: this.revisionFor(paneId, screen.text.replace(/\n$/u, "")) };
     if (!read.complete) grid.partial = true;
     if (cut.note !== undefined) grid.olderNote = cut.note;
     return grid;
@@ -414,7 +432,20 @@ export class HerdrCoreMux implements MuxAdapter {
     const remote = remoteRefusal(paneId);
     if (remote !== null) return remote;
     if (text.length === 0) return muxAck();
-    return this.attempt(() => this.writeRaw(paneId, text));
+    // A write the core did not confirm, by a time-out or a closed connection after the text went out, may
+    // still land: `unconfirmed`, and the caller's next read decides, as for keys ({@link attemptKeys}).
+    try {
+      await this.writeRaw(paneId, text);
+      return muxAck();
+    } catch (err) {
+      if (err instanceof HcTimeout) {
+        return muxUnconfirmed(`herdr-core did not confirm the text written to ${paneId} in time (${err.message}). It may still arrive, so it was not written again.`);
+      }
+      if (err instanceof HcNoReply) {
+        return muxUnconfirmed(`herdr-core closed the connection before it confirmed the text written to ${paneId} (${err.message}). It may have arrived, so it was not written again.`);
+      }
+      return refusalFor(err);
+    }
   }
 
   /**
@@ -499,6 +530,11 @@ export class HerdrCoreMux implements MuxAdapter {
     }
   }
 
+  /** Declared absent (M110): herdr-app owns the split tree of a tab, and a terminal Collie starts cannot ask it for a place */
+  splitPane(_request: MuxSplitRequest): Promise<MuxOutcome<MuxCreatedPane>> {
+    return Promise.resolve(muxUnsupported("splitPane", "herdr-app owns the split tree of a tab, and a terminal Collie starts cannot ask it for a place"));
+  }
+
   /**
    * A new tab: a shell started with herdr-app's labels for this space and a new tab id, which
    * herdr-app shows as a new tab ("an id Herdr doesn't know becomes a new space or tab", AGENTS.md).
@@ -522,7 +558,7 @@ export class HerdrCoreMux implements MuxAdapter {
       this.foregrounds.set(created.address, created.foreground);
       return muxOk({ paneId: created.address, spaceId: space.spaceId, spaceLabel: space.label, tabId, cwd: created.cwd });
     } catch (err) {
-      return refusalFor(err);
+      return createRefusal(err);
     }
   }
 
@@ -546,7 +582,7 @@ export class HerdrCoreMux implements MuxAdapter {
       const spaceLabel = folderName(created.foreground?.cwd || created.cwd, this.home) || spaceId;
       return muxOk({ paneId: created.address, spaceId, spaceLabel, tabId, cwd: created.cwd });
     } catch (err) {
-      return refusalFor(err);
+      return createRefusal(err);
     }
   }
 
@@ -611,7 +647,8 @@ export class HerdrCoreMux implements MuxAdapter {
   }
 
   /**
-   * {@link attempt} for keys. A call the core did not answer in time is `unconfirmed`, not a failure:
+   * The ack-or-refusal of a key call. A call the core did not answer in time, or whose connection closed
+   * after it carried the keys, is `unconfirmed`, not a failure:
    * the core may still deliver the key (it did, M78 report 10 case 2). Nothing here sends it again;
    * the next read of the pane shows whether it landed.
    */
@@ -623,25 +660,18 @@ export class HerdrCoreMux implements MuxAdapter {
       if (err instanceof HcTimeout) {
         return muxUnconfirmed(`herdr-core did not confirm the keys on ${paneId} in time (${err.message}). They may still arrive, so they were not sent again.`);
       }
+      if (err instanceof HcNoReply) {
+        return muxUnconfirmed(`herdr-core closed the connection before it confirmed the keys on ${paneId} (${err.message}). They may have arrived, so they were not sent again.`);
+      }
       return refusalFor(err);
     }
   }
 
-  /** What the last snapshot says about history reads: which panes are blocked. */
+  /** What the last snapshot says about history reads: which panes are blocked on a question. */
   private noteHistoryState(snapshot: MuxSnapshot): void {
     this.blockedPanes.clear();
     for (const pane of snapshot.panes) {
-      if (pane.status === "blocked") this.blockedPanes.add(pane.paneId);
-    }
-  }
-
-  /** One verb that answers nothing but "it happened", as the contract's ack-or-refusal. */
-  private async attempt(call: () => Promise<void>): Promise<MuxAck> {
-    try {
-      await call();
-      return muxAck();
-    } catch (err) {
-      return refusalFor(err);
+      if (isQuestionPane(pane)) this.blockedPanes.add(pane.paneId);
     }
   }
 
@@ -676,6 +706,15 @@ export class HerdrCoreMux implements MuxAdapter {
 }
 
 /**
+ * How long {@link HerdrCoreMux.foregroundProcesses} may trail a process that just took a terminal. It
+ * answers from the last snapshot. The core reads the foreground about twice a second, and its
+ * `foreground` event pokes a fresh snapshot at once; with the event stream down the poll runs every 1.5 s
+ * (`COLLIE_POLL_MS`). So a new foreground shows within about 2.2 s, and a hook edge an agent typed into
+ * the terminal's shell sends before that is held this long instead of dropped (bridge/surface/edges.ts).
+ */
+export const HERDR_CORE_FOREGROUND_LAG_MS = 3000;
+
+/**
  * herdr-core's entry in the mux registry.
  *
  * `endpoint` is the core's client socket (`COLLIE_MUX_ENDPOINT_HERDR_CORE`). Empty means the one an
@@ -694,6 +733,7 @@ export const herdrCoreMuxFactory: MuxAdapterFactory = {
   beaconMatcher(target: MuxTarget) {
     return herdrCoreBeaconMatcher(HERDR_CORE_MUX, herdrCoreSocketFor(target.endpoint));
   },
+  foregroundLagMs: HERDR_CORE_FOREGROUND_LAG_MS,
   describeTarget(endpoint: string) {
     return `socket ${herdrCoreSocketFor(endpoint)}`;
   },

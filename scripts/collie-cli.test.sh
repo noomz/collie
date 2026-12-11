@@ -119,6 +119,14 @@ BIN_DIR="${TMP_ROOT}/bin"
 CALLS="${TMP_ROOT}/calls"
 mkdir -p "$HOME_DIR" "$CONFIG_DIR" "$BIN_DIR"
 
+# The HOME every stripped run gets unless it names its own. With no HOME at all a run falls back to the
+# account's real home folder, and a plain run (no COLLIE_INSTANCE, no HERDR_PLUGIN_CONFIG_DIR) searches
+# that home's `.local/bin` for `herdr` and asks it where the first instance's config is: a real
+# Herdr's answer is a real config. No run here may reach either (round 9 point 2). The stripped PATH
+# stays the point of `env -i`; HOME is the one variable given back.
+STRIPPED_HOME="${TMP_ROOT}/stripped-home"
+mkdir -p "$STRIPPED_HOME"
+
 # Fakes for every external tool the CLI will ever reach for, on a scratch PATH, each recording its
 # argv. Nothing in this suite may touch the developer's real service, tailnet or checkout.
 for tool in git systemctl tailscale journalctl herdr launchctl; do
@@ -131,12 +139,13 @@ EOF
 done
 : > "$CALLS"
 
-# Run the binary with NO inherited environment, plus only the vars named as arguments.
+# Run the binary with NO inherited environment, plus a scratch HOME (a later HOME= argument wins) and
+# only the vars named as arguments.
 # `env -i` is the point: if any of this needed PATH, it would fail here.
 run_stripped() {
   local out rc=0
   set +e
-  out="$(env -i "$@" 2>"${TMP_ROOT}/stderr")"
+  out="$(env -i HOME="$STRIPPED_HOME" "$@" 2>"${TMP_ROOT}/stderr")"
   rc=$?
   set -e
   STDOUT="$out"
@@ -179,7 +188,9 @@ assert_eq "$(printf '%s\n' "$STDOUT" | wc -l | tr -d ' ')" "1"
 # The two entry points must agree about what is running — the class of bug the config-dir precedence
 # comment records. Since M6/01 they agree by construction: `collie-ctl.sh` is a shim that `exec`s
 # this very binary, and running it here proves that delegation end to end.
-assert_eq "$STDOUT" "$(bash "${ROOT}/scripts/collie-ctl.sh" version)"
+# Also stripped, on the system folders only: with the real PATH and HOME the shim's run is a plain run
+# that would ask the real Herdr for a real config (round 9 point 2).
+assert_eq "$STDOUT" "$(env -i HOME="$STRIPPED_HOME" PATH=/usr/bin:/bin bash "${ROOT}/scripts/collie-ctl.sh" version)"
 
 # COLLIE_PLUGIN_ROOT is the explicit escape hatch for a binary outside its checkout — and the way
 # this suite exercises the manifest/unknown fallbacks without a real build.
@@ -214,7 +225,7 @@ done
 for verb in crew crew; do
   for spelling in --help -h; do
     set +e
-    env -i "$BIN" "$verb" "$spelling" >"${TMP_ROOT}/out" 2>"${TMP_ROOT}/err"
+    env -i HOME="$STRIPPED_HOME" "$BIN" "$verb" "$spelling" >"${TMP_ROOT}/out" 2>"${TMP_ROOT}/err"
     rc=$?
     set -e
     assert_eq "$rc" "2"
@@ -227,7 +238,7 @@ done
 
 # ── Exit codes ───────────────────────────────────────────────────────────────
 set +e
-env -i "$BIN" nonsense >"${TMP_ROOT}/out" 2>"${TMP_ROOT}/err"
+env -i HOME="$STRIPPED_HOME" "$BIN" nonsense >"${TMP_ROOT}/out" 2>"${TMP_ROOT}/err"
 rc=$?
 set -e
 assert_eq "$rc" "2"
@@ -236,13 +247,13 @@ assert_contains "$(cat "${TMP_ROOT}/err")" "usage: collie {"
 assert_contains "$(cat "${TMP_ROOT}/err")" "unknown command \`nonsense\`"
 
 set +e
-env -i "$BIN" >/dev/null 2>"${TMP_ROOT}/err"
+env -i HOME="$STRIPPED_HOME" "$BIN" >/dev/null 2>"${TMP_ROOT}/err"
 rc=$?
 set -e
 assert_eq "$rc" "2"
 
 set +e
-env -i "$BIN" --help >"${TMP_ROOT}/out" 2>&1
+env -i HOME="$STRIPPED_HOME" "$BIN" --help >"${TMP_ROOT}/out" 2>&1
 rc=$?
 set -e
 assert_eq "$rc" "0"
@@ -255,8 +266,13 @@ done
 # its place: a real verb that cannot do its job reports an OPERATIONAL failure (1), never a usage
 # error (2). `build` on a tree with no version gate is the cheapest such case — and it proves the
 # gate is still `scripts/check-version.sh` read from the checkout, not a second copy compiled in.
+# It needs a real Bun to reach the gate. With no HOME it used to find the account's own `~/.bun/bin`;
+# a scratch HOME holds a link to the same Bun instead (round 9 point 2).
+BUN_HOME="${TMP_ROOT}/bun-home"
+mkdir -p "${BUN_HOME}/.bun/bin"
+ln -s "$(PATH="$BASE_PATH" command -v bun)" "${BUN_HOME}/.bun/bin/bun"
 set +e
-env -i PATH="$BIN_DIR" COLLIE_PLUGIN_ROOT="$EMPTY_ROOT" "$BIN" build >/dev/null 2>"${TMP_ROOT}/err"
+env -i HOME="$BUN_HOME" PATH="$BIN_DIR" COLLIE_PLUGIN_ROOT="$EMPTY_ROOT" "$BIN" build >/dev/null 2>"${TMP_ROOT}/err"
 rc=$?
 set -e
 assert_eq "$rc" "1"
@@ -567,7 +583,7 @@ firstrun HERDR_SOCKET_PATH="${F_HOME}/absent.sock" "$BIN" start \
   && fail "\`collie start\` came up with no multiplexer to mirror"
 assert_contains "$STDERR" "no COLLIE_MUX is set"
 assert_contains "$STDERR" "no multiplexers are running"
-assert_contains "$STDERR" "COLLIE_MUX=<durable|herdr|herdr-core|tern|tmux|tuios|zellij> collie start"
+assert_contains "$STDERR" "COLLIE_MUX=<durable|herdr|herdr-core|rex|tern|tmux|tuios|zellij> collie start"
 [ -f "${F_CONFIG}/.env" ] && fail "a refused start still wrote a config"
 
 # Exactly one found, and no terminal to ask at: auto-selected, said out loud, and written down.
@@ -1013,24 +1029,34 @@ case "$(cat "$L_CALLS")" in
 esac
 V1_UNIT="$(cat "$V1_UNIT_FILE")"
 # The argv marker is what the pidfile guard tells the two bridges apart by — they share a binary path.
+# It and the environment value are the 1.31.0 form (the short word, ADR 0194), so an older build can
+# stop and read this unit after a roll back; only the Description carries the full name.
 assert_contains "$V1_UNIT" "ExecStart=${ROOT}/bin/collie _exec-bridge --instance v1"
 assert_contains "$V1_UNIT" "Environment=COLLIE_INSTANCE=v1"
 assert_contains "$V1_UNIT" "Environment=COLLIE_PORT=${V1_PORT}"
-assert_contains "$V1_UNIT" "Description=Collie (instance v1)"
+assert_contains "$V1_UNIT" "Description=Collie (instance collie-v1)"
 # …and the stable unit is untouched by any of it.
 assert_contains "$(cat "$UNIT_FILE")" "ExecStart=${ROOT}/bin/collie _exec-bridge"
 case "$(cat "$UNIT_FILE")" in *--instance*) fail "the stable unit grew an instance marker" ;; esac
 
 # Each instance's status describes ITSELF: its own unit, its own port, and never the other's.
 cli_v1 "$BIN" status || fail "\`collie status\` failed for v1"
-assert_contains "$STDOUT" "instance  v1"
+assert_contains "$STDOUT" "instance  collie-v1"
 assert_contains "$STDOUT" "service   systemd --user (collie-v1) · active"
 assert_contains "$STDOUT" "local     http://127.0.0.1:${V1_PORT}"
 assert_contains "$(cat "$L_CALLS")" "systemctl --user is-active collie-v1"
 cli "$BIN" status || fail "\`collie status\` failed for the stable instance"
 assert_contains "$STDOUT" "service   systemd --user (collie) · active"
 assert_contains "$STDOUT" "local     http://127.0.0.1:${PORT}"
-case "$STDOUT" in *"instance "*) fail "the stable instance's banner named an instance" ;; esac
+# Every instance names itself since ADR 0194, `collie` too: the stable banner says `collie`, never the other's name.
+assert_contains "$STDOUT" "instance  collie"
+case "$STDOUT" in *"instance  collie-v1"*) fail "the stable instance's banner named the other instance" ;; esac
+
+# `restart` keeps the unit in the 1.31.0 form (ADR 0194): no second unit, no full name in the values.
+cli_v1 "$BIN" restart || fail "\`collie restart\` failed for v1: ${STDERR}"
+assert_contains "$(cat "$V1_UNIT_FILE")" "ExecStart=${ROOT}/bin/collie _exec-bridge --instance v1"
+assert_contains "$(cat "$V1_UNIT_FILE")" "Environment=COLLIE_INSTANCE=v1"
+[ -f "${L_HOME}/.config/systemd/user/collie-collie-v1.service" ] && fail "a second unit appeared"
 
 # `logs` reads the instance's own journal unit, and its own log file off systemd.
 cli_v1 "$BIN" logs 3 || fail "\`collie logs\` failed for v1"
@@ -1694,6 +1720,8 @@ upd "$MANAGED" "$BIN" update || fail "a routine update refusing a major must sti
 assert_contains "$STDOUT" "Collie 10.0.0 is out — a NEW MAJOR"
 assert_contains "$STDOUT" "update-major --plugin herdr.collie"
 assert_eq "$(git -C "$MANAGED" rev-parse HEAD)" "$MANAGED_AT"
+# An in-place update waits for the bridge's health.
+health_says 10.0.0
 upd "$MANAGED" "$BIN" update --major || fail "\`collie update --major\` failed: ${STDERR}"
 assert_contains "$STDOUT" "crossing to Collie 10.0.0"
 assert_eq "$(git -C "$MANAGED" rev-parse HEAD)" "$(git -C "$ORIGIN" rev-parse "v10.0.0^{commit}")"
@@ -1752,6 +1780,7 @@ git_q -C "$UNVERSIONED" remote add origin "$ORIGIN"
 git_q -C "$UNVERSIONED" fetch -q --depth 1 origin "refs/tags/v9.9.9"
 git_q -C "$UNVERSIONED" checkout -q --detach FETCH_HEAD
 printf 'id = "herdr.collie"\nversion = "not-a-version"\n' > "${UNVERSIONED}/herdr-plugin.toml"
+health_says 10.0.0
 upd "$UNVERSIONED" "$BIN" update || fail "update stranded an unversioned checkout: ${STDERR}"
 assert_contains "$STDOUT" "no readable version — pinning to newest release tag v10.0.0"
 assert_eq "$(git -C "$UNVERSIONED" rev-parse HEAD)" "$(git -C "$ORIGIN" rev-parse "v10.0.0^{commit}")"
@@ -1799,6 +1828,7 @@ git_q -C "$VICTIM" status --porcelain > /dev/null 2>&1 ||
 # ── _apply-update ────────────────────────────────────────────────────────────
 # The second half, run from the freshly fetched code: build → restart → refresh the registry.
 : > "$U_HERDR"
+health_says "$(sed -n 's/^version = "\(.*\)"$/\1/p' "${MANAGED}/herdr-plugin.toml")"
 upd "$MANAGED" "$BIN" _apply-update || fail "\`collie _apply-update\` failed: ${STDERR}"
 assert_contains "$STDOUT" "✓ update complete"
 assert_contains "$(cat "$U_CALLS")" "systemctl --user enable --now collie"
@@ -1813,6 +1843,7 @@ assert_contains "$STDOUT" "registry left alone"
 
 # The linked clone is the shape where the re-link is safe, and still useful.
 : > "$U_HERDR"
+health_says "$(sed -n 's/^version = "\(.*\)"$/\1/p' "${CLONE}/herdr-plugin.toml")"
 upd "$CLONE" "$BIN" _apply-update || fail "\`collie _apply-update\` failed on a linked clone: ${STDERR}"
 assert_contains "$STDOUT" "herdr registry refreshed (re-linked)"
 assert_contains "$(cat "$U_HERDR")" "plugin link ${CLONE}"
@@ -2059,17 +2090,15 @@ assert_contains "$(cat "${TMP_ROOT}/err")" "usage: collie devices revoke <label>
 assert_eq "$(cat "$PAIR_CALLS")" ""
 
 # ── Speech-to-text (ADR 0029) ────────────────────────────────────────────────
-# `stt setup` is the third verb that writes a CREDENTIAL to disk, and — on the codex provider — the
-# only one that records a consent to put somebody else's name on the wire. What only this file can
-# prove is that under `env -i` it lands owner-only in the state dir the BRIDGE resolves, that the
-# consent gate holds when there is no terminal to ask, and that nothing shells out on the way.
+# `stt setup` is the third verb that writes a CREDENTIAL to disk. What only this file can prove is
+# that under `env -i` it lands owner-only in the state dir the BRIDGE resolves, that the removed codex
+# provider is refused without running anything, and that nothing shells out on the way.
 # Behaviour is covered against fakes in cli/stt.test.ts.
 STT_STATE="${TMP_ROOT}/stt-state"
 mkdir -p "$STT_STATE"
 STT_JSON="${STT_STATE}/stt.json"
 : > "$PAIR_CALLS"
-# A fake `codex`, so the consent test below is deterministic: without one, the refusal could just as
-# well be "no codex binary found", which is a different refusal and not the one being pinned.
+# A fake `codex` on PATH that logs every call, so the refusal below proves Collie never runs it.
 cat > "${BIN_DIR}/codex" <<EOF
 #!/bin/sh
 echo "codex \$*" >> "$PAIR_CALLS"
@@ -2118,17 +2147,16 @@ esac
 stt_env COLLIE_STT_MODEL=gpt-4o-transcribe "$BIN" stt status || fail "\`stt status\` failed with an env override: ${STDERR}"
 assert_contains "$STDOUT" "(COLLIE_STT_MODEL)"
 
-# The codex provider refuses BEFORE it runs anything when the risks cannot be accepted: no terminal
-# and no `--accept-risk` means no probe, no file, and a message naming the flag a script would use.
+# The codex provider is removed (ADR 0192): `--provider codex` is refused by name, points at Whistle,
+# runs nothing and writes nothing, even with the old `--accept-risk` flag.
 set +e
 env -i HOME="$HOME_DIR" HERDR_PLUGIN_CONFIG_DIR="$CONFIG_DIR" COLLIE_STATE_DIR="$STT_STATE" \
-  PATH="$BIN_DIR" "$BIN" stt setup --provider codex >"${TMP_ROOT}/out" 2>"${TMP_ROOT}/err" </dev/null
+  PATH="$BIN_DIR" "$BIN" stt setup --provider codex --accept-risk >"${TMP_ROOT}/out" 2>"${TMP_ROOT}/err" </dev/null
 rc=$?
 set -e
 assert_eq "$rc" "1"
-assert_contains "$(cat "${TMP_ROOT}/out")" "PRIVATE and UNSUPPORTED"
-assert_contains "$(cat "${TMP_ROOT}/out")" "YOUR ChatGPT account"
-assert_contains "$(cat "${TMP_ROOT}/err")" "--accept-risk"
+assert_contains "$(cat "${TMP_ROOT}/err")" "the codex provider was removed"
+assert_contains "$(cat "${TMP_ROOT}/err")" "--provider whistle"
 # The refusal is total: the earlier openai-compatible config is untouched, and `codex` never ran.
 assert_contains "$(cat "$STT_JSON")" '"provider": "openai-compatible"'
 assert_eq "$(cat "$PAIR_CALLS")" ""
@@ -2516,19 +2544,25 @@ assert_contains "$STDERR" "usage: collie hooks install"
 beacon_env skill status || fail "\`collie skill status\` failed: ${STDERR}"
 assert_contains "$STDOUT" "absent"
 beacon_env skill status --check || fail "an absent skill read as drift: ${STDERR}"
+# Codex reads a skills folder (#770): the skill is a file there, and the block an older build put in
+# AGENTS.md is cut out once the file is in place, giving back the operator's bytes.
 mkdir -p "${BEACON_HOME}/.codex"
-printf '# My rules\nBe brief.\n' > "${BEACON_HOME}/.codex/AGENTS.md"
+printf '# My rules\nBe brief.\n\n<!-- collie:walky-talky v1 begin -->\n# WalkyTalky\nold\n<!-- collie-skill walky-talky v1 collie 1.28.2 -->\n<!-- collie:walky-talky v1 end -->\n' > "${BEACON_HOME}/.codex/AGENTS.md"
+CODEX_SKILL="${BEACON_HOME}/.codex/skills/collie-walky-talky/SKILL.md"
 beacon_env skill install codex || fail "\`collie skill install codex\` failed: ${STDERR}"
-assert_contains "$(cat "${BEACON_HOME}/.codex/AGENTS.md")" "collie:walky-talky v1 begin"
-assert_contains "$(cat "${BEACON_HOME}/.codex/AGENTS.md")" "Be brief."
+[ -f "$CODEX_SKILL" ] || fail "\`collie skill install codex\` did not write ${CODEX_SKILL}"
+assert_contains "$(cat "$CODEX_SKILL")" "name: collie-walky-talky"
+assert_contains "$STDOUT" "cut the old WalkyTalky block"
+assert_eq "$(cat "${BEACON_HOME}/.codex/AGENTS.md")" "$(printf '# My rules\nBe brief.')"
 beacon_env skill status || fail "\`collie skill status\` failed after install: ${STDERR}"
-assert_contains "$STDOUT" "AGENTS.md: installed"
+assert_contains "$STDOUT" "SKILL.md: installed"
 beacon_env skill status --check || fail "a fresh install read as stale: ${STDERR}"
-sed -i 's/Walky talky/Walky talky (older)/' "${BEACON_HOME}/.codex/AGENTS.md"
+sed -i 's/WalkyTalky/WalkyTalky (older)/' "$CODEX_SKILL"
 rc=0
 beacon_env skill status --check || rc=$?
 assert_eq "$rc" "3"
 beacon_env skill uninstall codex || fail "\`collie skill uninstall codex\` failed: ${STDERR}"
+[ ! -e "$CODEX_SKILL" ] || fail "\`collie skill uninstall codex\` left ${CODEX_SKILL}"
 assert_eq "$(cat "${BEACON_HOME}/.codex/AGENTS.md")" "$(printf '# My rules\nBe brief.')"
 
 # `skill sync` (ADR 0111): the uninstall above is a standing no, a harness whose folder exists gets the

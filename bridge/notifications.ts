@@ -1,5 +1,7 @@
-import { panePlace, soleTabName, type NameableP } from "./pane-name.ts";
+import { panePlace } from "./pane-name.ts";
+import { pushName, stripControlChars } from "./push-name.ts";
 import { pushTitle, type PushTitleCode, type PushTitleDetail } from "./push-titles.ts";
+import { assemblePushMessage, type PushRoute, type PushWords } from "./push-parts.ts";
 import { paneTopic, type PushMessage } from "./push.ts";
 import type { AgentStatus, AgentView, AskPushText } from "./types.ts";
 
@@ -29,8 +31,12 @@ export interface NotifyClock<H> {
   cancel(handle: H): void;
 }
 
-/** The current state of the herd's single notification, derived from everything outstanding. */
-export interface HerdSummary {
+/**
+ * The current state of the herd's single notification, derived from everything outstanding. Its WORDS
+ * (title, code, body) come from `titleOf` and `bodyOf` alone, its route from `routeOf` alone
+ * (`push-parts.ts`): the agent's words can reach the first two and never the third.
+ */
+export interface HerdSummary extends PushWords, Pick<PushRoute, "paneId" | "renotify" | "badge"> {
   /** Headline: "claude needs you" for one, or "3 agents need you" for several. */
   title: string;
   /**
@@ -104,22 +110,22 @@ export function makeNotifySink(
   ident: NotifyIdentity = {},
 ): NotifySink {
   const { session: sessionName, host } = ident;
-  const toMessage = (s: HerdSummary, tag: string): PushMessage => {
-    const body = host === undefined ? s.body : `${host} · ${s.body}`;
-    const msg: PushMessage = {
-      title: s.title,
-      body,
-      tag,
-      paneId: s.paneId,
-      renotify: s.renotify,
-      badge: s.badge,
-    };
-    if (s.titleCode !== undefined) msg.titleCode = s.titleCode;
-    if (s.titleDetail !== undefined) msg.titleDetail = s.titleDetail;
-    if (sessionName !== undefined) msg.session = sessionName;
-    if (host !== undefined) msg.host = host;
-    return msg;
+  // The summary's words, with a member's name in front of the body: the words half (push-parts.ts).
+  const wordsOf = (s: HerdSummary): PushWords => {
+    const words: PushWords = { title: s.title, body: host === undefined ? s.body : `${host} · ${s.body}` };
+    if (s.titleCode !== undefined) words.titleCode = s.titleCode;
+    if (s.titleDetail !== undefined) words.titleDetail = s.titleDetail;
+    return words;
   };
+  // The slot, the machine and the session: the route half, built from no word of the summary.
+  const routeFor = (s: HerdSummary, tag: string, topic?: string): PushRoute => {
+    const route: PushRoute = { tag, paneId: s.paneId, renotify: s.renotify, badge: s.badge };
+    if (sessionName !== undefined) route.session = sessionName;
+    if (host !== undefined) route.host = host;
+    if (topic !== undefined) route.topic = topic;
+    return route;
+  };
+  const toMessage = (s: HerdSummary, tag: string, topic?: string): PushMessage => assemblePushMessage(wordsOf(s), routeFor(s, tag, topic));
   return {
     render: (s) => {
       if (mute.isMuted()) return;
@@ -132,7 +138,7 @@ export function makeNotifySink(
     renderPane: (paneId, s) => {
       if (mute.isMuted()) return;
       const tag = paneTag(herdTag, paneId);
-      void push.send({ ...toMessage(s, tag), topic: paneTopic(tag) });
+      void push.send(toMessage(s, tag, paneTopic(tag)));
     },
     clearPane: (paneId) => {
       if (mute.isMuted()) return;
@@ -161,48 +167,20 @@ export function paneClears(herdTag: string, paneIds: Iterable<string>): PushMess
   return [...paneIds].map((paneId) => paneClear(herdTag, paneId));
 }
 
-// ── A PUSH NAMES A PANE BY THE OPERATOR'S LABEL, NEVER BY THE PROGRAM'S TITLE ─────────────────────
+// ── A PUSH NAMES A PANE BY ITS GIVEN NAME, NEVER BY THE TERMINAL TITLE ──────────────────────────
 // Every other surface leads with `paneName` (pane-name.ts), which falls back to the terminal title.
 // A push may not. A program sets that title with an escape sequence, so anything running in the pane
 // chooses it, and it can carry a path, a command line or a secret. A push crosses a third-party push
 // service and shows on a lock screen, which is the last place for any of those. So the push asks
-// {@link pushName}, which is the one name rule with the title taken out, and with no fallback to it,
-// not even a stale one. A pane with no label of the operator's gets the neutral harness word, and
-// the digest's collision rule adds its place when two read the same. The body is masked on top
-// (`push.ts` § redactPushMessage), but the title stays out by rule, not by luck. Written down in
-// docs/security.md too.
+// {@link pushName}: the given name (`givenName`, pane-name.ts) and no fallback to the terminal title,
+// not even a stale one. The given name includes, after every name a person set, the title the agent gave its session in
+// its own journal (`agentTitle`, decided 2026-11-13): it is the name the person sees for the session in the
+// harness itself, it is cleaned and capped by the one normalizer (session-title.ts) before it reaches
+// a view, and control and bidi characters are stripped again here. A pane with no given name gets the
+// neutral harness word, and the digest's collision rule adds its place when two read the same. The
+// body and title are masked on top (`push.ts` § redactPushMessage). Written down in docs/security.md.
 
-const CONTROL_AND_BIDI_CHARS = /[\p{Cc}\p{Bidi_Control}]+/gu;
-
-/**
- * Strip C0/C1 control characters and Unicode bidirectional overrides/isolates from notification
- * strings so embedded RLO/LRO or control bytes in a label, place or description cannot reorder
- * lock-screen text.
- */
-export function stripControlChars(value: string): string {
-  return value.replace(CONTROL_AND_BIDI_CHARS, "");
-}
-
-/**
- * What a push calls a pane: the operator's label (`paneLabel`), Claude's `/rename` name, or the
- * operator's name for a one-pane tab; else `shell` or the harness word. Never `terminalTitle`.
- */
-export function pushName(pane: NameableP): string {
-  if (pane.paneLabel) {
-    const clean = stripControlChars(pane.paneLabel);
-    if (clean) return clean;
-  }
-  if (pane.sessionName) {
-    const clean = stripControlChars(pane.sessionName);
-    if (clean) return clean;
-  }
-  const tab = soleTabName(pane);
-  if (tab !== null) {
-    const clean = stripControlChars(tab);
-    if (clean) return clean;
-  }
-  return pane.kind === "shell" ? "shell" : stripControlChars(pane.agent);
-}
+export { pushName, stripControlChars } from "./push-name.ts";
 
 function cleanAskText(askText: AskPushText): AskPushText {
   const title = askText.title === undefined ? undefined : stripControlChars(askText.title);
@@ -226,11 +204,26 @@ interface Alert {
   ask?: true;
   /** The program's own words for the ask's push (`durable/ask-push.ts`), cleaned. Only with `ask`. */
   askText?: AskPushText;
+  /**
+   * What a blocked pane waits on, in the agent's own words, read from its journal when the alert fires
+   * (`waiting-words.ts`, `push_words`, ADR 0186), cleaned. Never with `ask`, and only for `blocked`.
+   */
+  said?: AskPushText;
   /** What a push calls this pane — {@link pushName}, the operator's label and never the title. */
   label: string;
   /** Where it sits — `space › tab`, or the space alone. The one place rule, same module. */
   place: string;
   status: NotifiableStatus;
+  /**
+   * A `blocked` alert for a pane that stopped on an error (AgentView.blockedBy): it asks for a look, not
+   * an answer, so seeing the pane retracts it like a finished one ({@link retractSeen}).
+   */
+  error?: true;
+}
+
+/** Whether seeing the pane is the end of this alert: a finished pane, or one that stopped on an error. */
+function endsWhenSeen(alert: { readonly status: NotifiableStatus; readonly error?: true }): boolean {
+  return alert.status === "done" || alert.error === true;
 }
 
 /**
@@ -246,9 +239,64 @@ function digestLabels(alerts: readonly Alert[]): string[] {
   return alerts.map((a) => ((counts.get(a.label) ?? 0) > 1 ? `${a.label} · ${a.place}` : a.label));
 }
 
+// ── THE BUILDERS OF A HERD PUSH'S PARTS (push-parts.ts) ───────────────────────────────────────────
+// `titleOf` and `bodyOf` are the only readers of an alert's `askText` and `said`, the words a program or
+// an agent chose. `routeOf` takes no alert at all, so no word can reach the slot, the pane a tap opens
+// or the icon count, and through them the pictures the service worker draws.
+
+/**
+ * One alert's title.
+ *
+ * An ask's push is GENERIC by rule: the pane's push name and nothing of the ask, because the ask's
+ * title and its tool line are the program's words and can carry a path or a command. The program MAY
+ * choose the words (`askText`, already cleaned and cut). Its title goes after the pane's push name, so
+ * the push still says where it comes from, and carries no code: those words are not Collie's to
+ * translate.
+ *
+ * With push words on (ADR 0186), a blocked pane that is no ask says what it waits on the same way:
+ * the agent's words after the pane's push name.
+ */
+function titleOf(a: Alert): Pick<PushWords, "title" | "titleCode" | "titleDetail"> {
+  if (a.ask === true) {
+    return a.askText?.title !== undefined ? { title: `${a.label}: ${a.askText.title}` } : pushTitle("ask.permission", { pane: a.label });
+  }
+  if (a.said?.title !== undefined) return { title: `${a.label}: ${a.said.title}` };
+  return pushTitle(a.status === "blocked" ? "agent.blocked" : "agent.done", { agent: a.agent });
+}
+
+/**
+ * One alert's body: the ask's or the agent's line when it has one, else the PLACE, and nothing else.
+ * A push says the same two things the screens say — what it is called (the title) and where it sits —
+ * so the notification and the dashboard row it deep-links to read alike. The cwd is deliberately
+ * gone: a full absolute path on a lock screen is the least readable fact Collie has, and the space
+ * and tab are what locate the work.
+ */
+function bodyOf(a: Alert): string {
+  const line = a.ask === true ? a.askText?.line : a.said?.line;
+  return line ?? a.place;
+}
+
+/** The digest's title: a count, in the catalogue's words. Never an agent's. */
+function digestTitleOf(alerts: readonly Alert[]): Pick<PushWords, "title" | "titleCode" | "titleDetail"> {
+  const allBlocked = alerts.every((a) => a.status === "blocked");
+  const allDone = alerts.every((a) => a.status === "done");
+  const code = allBlocked ? "herd.blocked" : allDone ? "herd.done" : "herd.mixed";
+  return pushTitle(code, { count: alerts.length });
+}
+
+/** The digest's body: the panes' push names. Never an agent's words. */
+function digestBodyOf(alerts: readonly Alert[]): string {
+  return digestLabels(alerts).join(", ");
+}
+
+/** The coordinator's half of a push's route: the pane a tap opens (none for a digest), the buzz, the count. */
+function routeOf(paneId: string | undefined, renotify: boolean, badge: number): Pick<PushRoute, "paneId" | "renotify" | "badge"> {
+  return paneId === undefined ? { renotify, badge } : { paneId, renotify, badge };
+}
+
 export class NotificationCoordinator<H = unknown> {
   /** paneId → debouncing alert (timer + its kind) that hasn't entered the summary yet. */
-  private readonly pending = new Map<string, { handle: H; status: NotifiableStatus }>();
+  private readonly pending = new Map<string, { handle: H; status: NotifiableStatus; error?: true }>();
   /** paneId → alert that has fired and is reflected in the current summary (insertion-ordered). */
   private readonly outstanding = new Map<string, Alert>();
   /** Which shape is on the lock screen right now, so a switch of the preference can move it over. */
@@ -263,6 +311,10 @@ export class NotificationCoordinator<H = unknown> {
     private readonly isNotifiable: (status: AgentStatus) => boolean,
     // Whether each alert is its own notification, read live like `isNotifiable`. Absent: the summary.
     private readonly individual: () => boolean = () => false,
+    // What a blocked pane waits on, in the agent's own words (`waiting-words.ts`), asked when its alert
+    // fires. Absent when `push_words` is off in the config, or transcripts are off (ADR 0186): the push
+    // stays generic. The caller also answers nothing while the Settings switch is off.
+    private readonly wordsFor?: (paneId: string) => AskPushText | undefined,
   ) {
     this.individualShown = individual();
   }
@@ -280,7 +332,10 @@ export class NotificationCoordinator<H = unknown> {
     // stay a resolve. Known limit: an agent the operator interrupts also goes `working → idle` and
     // will push. Not `isNewWork`: that one includes `blocked → idle`.
     const to: AgentStatus = from === "working" && rawTo === "idle" ? "done" : rawTo;
-    if (!this.isNotifiable(to)) {
+    // A child the multiplexer recorded reports its finish to its parent (`quietWhenDone`, ADR 0204): its
+    // own `done` never pushes, and a blocked alert it still had resolves here. Its `blocked` still pushes,
+    // and a tag never sets the flag.
+    if ((agent.quietWhenDone === true && to === "done") || !this.isNotifiable(to)) {
       // Resolved to a non-notifiable (or preference-disabled) state: drop a still-pending alert,
       // retract a delivered one.
       this.resolve(id);
@@ -300,13 +355,18 @@ export class NotificationCoordinator<H = unknown> {
     if (cause === "ask" && to === "blocked") {
       alert.ask = true;
       if (askText !== undefined) alert.askText = cleanAskText(askText);
+    } else if (to === "blocked" && agent.blockedBy === "error") {
+      alert.error = true;
     }
     const handle = this.clock.schedule(() => {
       this.pending.delete(id);
+      // Asked at fire time, after the debounce: the poll that reads the journal has run by then.
+      const said = alert.status === "blocked" && alert.ask !== true ? this.wordsFor?.(id) : undefined;
+      if (said !== undefined) alert.said = cleanAskText(said);
       this.outstanding.set(id, alert);
       this.emitAlert(id, true);
     }, this.delayMs);
-    this.pending.set(id, { handle, status: alert.status });
+    this.pending.set(id, alert.error === true ? { handle, status: alert.status, error: true } : { handle, status: alert.status });
   }
 
   /** Wire to `StateEngine.onRemove` — a vanished pane is implicitly resolved. */
@@ -361,15 +421,18 @@ export class NotificationCoordinator<H = unknown> {
   /**
    * Retract the finished alerts of panes opened since they finished, from each poll's timestamps
    * (bridge/activity.ts). A finished pane stays `done` or `idle` after you read it, so no transition
-   * would ever retract its alert, and it would sit on the lock screen and in the icon's count. A
-   * blocked alert stays: only an answer clears it. A pane without both timestamps is left alone.
+   * would ever retract its alert, and it would sit on the lock screen and in the icon's count. A pane
+   * that stopped on an error goes the same way, since it waits on no answer. Any other blocked alert
+   * stays: only an answer clears it. A pane without both timestamps is left alone.
    */
   retractSeen(panes: Iterable<SeenStamps>): void {
     const removed: string[] = [];
     for (const { paneId, lastActiveAt, lastSeenAt } of panes) {
       if (lastActiveAt === undefined || lastSeenAt === undefined || lastSeenAt < lastActiveAt) continue;
-      if (this.pending.get(paneId)?.status === "done") this.cancelPending(paneId);
-      if (this.outstanding.get(paneId)?.status === "done") {
+      const pending = this.pending.get(paneId);
+      if (pending !== undefined && endsWhenSeen(pending)) this.cancelPending(paneId);
+      const outstanding = this.outstanding.get(paneId);
+      if (outstanding !== undefined && endsWhenSeen(outstanding)) {
         this.outstanding.delete(paneId);
         removed.push(paneId);
       }
@@ -392,6 +455,32 @@ export class NotificationCoordinator<H = unknown> {
       return;
     }
     this.sink.clear();
+  }
+
+  /**
+   * The operator cleared their notifications (`POST /api/notifications/clear`), which stamps every
+   * pane seen: drop every finished alert, still debouncing or shown, as {@link retractSeen} does on
+   * the next poll after a pane is opened, only now. A blocked alert stays, because a question still
+   * waiting is state, not news, and only an answer clears it. The retraction goes out the way any
+   * other does: a shrunk summary, or each pane's own clear.
+   */
+  retractFinished(): void {
+    // A pane's LATEST status decides, so it is read before any timer is cancelled: a pane whose
+    // alert went out as blocked and which has since finished (its done alert still debouncing) is
+    // finished now, and its blocked alert goes with the pending one. One still debouncing as blocked
+    // keeps its timer, whatever was shown before.
+    const finished = new Set<string>();
+    for (const [id, a] of this.outstanding) if (a.status === "done") finished.add(id);
+    for (const [id, p] of this.pending) {
+      if (p.status === "done") finished.add(id);
+      else finished.delete(id);
+    }
+    const removed: string[] = [];
+    for (const id of finished) {
+      if (this.pending.get(id)?.status === "done") this.cancelPending(id);
+      if (this.outstanding.delete(id)) removed.push(id);
+    }
+    this.retract(removed);
   }
 
   /** The panes with an alert on screen, for the snooze route's clear of what is shown. */
@@ -440,40 +529,13 @@ export class NotificationCoordinator<H = unknown> {
       return this.single(paneId, a, renotify);
     }
     const alerts = entries.map(([, a]) => a);
-    const n = alerts.length;
-    const allBlocked = alerts.every((a) => a.status === "blocked");
-    const allDone = alerts.every((a) => a.status === "done");
-    const code = allBlocked ? "herd.blocked" : allDone ? "herd.done" : "herd.mixed";
-    return { ...pushTitle(code, { count: n }), body: digestLabels(alerts).join(", "), renotify, badge: n };
+    return { ...digestTitleOf(alerts), body: digestBodyOf(alerts), ...routeOf(undefined, renotify, alerts.length) };
   }
 
   /** What one agent's alert says on its own: the summary of one, and the whole of an individual one. */
   private single(paneId: string, a: Alert, renotify: boolean): HerdSummary {
     // One agent → deep-link straight to its pane on tap.
-    // An ask's push is GENERIC by rule: the pane's push name and nothing of the ask, because the
-    // ask's title and its tool line are the program's words and can carry a path or a command.
-    //
-    // The program MAY choose the words (`askText`, already cleaned and cut). Its title goes after the pane's
-    // push name, so the push still says where it comes from, and carries no code: those words are not
-    // Collie's to translate. Its line replaces the place as the body. Either part alone is used alone.
-    const title: Pick<HerdSummary, "title" | "titleCode" | "titleDetail"> =
-      a.ask !== true
-        ? pushTitle(a.status === "blocked" ? "agent.blocked" : "agent.done", { agent: a.agent })
-        : a.askText?.title !== undefined
-          ? { title: `${a.label}: ${a.askText.title}` }
-          : pushTitle("ask.permission", { pane: a.label });
-    return {
-      ...title,
-      // The PLACE, and nothing else. A push says the same two things the screens say — what it is
-      // called (the title, above) and where it sits — so the notification and the dashboard row it
-      // deep-links to read alike. The cwd is deliberately gone: a full absolute path on a lock
-      // screen is the least readable fact Collie has, and the space and tab are what locate the
-      // work.
-      body: a.ask === true && a.askText?.line !== undefined ? a.askText.line : a.place,
-      paneId,
-      renotify,
-      badge: 1,
-    };
+    return { ...titleOf(a), body: bodyOf(a), ...routeOf(paneId, renotify, 1) };
   }
 
   private cancelPending(id: string): void {

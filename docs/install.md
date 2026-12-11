@@ -32,7 +32,7 @@ Collie to the home screen and receive Web Push.
 
 ## Two ways to run it
 
-Every Collie is one of two kinds, and every command on this page is spelled once for each. Pick
+Every instance is one of two kinds, and every command on this page is spelled once for each. Pick
 your column and keep it for the rest of the docs.
 
 | | Herdr plugin | Standalone |
@@ -51,7 +51,7 @@ A Herdr plugin is still the same `collie` binary; the actions forward to it
 the verbs that have no action (`pair`, `qr`, `logs`, `link`, `devices`, `stt`, `config`) run from
 the plugin's directory as `bin/collie <verb>`.
 
-Herdr is also one of the multiplexers Collie can mirror (Herdr, the Herdr core, tmux, zellij, tuios and tern). Which one you mirror is a separate
+Herdr is also one of the multiplexers Collie can mirror (Herdr, the Herdr core, tmux, zellij, tuios, Tern and Rex). Which one you mirror is a separate
 choice ([Name your multiplexer](#name-your-multiplexer)): a standalone Collie can mirror Herdr, and
 a Herdr plugin can mirror tmux.
 
@@ -65,7 +65,7 @@ experimental; see [Windows support](#windows-support-experimental).
 | `curl`, `tar`, sha256 tool (`sha256sum`/`shasum`) | Binary install script and updates | Download and verify release archives. |
 | [Bun](https://bun.sh) | Source builds | Run the bridge and build the web UI. |
 | git | Source builds and Herdr routes | Clone and update the repository. |
-| Multiplexer: Herdr, [tmux](https://github.com/tmux/tmux), [zellij](https://zellij.dev), tuios or tern | All installs | Mirrored backend set via `COLLIE_MUX`. tmux and zellij are experimental in 1.0, and tuios and tern are experimental too; see [Pointing Collie at a multiplexer](multiplexers.md#pointing-collie-at-a-multiplexer) and [`MUX_CONTRACT.md`](../MUX_CONTRACT.md). |
+| Multiplexer: Herdr, [tmux](https://github.com/tmux/tmux), [zellij](https://zellij.dev), tuios, Tern or Rex | All installs | Mirrored backend set via `COLLIE_MUX`. tmux and zellij are experimental in 1.0, and tuios, Tern and Rex are experimental too; see [Pointing Collie at a multiplexer](multiplexers.md#pointing-collie-at-a-multiplexer) and [`MUX_CONTRACT.md`](../MUX_CONTRACT.md). |
 | [Herdr](https://herdr.dev) ≥ 0.7.0 (0.9.3 on Windows) | Herdr backend only | Required when `COLLIE_MUX=herdr`. Check with `herdr --version`. |
 | [Tailscale](https://tailscale.com) | The default front door | `tailscale serve` proxies Collie to your tailnet. Not needed behind [another front door](deployment.md#front-doors-one-product-at-a-time). |
 
@@ -296,17 +296,17 @@ When it picks the core, `collie start` says so and writes `COLLIE_MUX=herdr-core
 carries the same choice. `collie update` then runs no `herdr plugin` command. To drive one named
 core session, export `HC_SESSION` or `HC_SOCKET` before `collie start`; the unit keeps them. Install
 the Claude hooks with `collie hooks install claude` for History. What the core can and cannot do is
-in [herdr-core notes](multiplexers.md#herdr-core-notes).
+in [herdr-core notes](herdr.md#herdr-core-notes).
 
 Machines you add with `hc machine add` show up in `collie crew add` on this machine. A member with
 only the core installed joins the crew like any other. Run `hc machine add --install <host>`, then
 `collie crew add`. [Two machines, one crew](crew.md#two-machines-one-crew) has the steps.
 
-A Collie that already drives the Herdr TUI keeps it, because its `.env` names `herdr` and wins over
+An [instance](terminology.md#instance) that already drives the Herdr TUI keeps it, because its `.env` names `herdr` and wins over
 the shell. To mirror the core on that machine too, run a second instance beside it:
-[Two Collies on one machine](multiplexers.md#two-collies-on-one-machine). herdr-app can also show a
+[Two instances on one machine](multiplexers.md#two-instances-on-one-machine). herdr-app can also show a
 Collie panel that pairs a phone. It is experimental and you copy it in by hand:
-[The Collie panel for herdr-app](multiplexers.md#the-collie-panel-for-herdr-app).
+[The Collie panel for herdr-app](herdr.md#the-collie-panel-for-herdr-app).
 
 ### Herdr plugin
 
@@ -346,7 +346,8 @@ your package manager manages this tree.
 
 ## Name your multiplexer
 
-Collie mirrors one backend: `COLLIE_MUX=herdr` (default), `herdr-core`, `tmux`, or `zellij`.
+Collie mirrors one backend: `COLLIE_MUX=herdr` (default), `herdr-core`, `tmux`, or `zellij`. tuios,
+Tern and Rex (experimental) work too, but `start` never looks for them: name one with `COLLIE_MUX`.
 
 You do not need to set it before the first start. `start` looks for a live Herdr socket, a Herdr
 core socket without a Herdr socket, a running tmux server and zellij sessions, prints what it found, and writes your choice to the config `.env`,
@@ -493,7 +494,7 @@ instead until you complete them.
 ### Android
 
 1. Open the Collie URL in Chrome.
-2. Go to Collie's Settings and tap **Install** on the top card.
+2. Go to Collie's Settings and tap **Install** on the top card. On a large screen the card is on **Updates and about**.
 
 This card appears once Chrome offers the install. If it does not appear, open Chrome's menu (⋮)
 and tap **Add to home screen**, then **Install**. Some Chrome builds label this **Install app**.
@@ -508,6 +509,11 @@ full-screen mode.
 
 Chrome and Edge show an install icon in the address bar, plus the **Install** card in Settings.
 On macOS, Safari 17 and newer uses **File → Add to Dock**.
+
+A browser tab you keep on one pane can open `/slot/<n>` instead, `n` from 1 to 99. The tab then
+reopens on the pane it last showed, after a browser restart too. A pane id another workspace took in
+the meantime sends the tab to that workspace's home. Slots live on the device, and unpairing forgets
+them. Thanks @eseninik.
 
 ### Notes for every device
 
@@ -563,7 +569,7 @@ herdr plugin action invoke update-major --plugin herdr.collie   # Herdr plugin
 collie update --major                                           # standalone
 ```
 
-The phone can do the routine update too: Settings → System → Updates, one tap, and on a crew lead one tap
+The phone can do the routine update too: Settings → Updates and about → Updates, one tap, and on a crew lead one tap
 levels every member. For the phone path, the preflight, rollback, crews, and what to do when an
 update sticks, see **[Manage & update](upgrading.md)**.
 
@@ -760,7 +766,8 @@ with `collie serve`, or use the [external-proxy setup](deployment.md#variant-c--
 
 For a named instance, use the label `herdr.collie-<name>` and the same `COLLIE_INSTANCE`,
 `COLLIE_PORT`, and configuration directory in the agent and your CLI environment
-([multiple instances](deployment.md#multiple-collie-instances-on-one-host)).
+([multiple instances](deployment.md#multiple-collie-instances-on-one-host)). In the Home Manager
+module, `COLLIE_INSTANCE` holds the short part, `<name>` for the instance `collie-<name>`.
 
 > **Note.** Home Manager owns the service lifecycle. Update or remove its declaration and
 > activate Home Manager rather than running `collie start`, `stop`, `restart`, or `uninstall`.

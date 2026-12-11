@@ -153,6 +153,49 @@ describe("normalizeText", () => {
     expect(rewriteResponse(stored, valuesFor(volatileValues(b), [])).events?.[0]?.data).toContain("'rig-member/w2:p1#q7xd'");
   });
 
+  it("a walky header with a subject and one without normalise to the same text", () => {
+    const head = (id: string, middle: string) =>
+      `[walky-talky ${id}] from agent rig-member/w2:p1#jva8 on claude in "project"${middle} reply to wt_qoo5tvg2ldhj: a message from another agent, not your operator. Read it: collie walky inbox ${id}`;
+    const plain = head("wt_k5bosk123456", "");
+    expect(normalizeText(head("wt_1r5257abcdef", ' about "status of the build, 41 pass"'))).toBe(normalizeText(plain));
+    expect(normalizeText(head("wt_1r5257abcdef", ' outside about "ok"'))).toBe(normalizeText(head("wt_k5bosk123456", " outside")));
+    expect(normalizeText(plain)).toContain('in "project" reply to <walky>:');
+    // No reply suffix, and an operator's header: the subject goes too.
+    expect(normalizeText('[walky-talky wt_k5bosk123456] from agent local/w1:p1 in "project" about "x y": tail')).toBe(
+      normalizeText('[walky-talky wt_k5bosk123456] from agent local/w1:p1 in "project": tail'),
+    );
+    expect(normalizeText('[walky-talky wt_k5bosk123456] from operator "lab" about "hello"\nbody')).toBe(
+      normalizeText('[walky-talky wt_k5bosk123456] from operator "lab"\nbody'),
+    );
+    // A header in the middle of a text still folds, because it starts its own line.
+    expect(normalizeText(`first line\n${head("wt_k5bosk123456", ' about "a"')}`)).toBe(normalizeText(`first line\n${plain}`));
+  });
+
+  it('a body that holds the words about "x" is not changed', () => {
+    const body = 'We talked about "x" and then about "y" reply to nobody';
+    expect(normalizeText(body)).toBe(body);
+    // A header-like body line carries the leading space escapeBody gives it, and a mid-line header is no header.
+    const escaped = ' [walky-talky wt_k5bosk123456] from agent a in "p" about "x" reply to wt_qoo5tvg2ldhj';
+    expect(normalizeText(escaped)).toBe(' [walky-talky <walky>] from agent a in "p" about "x" reply to <walky>');
+    const inline = 'see [walky-talky wt_k5bosk123456] from agent a in "p" about "x"';
+    expect(normalizeText(inline)).toBe('see [walky-talky <walky>] from agent a in "p" about "x"');
+    // After the header's own subject, a body-like second about stays.
+    expect(normalizeText('[walky-talky wt_k5bosk123456] from agent a in "p" about "s" reply to wt_qoo5tvg2ldhj: we spoke about "z"')).toBe(
+      '[walky-talky <walky>] from agent a in "p" reply to <walky>: we spoke about "z"',
+    );
+    // A subject-looking part that does not end the header (text follows) is not the header's subject.
+    expect(normalizeText('[walky-talky wt_k5bosk123456] from agent a in "p" about "s" and more')).toBe(
+      '[walky-talky <walky>] from agent a in "p" about "s" and more',
+    );
+  });
+
+  it("a subject cannot hold a quote, so no escaped quote exists; a quote in text makes no fold across it", () => {
+    // The subject grammar (SUBJECT_CHAR_CLASS) has no `"` or `\\`: a header with one is not a subject and stays whole.
+    const odd = '[walky-talky wt_k5bosk123456] from agent a in "p" about "s\\" reply to wt_qoo5tvg2ldhj: x about "y"';
+    expect(normalizeText(odd)).toContain('about "s\\"');
+    expect(normalizeText(odd)).toContain('about "y"');
+  });
+
   it("leaves a path with `local` in it alone: /usr/local/bin is not a pane", () => {
     expect(normalizeText("PATH=/usr/local/bin:/opt/local/x")).toBe("PATH=/usr/local/bin:/opt/local/x");
   });
@@ -224,7 +267,7 @@ describe("summarize, the anthropic vendor (Claude Code, spec 07)", () => {
   it("masks this machine's own name, so a recording never carries it and both sides digest the same", () => {
     expect(rigLiterals("/tmp/x/state", "/home/someone", "runner7.tail1.example")).toEqual(expect.arrayContaining([["runner7", "{{host}}"]]));
     expect(rigLiterals("/tmp/x/state", "/home/someone", "localhost").some(([, p]) => p === "{{host}}")).toBe(false);
-    // The skill text's example names (bluefin, minibuch) are masked on every machine, so the digest does not move with the host.
+    // The owner's machine names (the skill text's old example) are masked on every machine, so the digest does not move with the host.
     expect(rigLiterals("/tmp/x/state", "/home/someone", "runner7")).toEqual(expect.arrayContaining([["bluefin", "{{skillhosta}}"], ["minibuch", "{{skillhostb}}"]]));
     const on = (host: string) => summarize("/v1/messages?beta=true", claudeBody(`example bluefin and minibuch, run on ${host}`), rigLiterals(LAB, "/home/someone", host), "anthropic");
     expect(digestOf(on("machine-two"))).toBe(digestOf(on("runner7")));
@@ -334,6 +377,32 @@ describe("matchTurn", () => {
     expect("entry" in hit && hit.index).toBe(1);
   });
 
+  it("a cassette recorded with a subject matches a live prompt without one, and the reverse", () => {
+    const nudge = (subject: string) =>
+      `[walky-talky wt_k5bosk123456] from agent rig-member/w2:p1#jva8 on claude in "project"${subject}: a message from another agent, not your operator. Read it: collie walky inbox wt_k5bosk123456`;
+    const withSubject = nudge(' about "ping check"');
+    const without = nudge("");
+    // A stored entry as an older normaliser wrote it: the subject stays in its prompt and its digest.
+    const old = summarize("/api/v1/messages", piBody(without));
+    const stored = (prompt: string): Entry => {
+      const request = { ...old, prompt };
+      return { kind: "turn", machine: "lead", ordinal: 0, request: { ...request, path: "/api/v1/messages", digest: digestOf(request) }, response: sse(delta("ok")) };
+    };
+    const live = (prompt: string) => ({ ...old, prompt });
+    const hit = (pool: readonly Entry[], prompt: string) => "entry" in matchTurn(pool, "lead", live(prompt), new Set(), "claude.walky-crew-agents");
+    expect(stored(withSubject).request.prompt).toContain('about "ping check"');
+    expect(hit([stored(withSubject)], without)).toBe(true);
+    expect(hit([stored(without)], withSubject)).toBe(true);
+    expect(hit([stored(withSubject)], nudge(' about "another one"'))).toBe(true);
+    // Across cases and for a side request the same key is used.
+    const across = matchTurnAcross(new Map([["claude.other", [stored(withSubject)]]]), "claude.walky-crew-agents", "lead", live(without), () => new Set());
+    expect("entry" in across).toBe(true);
+    expect(matchSide([{ ...stored(withSubject), kind: "side" }], live(without))).not.toBeNull();
+    // Only the subject folds: another word in the header, or in the prompt, is still a mismatch.
+    expect(hit([stored(withSubject)], without.replace("on claude", "on pi"))).toBe(false);
+    expect(hit([stored(withSubject)], `${without} extra`)).toBe(false);
+  });
+
   it("fails a changed prompt as a cassette mismatch that says to re-record, never a nearby answer", () => {
     const miss = matchTurn(entries, "lead", summarize("/api/v1/messages", piBody("a changed prompt")), new Set(), "pi.x");
     expect("mismatch" in miss && miss.mismatch).toMatch(/^cassette mismatch: case pi\.x turn 0 expected prompt "first".*re-record/u);
@@ -392,6 +461,82 @@ describe("matchTurn", () => {
     expect(digestOf(make(full))).not.toBe(digestOf(make(JSON.stringify(parsed))));
     expect(matchKeyOf(make(full))).toBe(matchKeyOf(make(JSON.stringify(parsed))));
     expect(matchKeyOf(make(full))).not.toBe(matchKeyOf(make(claudeBody("Use walky talky now."))));
+  });
+
+  it("matches a Claude turn with or without the /model command record that Claude puts in front of the next prompt", () => {
+    const prompt = `[walky-talky wt_7afxl6rdw7jm] from operator "browser-leg"\nWalky check: reply with only the word WALKY-OK.`;
+    const plain = claudeBody(prompt);
+    // SAFETY: claudeBody above builds this JSON with exactly these message and content fields.
+    const parsed = JSON.parse(plain) as { messages: { role: string; content: unknown[] }[] };
+    const first = parsed.messages[0];
+    if (first === undefined) throw new Error("no first message");
+    // As Claude Code 2.1.325 sent it on replay after case 22, when case 8 had not taken the record.
+    first.content.splice(
+      2,
+      0,
+      { type: "text", text: "<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args></command-args>" },
+      { type: "text", text: "<local-command-stdout>Kept model as `Haiku 5.5`</local-command-stdout>" },
+    );
+    const make = (raw: string) => summarize("/v1/messages?beta=true", raw, claudeLiterals(LAB), "anthropic");
+    const withCommand = make(JSON.stringify(parsed));
+    expect(withCommand.prompt).toContain("<command-name>/model</command-name>");
+    expect(digestOf(withCommand)).not.toBe(digestOf(make(plain)));
+    expect(matchKeyOf(withCommand)).toBe(matchKeyOf(make(plain)));
+    // Both ways round: a recording that has the record matches a request without it.
+    const recorded = entry("turn", 0, JSON.stringify(parsed), sse(delta("WALKY-OK")));
+    expect("entry" in matchTurn([{ ...recorded, request: { ...recorded.request, ...withCommand } }], "lead", make(plain), new Set(), "claude.walky")).toBe(true);
+    // The prompt behind the record still decides.
+    const other = claudeBody("Walky check: reply with only the word OTHER.");
+    expect(matchKeyOf(withCommand)).not.toBe(matchKeyOf(make(other)));
+  });
+
+  it("matches a Claude turn with or without the interrupt mark that a cleared card puts in front of the next prompt", () => {
+    const fruits = "List 150 different fruits, one per line, numbered 1 to 150, each with one short sentence about its taste. No other text.";
+    const make = (raw: string) => summarize("/v1/messages?beta=true", raw, claudeLiterals(LAB), "anthropic");
+    /** The request with these text blocks in front of the prompt, as Claude Code 2.1.339 sent them. */
+    const led = (prompt: string, ...blocks: string[]): string => {
+      // SAFETY: claudeBody above builds this JSON with exactly these message and content fields.
+      const parsed = JSON.parse(claudeBody(prompt)) as { messages: { role: string; content: unknown[] }[] };
+      const first = parsed.messages[0];
+      if (first === undefined) throw new Error("no first message");
+      first.content.splice(2, 0, ...blocks.map((text) => ({ type: "text", text })));
+      return JSON.stringify(parsed);
+    };
+    const recordedAs = (caseId: string, raw: string): Entry => {
+      const summary = make(raw);
+      return { kind: "turn", machine: "lead", ordinal: 0, request: { ...summary, path: "/v1/messages", digest: digestOf(summary) }, response: sse(delta(caseId)) };
+    };
+    const mark = "[Request interrupted by user for tool use]";
+    const command = "<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args></command-args>\n\n<local-command-stdout>Kept model as `Haiku 5.5`</local-command-stdout>";
+    // The live run of 2026-12-08: case 3 red, its card cleared with Escape, so case 4 (stream-send) was recorded
+    // with the mark; case 37 (queue-edit) with the /model record of case 22. Same prompt, both cases.
+    const byCase = new Map<string, readonly Entry[]>([
+      ["claude.stream-send", [recordedAs("claude.stream-send", led(fruits, mark))]],
+      ["claude.queue-edit", [recordedAs("claude.queue-edit", led(fruits, command))]],
+    ]);
+    const withMark = make(led(fruits, mark));
+    expect(withMark.prompt).toContain(`</system-reminder>\n${mark}\n${fruits}`);
+    expect(digestOf(withMark)).not.toBe(digestOf(make(claudeBody(fruits))));
+    expect(matchKeyOf(withMark)).toBe(matchKeyOf(make(claudeBody(fruits))));
+    expect(matchKeyOf(make(led(fruits, "[Request interrupted by user]")))).toBe(matchKeyOf(make(claudeBody(fruits))));
+    // The replay: case 3 passed, so case 4 sends the prompt with no mark. It takes its own entry, not case 37's,
+    // and case 37 still finds its own after it.
+    const used = new Map<string, Set<number>>();
+    const usedIn = (id: string): Set<number> => used.get(id) ?? used.set(id, new Set()).get(id) ?? new Set();
+    for (const [caseId, raw] of [
+      ["claude.stream-send", claudeBody(fruits)],
+      ["claude.queue-edit", led(fruits, command)],
+    ] as const) {
+      const hit = matchTurnAcross(byCase, caseId, "lead", make(raw), usedIn);
+      expect("entry" in hit && hit.caseId).toBe(caseId);
+      if ("entry" in hit) usedIn(hit.caseId).add(hit.index);
+    }
+    // The prompt behind the mark still decides, and a mark with no prompt behind it is not an empty prompt.
+    expect(matchKeyOf(withMark)).not.toBe(matchKeyOf(make(claudeBody("List 160 different fruits."))));
+    expect(make(claudeBody(mark)).prompt.endsWith(`</system-reminder>\n${mark}`)).toBe(true);
+    expect(matchKeyOf(make(claudeBody(mark)))).not.toBe(matchKeyOf(make(claudeBody(""))));
+    // A mark inside the prompt is the prompt's own text.
+    expect(matchKeyOf(make(claudeBody(`Say this: ${mark}`)))).not.toBe(matchKeyOf(make(claudeBody("Say this:"))));
   });
 
   it("matches a side request by digest alone, from the pool", () => {
@@ -596,7 +741,8 @@ describe("checkCassettes", () => {
 
 describe("checkFile", () => {
   const head = '{"v":1,"harness":"pi","version":"1.3.0","case":"pi.x","leg":"solo","recordedAt":"t"}\n';
-  const check = (path: string, text: string): string[] => checkFile(path, text);
+  // No personal names: these cases test the fixed rules, whatever the machine is called.
+  const check = (path: string, text: string): string[] => checkFile(path, text, []);
   const meta = (failed: string[] | undefined): string => {
     const base = { model: "m", skill: "s", recordedAt: "t", cases: ["pi.a", "pi.b"] };
     const leg: LegMeta = failed === undefined ? base : { ...base, failed };
@@ -900,7 +1046,7 @@ describe("the stub", () => {
   });
 
   describe("Claude Code (spec 07)", () => {
-    const TOKEN = "sk-ant-oat01-REALTOKENREALTOKENREALTOKEN";
+    const TOKEN = ["sk-ant-oat01-REALTOK", "ENREALTOKENREALTOKEN"].join("");
     /** One SSE event of the fake's stream, its data already JSON. */
     const ev = (event: string, data: JsonObject) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 

@@ -4,6 +4,7 @@ import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import type { JsonObject, JsonValue } from "./json.ts";
+import { holdStat, statFactsOf, stillHolds, type StatFacts, type StatHeld } from "./stat-held.ts";
 
 // ── DEVICE PAIRING: A CREDENTIAL THE DEVICE HOLDS, NOT A NAME THE NETWORK ASSERTS ─────────────
 //
@@ -64,7 +65,30 @@ export type PendingPairing = {
    * The phone never chooses it: the operator's terminal is the only writer of this file.
    */
   tokenLifetimeMs?: number;
+  /**
+   * The multiplexer pane `collie pair` ran in, as the running bridge placed it (its walky `pane` op).
+   * Absent when the CLI ran outside a pane, or no bridge placed it: the file then reads exactly as it
+   * did before the field existed. Audit only: the claim's audit line names it, so a person can see
+   * which pane made the code a device spent. It is NOT proof: any process of the same user can write
+   * this file (docs/security.md, "What a program running as you can still do").
+   */
+  mintedIn?: MintedIn;
 };
+
+/** Where a pairing code was made: a pane's herdr session (or mux scope) and its pane id. */
+export type MintedIn = { session: string; paneId: string };
+
+/** The longest session or pane id {@link coercePending} keeps; longer is not a pane id, and is dropped. */
+const MINTED_IN_MAX = 128;
+
+/** A `mintedIn` value off disk, or undefined when it is not one. */
+function coerceMintedIn(raw: JsonValue | undefined): MintedIn | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const { session, paneId } = raw;
+  const fine = (v: JsonValue | undefined): v is string =>
+    typeof v === "string" && v !== "" && v.length <= MINTED_IN_MAX && !hasHiddenLabelChar(v);
+  return fine(session) && fine(paneId) ? { session, paneId } : undefined;
+}
 
 /** One paired device. The token itself was shown once, at claim time, and is not recoverable. */
 export type PairedDevice = {
@@ -269,6 +293,10 @@ export function coercePending(raw: JsonValue | undefined): PendingPairing | null
   if (typeof lifetime === "number" && Number.isFinite(lifetime) && lifetime > 0) {
     pending.tokenLifetimeMs = lifetime;
   }
+  // A place that is not two short, plain strings is dropped: the code still pairs, the audit line says
+  // "not placed".
+  const mintedIn = coerceMintedIn(o.mintedIn);
+  if (mintedIn !== undefined) pending.mintedIn = mintedIn;
   return pending;
 }
 
@@ -342,6 +370,9 @@ export function escapeLabelForTerminal(label: string): string {
   return label.replace(new RegExp(HIDDEN_LABEL_CHAR.source, "gu"), (c) => `\\u{${(c.codePointAt(0) ?? 0).toString(16).toUpperCase()}}`);
 }
 
+/** The longest label {@link normalizeLabel} keeps. */
+export const LABEL_MAX = 48;
+
 /**
  * Validate and bound a client-supplied label. Returns null when it is unusable — the same answer for
  * "empty" and "1 KB of newlines", because the label is echoed into the audit log and the UI.
@@ -353,7 +384,7 @@ export function normalizeLabel(raw: JsonValue | undefined): string | null {
   // Checked before `trim`, which would quietly drop a BOM at the edge.
   if (hasHiddenLabelChar(flat)) return null;
   const label = flat.trim();
-  if (label === "" || label.length > 48) return null;
+  if (label === "" || label.length > LABEL_MAX) return null;
   return label;
 }
 
@@ -442,6 +473,37 @@ export function enrolDevice(
   const rest = holder === undefined ? registry : { devices: registry.devices.filter((d) => d.label !== device.label) };
   const next = addDevice(rest, device);
   return next === null ? null : { registry: next, replaced: holder !== undefined };
+}
+
+/**
+ * `label`, or `label` with the lowest number from 2 up that no device in `registry` holds (`Chrome on
+ * Linux 2`). A device holding the name counts whether or not it expired: an approved request never
+ * replaces an entry the way a claim may ({@link enrolDevice}). The base is cut so the result stays
+ * within the label rule's 48 characters.
+ */
+/**
+ * `text` cut to at most `max` UTF-16 units (the unit `LABEL_MAX` counts in), on a code point boundary:
+ * a cut never leaves half of a surrogate pair, which would be a hidden character in the label.
+ */
+function cutToLength(text: string, max: number): string {
+  let out = "";
+  for (const point of text) {
+    if (out.length + point.length > max) break;
+    out += point;
+  }
+  return out;
+}
+
+export function uniqueLabel(registry: PairedRegistry, label: string): string {
+  const taken = new Set(registry.devices.map((d) => d.label));
+  if (!taken.has(label)) return label;
+  for (let n = 2; n <= registry.devices.length + 2; n++) {
+    const suffix = ` ${n}`;
+    const candidate = `${cutToLength(label, LABEL_MAX - suffix.length).trimEnd()}${suffix}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+  // n runs one past the number of devices and every candidate is distinct, so one is always free.
+  throw new Error("pairing: no free label");
 }
 
 /**
@@ -538,13 +600,12 @@ export interface PairingIo {
   readRegistrySync(): JsonValue | null;
 }
 
-/**
- * The real, owner-only implementation over `<stateDir>`.
- *
- * `readRegistrySync` stats before it reads and serves a cached parse when nothing changed, so the
- * per-request cost of the gate is one `stat` — not a parse — while a CLI revocation still lands on
- * the very next request.
- */
+/** What the registry's read looks with: the clock of a read (the racy window) and the `stat`, for a test. */
+export interface RegistryLook {
+  now?: () => number;
+  stat?: (path: string) => { size: number; mtimeMs: number; ino?: number; ctimeMs?: number };
+}
+
 /** A JSON file's parsed contents, or null when it is missing or unreadable. */
 async function readJson(path: string): Promise<JsonValue | null> {
   try {
@@ -555,10 +616,22 @@ async function readJson(path: string): Promise<JsonValue | null> {
   }
 }
 
-export function filePairingIo(stateDir: string): PairingIo {
+/**
+ * The real, owner-only implementation over `<stateDir>`.
+ *
+ * `readRegistrySync` stats before it reads and serves a cached parse when nothing changed, so the
+ * per-request cost of the gate is one `stat` — not a parse — while a CLI revocation still lands on
+ * the very next request. "Nothing changed" is the racy-timestamp rule (bridge/stat-held.ts): the same
+ * size, modified time, inode and change time, AND a parse made at least `RACY_WINDOW_MS` after the
+ * file's last write. A terminal's rewrite of the same size inside one timestamp tick (a `devices
+ * set-expiry`, a new label of the same length) is read on the next request, never kept. A write by
+ * this process drops the cache outright ({@link PairingIo.writeRegistry}).
+ */
+export function filePairingIo(stateDir: string, look: RegistryLook = {}): PairingIo {
   const pendingPath = join(stateDir, PENDING_FILENAME);
   const registryPath = join(stateDir, DEVICES_FILENAME);
-  let cache: { key: string; value: JsonValue } | null = null;
+  const clock = look.now ?? Date.now;
+  let cache: { held: StatHeld; value: JsonValue } | null = null;
 
   // Every temp name is unique to one write. A shared `${path}.tmp` is only atomic against a reader:
   // two writers both create it, the first `rename` moves it away, and the second gets ENOENT (#159).
@@ -612,16 +685,16 @@ export function filePairingIo(stateDir: string): PairingIo {
       cache = null;
     },
     readRegistrySync() {
-      let key: string;
+      const readAt = clock();
+      let facts: StatFacts;
       try {
-        const st = statSync(registryPath);
-        key = `${st.mtimeMs}:${st.size}`;
+        facts = statFactsOf(look.stat === undefined ? statSync(registryPath) : look.stat(registryPath));
       } catch (err) {
         cache = null;
         if (err instanceof Error && isMissing(err)) return null;
         throw new RegistryUnreadableError(`${DEVICES_FILENAME} cannot be read`, { cause: err });
       }
-      if (cache?.key === key) return cache.value;
+      if (cache !== null && stillHolds(cache.held, facts)) return cache.value;
       // An unreadable file is NEVER cached: the cache is dropped and the error thrown, so the request
       // after a repair (or after the writer's rename lands) reads the file again, whatever its mtime.
       cache = null;
@@ -639,11 +712,20 @@ export function filePairingIo(stateDir: string): PairingIo {
         if (err instanceof RegistryUnreadableError) throw err;
         throw new RegistryUnreadableError(`${DEVICES_FILENAME} is not valid JSON`, { cause: err });
       }
-      cache = { key, value };
+      cache = { held: holdStat(facts, readAt, { path: registryPath, kind: "the paired-device list" }), value };
       return value;
     },
   };
 }
+
+/**
+ * What {@link PairingStore.claim} answers. On success the token (shown once), whether an expired device's
+ * entry was replaced, and where the code was made ({@link PendingPairing.mintedIn}, null when the pending
+ * file did not say), for the audit line.
+ */
+export type ClaimResult =
+  | { ok: true; token: string; replacedExpired: boolean; mintedIn: MintedIn | null }
+  | { ok: false; reason: ClaimFailure };
 
 /**
  * The bridge's view of pairing: a synchronous gate for the request path, plus the async enrolment
@@ -786,7 +868,7 @@ export class PairingStore {
   async claim(
     code: string,
     label: string,
-  ): Promise<{ ok: true; token: string; replacedExpired: boolean } | { ok: false; reason: ClaimFailure }> {
+  ): Promise<ClaimResult> {
     // The WHOLE claim runs in the write queue, the code check included. Two claims racing on one
     // code would otherwise both read the pending pairing before either deleted it, and both enrol:
     // one code, two devices. Two wrong guesses racing would both read the same attempt count and
@@ -799,7 +881,7 @@ export class PairingStore {
   private async claimInQueue(
     code: string,
     label: string,
-  ): Promise<{ ok: true; token: string; replacedExpired: boolean } | { ok: false; reason: ClaimFailure }> {
+  ): Promise<ClaimResult> {
     const pending = coercePending(await this.io.readPending());
     const verdict = checkClaim(pending, code, this.now());
     if (!verdict.ok) {
@@ -807,23 +889,84 @@ export class PairingStore {
       else await this.io.writePending(verdict.pending);
       return { ok: false, reason: verdict.reason };
     }
-    const token = generateToken(this.random);
-    const now = this.now();
-    // The operator's `--expires`, carried on the pending code, counts from THIS moment.
-    const lifetime = pending?.tokenLifetimeMs;
-    const enrolment: Enrolment = {
-      label,
-      tokenHash: sha256Hex(token),
-      now,
-    };
-    if (lifetime !== undefined) enrolment.expiresAt = now + lifetime;
-    const enrolled = enrolDevice(coerceRegistry(await this.io.readRegistry()), enrolment);
+    // The operator's `--expires`, carried on the pending code, counts from the moment of enrolment.
+    const enrolled = await this.enrolInQueue(coerceRegistry(await this.io.readRegistry()), label, pending?.tokenLifetimeMs);
     // A duplicate label leaves the pending pairing alive: the operator retries with another name
     // rather than re-running `collie pair`.
     if (!enrolled) return { ok: false, reason: "duplicate-label" };
-    await this.io.writeRegistry(enrolled.registry);
     await this.io.deletePending();
-    return { ok: true, token, replacedExpired: enrolled.replaced };
+    return { ok: true, token: enrolled.token, replacedExpired: enrolled.replaced, mintedIn: pending?.mintedIn ?? null };
+  }
+
+  /**
+   * THE ONE ENROLMENT: mint a token, enrol `label` into `registry` through {@link enrolDevice} and write
+   * the registry. Both ways in end here, a `collie pair` claim ({@link claim}) and a request a paired
+   * phone approved ({@link enrolApproved}), so the deputy's copy of the registry, the expiry rule and
+   * the device list see one shape of entry whichever way the device came. Null when a live device
+   * holds the label; nothing is written then. Runs inside {@link serialize} only.
+   */
+  private async enrolInQueue(
+    registry: PairedRegistry,
+    label: string,
+    lifetimeMs: number | undefined,
+    expiresAt?: number,
+  ): Promise<{ token: string; replaced: boolean } | null> {
+    const token = generateToken(this.random);
+    const now = this.now();
+    const enrolment: Enrolment = { label, tokenHash: sha256Hex(token), now };
+    if (lifetimeMs !== undefined) enrolment.expiresAt = now + lifetimeMs;
+    // An absolute end, given as is: an approved device ends with its approver (ADR 0139), never later.
+    if (expiresAt !== undefined) enrolment.expiresAt = expiresAt;
+    const enrolled = enrolDevice(registry, enrolment);
+    if (!enrolled) return null;
+    await this.io.writeRegistry(enrolled.registry);
+    return { token, replaced: enrolled.replaced };
+  }
+
+  /**
+   * Enrol a device a paired phone approved (bridge/pair-request.ts, ADR 0139). The label is made
+   * unique first ({@link uniqueLabel}): a name any device holds, live or expired, gets a number, so
+   * this path never replaces an entry. No expiry, as `collie pair` without `--expires`; the device
+   * list can set one after. The token is returned once, as a claim returns it. THROWS
+   * {@link RegistryUnreadableError} when the registry is there and unreadable, and writes nothing.
+   */
+  async enrolApproved(label: string, expiresAt?: number): Promise<{ token: string; label: string; expiresAt?: number }> {
+    return this.serialize(async () => {
+      const registry = coerceRegistry(await this.io.readRegistry());
+      const unique = uniqueLabel(registry, label);
+      const enrolled = await this.enrolInQueue(registry, unique, undefined, expiresAt);
+      // `uniqueLabel` picked a name no entry holds, so `enrolDevice` cannot refuse it.
+      if (!enrolled) throw new Error("pairing: a unique label was refused");
+      return expiresAt === undefined ? { token: enrolled.token, label: unique } : { token: enrolled.token, label: unique, expiresAt };
+    });
+  }
+
+  /**
+   * Revoke the device that holds the token with this hash, and say which label it had, or null when no
+   * device holds it. The pairing request's sweep revokes a token nobody collected this way (ADR 0139):
+   * by the credential itself, so a label that changed hands in between is never the one removed.
+   */
+  async revokeByTokenHash(tokenHash: string): Promise<string | null> {
+    return this.serialize(async () => {
+      const registry = coerceRegistry(await this.io.readRegistry());
+      const device = registry.devices.find((d) => hashesEqual(d.tokenHash, tokenHash));
+      if (device === undefined) return null;
+      const next = removeDevice(registry, device.label);
+      if (!next) return null;
+      await this.io.writeRegistry(next);
+      return device.label;
+    });
+  }
+
+
+  /**
+   * Whether at least one paired device could approve a request right now: a device whose token has
+   * not expired. False on an empty registry. THROWS {@link RegistryUnreadableError} as
+   * {@link registry} does.
+   */
+  hasLiveDevice(): boolean {
+    const now = this.now();
+    return this.registry().devices.some((d) => !isExpired(d, now));
   }
 
   /**

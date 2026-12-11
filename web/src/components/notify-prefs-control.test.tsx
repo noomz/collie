@@ -5,7 +5,9 @@ import { http, HttpResponse } from "msw";
 
 import { server } from "@/test/setup";
 import { NotifyPrefsControl } from "@/components/notify-prefs-control";
-import type { CacheWatchListEntry } from "@/lib/types";
+import { __resetOperatorCommands } from "@/lib/operator-config";
+import { __resetSessionCards, noteSessionCards } from "@/lib/session-cards";
+import type { CacheWatchListEntry, MuxConfig, PaneSignalKind, SessionSummary } from "@/lib/types";
 
 // NotifyPrefsControl fetches the bridge-wide prefs on mount and toggles them optimistically. We drive
 // it through MSW: the GET seeds the switches, the POST captures the single-key partial and echoes the
@@ -22,6 +24,9 @@ interface Prefs {
   updates: boolean;
   cache: boolean;
   machines: boolean;
+  decisions: boolean;
+  words: boolean;
+  program?: boolean;
 }
 
 // The control sends ONE key per toggle, so a patch is a partial of the same contract — which is
@@ -31,7 +36,7 @@ let currentPrefs: Prefs;
 
 beforeEach(() => {
   lastPatch = undefined;
-  currentPrefs = { blocked: true, done: false, individual: true, updates: true, cache: false, machines: true };
+  currentPrefs = { blocked: true, done: false, individual: true, updates: true, cache: false, machines: true, decisions: true, words: true };
   server.use(
     http.get("/api/notifications/prefs", () => HttpResponse.json(currentPrefs)),
     http.post<never, Partial<Prefs>>("/api/notifications/prefs", async ({ request }) => {
@@ -45,18 +50,18 @@ beforeEach(() => {
 describe("NotifyPrefsControl", () => {
   test("renders the fetched prefs onto the switches", async () => {
     render(<NotifyPrefsControl />);
-    const needs = await screen.findByRole("switch", { name: /needs input/i });
+    const needs = await screen.findByRole("switch", { name: /needs you/i });
     const finished = await screen.findByRole("switch", { name: /finished/i });
-    const updates = await screen.findByRole("switch", { name: /app updates/i });
+    const updates = await screen.findByRole("switch", { name: /a new collie version/i });
     expect(needs).toBeChecked(); // blocked default on
     expect(finished).not.toBeChecked(); // done default off
     expect(updates).toBeChecked(); // updates default on
   });
 
-  test("toggling App updates POSTs the single-key partial update", async () => {
+  test("toggling A new Collie version POSTs the single-key partial update", async () => {
     const user = userEvent.setup();
     render(<NotifyPrefsControl />);
-    const updates = await screen.findByRole("switch", { name: /app updates/i });
+    const updates = await screen.findByRole("switch", { name: /a new collie version/i });
 
     await user.click(updates); // on → off
 
@@ -81,7 +86,7 @@ describe("NotifyPrefsControl", () => {
     const individual = await screen.findByRole("switch", { name: /one notification per agent/i });
     const names = screen.getAllByRole("switch").map((s) => s.getAttribute("aria-label"));
     const at = names.indexOf("One notification per agent");
-    expect(names.slice(at - 2, at)).toEqual(["Needs input", "Finished"]);
+    expect(names.slice(at - 2, at)).toEqual(["Needs you", "Finished"]);
     expect(screen.getByText(/each agent that needs you gets its own notification/i)).toBeInTheDocument();
     await waitFor(() => expect(individual).not.toBeDisabled());
     expect(individual).toBeChecked();
@@ -98,7 +103,7 @@ describe("NotifyPrefsControl", () => {
       http.post("/api/notifications/prefs", () => new HttpResponse(null, { status: 500 })),
     );
     render(<NotifyPrefsControl />);
-    const needs = await screen.findByRole("switch", { name: /needs input/i });
+    const needs = await screen.findByRole("switch", { name: /needs you/i });
     expect(needs).toBeChecked();
 
     await user.click(needs); // optimistic → off, POST 500 → revert to on
@@ -110,7 +115,7 @@ describe("NotifyPrefsControl", () => {
 describe("NotifyPrefsControl — the fourth switch and the panes it watches", () => {
   const ENTRIES: CacheWatchListEntry[] = [
     { id: "e1", label: "web-worker" },
-    { id: "e2", label: "backend", host: "minibuch" },
+    { id: "e2", label: "backend", host: "workshop" },
   ];
 
   beforeEach(() => {
@@ -125,10 +130,10 @@ describe("NotifyPrefsControl — the fourth switch and the panes it watches", ()
 
   test("renders six switch rows, the cache warning last so its watched panes sit under it", async () => {
     render(<NotifyPrefsControl />);
-    expect(await screen.findByRole("switch", { name: /needs input/i })).toBeInTheDocument();
+    expect(await screen.findByRole("switch", { name: /needs you/i })).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: /finished/i })).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: /one notification per agent/i })).toBeInTheDocument();
-    expect(screen.getByRole("switch", { name: /app updates/i })).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: /a new collie version/i })).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: /machine load stays high/i })).toBeInTheDocument();
     expect(screen.getByRole("switch", { name: /cache about to go cold/i })).toBeInTheDocument();
     expect(screen.getAllByRole("switch").at(-1)).toHaveAccessibleName(/cache about to go cold/i);
@@ -145,6 +150,26 @@ describe("NotifyPrefsControl — the fourth switch and the panes it watches", ()
 
     await waitFor(() => expect(lastPatch).toEqual({ machines: false }));
     await waitFor(() => expect(machines).not.toBeChecked());
+  });
+
+  // No ask sends a notification (ADR 0179 addendum): the field `decisions` stays in the prefs, and has no switch.
+  test("there is no switch for an ask, and the stored decisions field is not drawn", async () => {
+    render(<NotifyPrefsControl />);
+    await screen.findByRole("switch", { name: /cache about to go cold/i });
+    expect(screen.queryByRole("switch", { name: /an ask marked now/i })).toBeNull();
+    expect(screen.getAllByRole("switch")).toHaveLength(7);
+  });
+
+  // A needs-you push says what the agent waits on (ADR 0186): on by default, and this switch turns it off.
+  test("the words switch is on by default and POSTs {words: false}", async () => {
+    const user = userEvent.setup();
+    render(<NotifyPrefsControl />);
+    const words = await screen.findByRole("switch", { name: /show what the agent needs/i });
+    await waitFor(() => expect(words).toBeChecked());
+
+    await user.click(words);
+
+    await waitFor(() => expect(lastPatch).toEqual({ words: false }));
   });
 
   test("toggling the fourth switch POSTs {cache: true}", async () => {
@@ -171,7 +196,7 @@ describe("NotifyPrefsControl — the fourth switch and the panes it watches", ()
 
     expect(await screen.findByText("web-worker")).toBeInTheDocument();
     expect(screen.getByText("backend")).toBeInTheDocument();
-    expect(screen.getByText("minibuch")).toBeInTheDocument();
+    expect(screen.getByText("workshop")).toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: /stop watching/i })).toHaveLength(2);
   });
 
@@ -184,5 +209,74 @@ describe("NotifyPrefsControl — the fourth switch and the panes it watches", ()
 
     await waitFor(() => expect(screen.queryByText("web-worker")).not.toBeInTheDocument());
     expect(screen.getByText("backend")).toBeInTheDocument();
+  });
+});
+
+// ADR 0206: a program in a pane may ask for a push. The switch is drawn only where a session passes that on
+// (`MuxConfig.paneSignals` lists `notification`), and it is off until a person turns it on.
+describe("NotifyPrefsControl, the program notifications switch", () => {
+  const block = (paneSignals?: PaneSignalKind[]): MuxConfig => {
+    const cfg: MuxConfig = { name: "reference", capabilities: {}, unsupportedKeys: [], notes: {} };
+    if (paneSignals !== undefined) cfg.paneSignals = paneSignals;
+    return cfg;
+  };
+  const card = (name: string, isPrimary: boolean): SessionSummary => ({ name, isPrimary, reachable: true, agents: 0, working: 0, blocked: 0 });
+
+  /** Serve `/api/config` for the machine's primary session and, per name, for a named session. */
+  function declares(lead: MuxConfig, named: Record<string, MuxConfig> = {}): void {
+    server.use(
+      http.get("/api/config", ({ request }) => {
+        const session = new URL(request.url).searchParams.get("session");
+        const mux = session === null ? lead : (named[session] ?? lead);
+        return HttpResponse.json({ push: true, vapidPublicKey: "", mux });
+      }),
+    );
+  }
+
+  beforeEach(() => {
+    __resetOperatorCommands();
+    __resetSessionCards();
+  });
+
+  test("is hidden while no session says it passes notifications on", async () => {
+    declares(block(["bell", "progress"]));
+    render(<NotifyPrefsControl />);
+    await screen.findByRole("switch", { name: /cache about to go cold/i });
+    expect(screen.queryByRole("switch", { name: "Program notifications" })).toBeNull();
+  });
+
+  test("is hidden on a bridge that sends no paneSignals", async () => {
+    declares(block());
+    render(<NotifyPrefsControl />);
+    await screen.findByRole("switch", { name: /cache about to go cold/i });
+    expect(screen.queryByRole("switch", { name: "Program notifications" })).toBeNull();
+  });
+
+  test("is drawn, off, with its hint, once the machine's multiplexer lists notification", async () => {
+    declares(block(["bell", "notification"]));
+    render(<NotifyPrefsControl />);
+    const program = await screen.findByRole("switch", { name: "Program notifications" });
+    expect(program).not.toBeChecked();
+    expect(screen.getByText("A push when a program in a pane asks for one.")).toBeInTheDocument();
+  });
+
+  test("is drawn when only a second session of the machine lists notification", async () => {
+    declares(block(["bell"]), { other: block(["notification"]) });
+    noteSessionCards([card("main", true), card("other", false)], undefined);
+    render(<NotifyPrefsControl />);
+    expect(await screen.findByRole("switch", { name: "Program notifications" })).toBeInTheDocument();
+  });
+
+  test("turning it on POSTs {program: true} and the switch follows", async () => {
+    const user = userEvent.setup();
+    declares(block(["notification"]));
+    render(<NotifyPrefsControl />);
+    const program = await screen.findByRole("switch", { name: "Program notifications" });
+    await waitFor(() => expect(program).toBeEnabled());
+
+    await user.click(program);
+
+    await waitFor(() => expect(lastPatch).toEqual({ program: true }));
+    await waitFor(() => expect(program).toBeChecked());
   });
 });

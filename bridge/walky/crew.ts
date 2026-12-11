@@ -30,21 +30,29 @@
 import { randomBytes } from "node:crypto";
 
 import type { JsonObject, JsonValue } from "../json.ts";
-import { fingerprintOfCert } from "../crew/identity.ts";
+import { fingerprintOfCert, isReservedMemberId } from "../crew/identity.ts";
 import type { PeerSnapshotBody } from "../crew/merge.ts";
 import { signCanonical, verifyCanonical } from "../crew/signing.ts";
 import type { TrustedMember, TrustStoreData } from "../crew/trust-store.ts";
 import { bareAddress, INSTANCE_TOKEN, isPaneId, isScopeAddress, labelOf, LOCAL_MEMBER, paneAddress, parseAddress, type WalkyAddress } from "./address.ts";
+import { OLDER_MEMBER, type BorderAnswer } from "./border.ts";
 import { attestationString, signMessage, verifyMessage, voucherString } from "./canonical.ts";
 import { cleanBody } from "./clean.ts";
 import type { RouteRemote } from "./deliver.ts";
 import type { LogRecord, WalkyLog } from "./log.ts";
-import { readCrewDelivery, readErrorText, readMessage, readOutcomesPush, readReceiptsAnswer, readWalkyCursor, type CrewSenderBlock, type WalkyReportBody } from "./parse.ts";
+import { namesOfPane, withNames } from "./names.ts";
+import { readCrewDelivery, readErrorText, readMessage, readOutcomesPush, readReceiptsAnswer, readWalkyCursor, readWhoAnswer, type CrewSenderBlock, type WalkyReportBody } from "./parse.ts";
 import type { WalkyService } from "./service.ts";
+import { groupOfSession, spaceOfPane } from "./space.ts";
 import { movesForward, receiptReason, WALKY_BODY_MAX, WALKY_HARNESS_MAX, WALKY_LABEL_MAX, type WalkyMessage, type WalkyReceipt, type WalkyReceiptState, type WalkySkipped, type WalkyTarget, type WalkyVerified } from "./types.ts";
 
 /** The member-to-lead route, under the crew prefix: `POST /crew/v1/walky`. */
 export const CREW_WALKY_ROUTE = "walky";
+/**
+ * The member-to-lead route of the crew's pane list, under the crew prefix: `POST /crew/v1/walky/who`
+ * (M98 spec 04). Signed like the message route, answered only by a lead, and a read: it changes nothing.
+ */
+export const CREW_WALKY_WHO_ROUTE = "walky/who";
 /** The pane segment of the lead-to-member route when the message names a whole machine. */
 export const WALKY_ALL_SEGMENT = "all";
 /** The sibling of a member's snapshot body that carries its walky report (§21). */
@@ -70,7 +78,7 @@ export const WALKY_OUTBOX_MAX = 100;
 /** One answer of a crew route: a status and a JSON body. The router and the dispatch frame it. */
 export interface CrewAnswer {
   readonly status: number;
-  readonly body: { readonly error: string } | { readonly receipts: readonly WalkyReceipt[] } | { readonly written: number };
+  readonly body: { readonly error: string } | { readonly receipts: readonly WalkyReceipt[] } | { readonly written: number } | { readonly targets: readonly WalkyTarget[] };
 }
 
 const UNAUTHORIZED: CrewAnswer = { status: 401, body: { error: "unauthorized" } };
@@ -100,7 +108,8 @@ function crewAddressable(to: string): boolean {
 function routeFits(to: WalkyAddress, self: string, segment: string): boolean {
   if (to.kind === "all") return segment === WALKY_ALL_SEGMENT;
   if (isScopeAddress(to)) return segment !== WALKY_ALL_SEGMENT && isPaneId(segment);
-  if (to.memberId !== self) return false;
+  // A client's address (M109 spec 04) is never a route of a member: a reply to a client goes to its lead.
+  if (to.memberId !== self || to.kind === "client") return false;
   return to.kind === "member-all" ? segment === WALKY_ALL_SEGMENT : segment === to.paneId;
 }
 
@@ -135,7 +144,11 @@ export type CrewMessageProblem = { readonly status: 400; readonly error: string 
  *   - an agent's `from.address` names a pane on the signer's member; an operator names no address and
  *     no harness;
  *   - `from.label` and `from.harness`: printable ASCII with no `[ ] ( )`, at most 48 and 32 characters;
- *   - the body as the sender's bridge cleans it, and an address that names its member.
+ *   - the body as the sender's bridge cleans it, and an address that names its member;
+ *   - the sender's space (M98): well formed (parse.ts `readSpace`, or the message did not read at all),
+ *     null or absent for an operator, and an unnamed key under the signer's own member id, so a member
+ *     cannot claim another machine's unnamed space. A named key is taken as claimed: the name is the
+ *     operator's to give, and a named space joins the space of that name on every machine.
  *
  * A malformed field is a 400 that says why (the caller passed both factors, §8.5); a claim that does
  * not match the signer is the uniform 401 (§8.1).
@@ -150,17 +163,25 @@ export function checkCrewMessage(message: WalkyMessage): CrewMessageProblem {
     return { status: 400, error: "the sender's harness is not a header field of at most 32 characters" };
   }
   if (!cleanEnough(message.body)) return { status: 400, error: "a walky message needs a clean body of at most 4000 characters" };
+  // A client's message (M109 spec 04) never crosses this seam: the lead hands it to a member on the client
+  // path, as a request it composes there, so a member can never claim to speak for a client here.
+  if (message.kind === "client") return { status: 400, error: "a program's message does not cross the walky seam" };
   if (message.kind === "operator" && (message.from.address !== null || message.from.harness !== null)) {
     return { status: 400, error: "the sender's address does not fit its kind" };
   }
   if (message.kind === "agent" && message.from.address === null) return { status: 400, error: "the sender's address does not fit its kind" };
+  if (message.kind === "operator" && message.from.space !== undefined && message.from.space !== null) return { status: 400, error: "the sender's space does not fit its kind" };
   if (!crewAddressable(message.to)) return { status: 400, error: "an address on a crew names its member" };
-  // The machine that signed is the machine that sent, and an agent's pane is on that machine.
-  if (message.signer === null || message.from.memberId !== message.signer) return { status: 401 };
+  // The machine that signed is the machine that sent, and an agent's pane is on that machine. A signer
+  // whose id is a word the address grammar keeps (`local`, `all`, `here`) is no machine (A1).
+  if (message.signer === null || isReservedMemberId(message.signer) || message.from.memberId !== message.signer) return { status: 401 };
   if (message.from.address !== null) {
     const from = parseAddress(message.from.address);
     if (from === null || from.kind !== "pane" || from.memberId !== message.signer) return { status: 401 };
   }
+  // An unnamed space is a space on one machine (space.ts): its key must name the machine that signed.
+  const space = message.from.space;
+  if (space !== undefined && space !== null && !space.named && !space.key.startsWith(`${message.signer}\u0000`)) return { status: 401 };
   return null;
 }
 
@@ -292,6 +313,15 @@ export class WalkyCrew {
     return { status: 200, body: { receipts: await this.deps.service.receive(message, "origin", false, member.memberId) } };
   }
 
+  /**
+   * `POST /crew/v1/walky/who` on the lead (M98 spec 04): the crew's agent panes, this lead's own and
+   * every member's from its last sweep (`WalkyService.who`), for the signed member that asked. The
+   * member's `who` and the lead's `send here` then read one list.
+   */
+  who(): CrewAnswer {
+    return { status: 200, body: { targets: this.deps.service.who() } };
+  }
+
   /** `POST /crew/v1/pane/<segment>/walky` on a member, from the dispatch. `from` is the admitted caller. */
   async fromLead(segment: string, body: JsonValue | undefined, from: string): Promise<CrewAnswer> {
     const data = this.deps.trust();
@@ -420,7 +450,7 @@ export interface LeadRouteDeps {
    */
   readonly senderCert?: (memberId: string) => string | null;
   /** POST one body to `/crew/v1/pane/<segment>/walky` on one member, through the lead's forward. */
-  readonly post: (memberId: string, segment: string, payload: string) => Promise<CrewDialAnswer>;
+  readonly post: (memberId: string, segment: string, payload: string, signal?: AbortSignal) => Promise<CrewDialAnswer>;
   /**
    * Whether a member's reported version predates walky talky (`olderThanWalky`). Such a member is
    * refused `older member` at once, without a dial; its 404 stays the backstop for one that reported
@@ -432,6 +462,19 @@ export interface LeadRouteDeps {
    * such a member as a plain send, see {@link leadRouteRemote}. Absent: every member gets the message as sent.
    */
   readonly olderThanWake?: (memberId: string) => boolean;
+  /**
+   * Whether a member's reported version predates the space (`olderThanSpace`, M98). Such a member cannot
+   * enforce the border and cannot verify a canonical string with the space line or the `outside` line:
+   * this lead checks the border for it ({@link border}) and sends it the message without both lines, see
+   * {@link leadRouteRemote}. Absent: every member enforces for itself and gets the message as sent.
+   */
+  readonly olderThanSpace?: (memberId: string) => boolean;
+  /**
+   * The border for one pane on a member, as this lead decides it for a member below 1.29.0 (deliver.ts
+   * `remoteBorder`, README decision 9a). Absent while `olderThanSpace` says older: the leg is refused
+   * `older member`, never sent unchecked.
+   */
+  readonly border?: (message: WalkyMessage, memberId: string, paneId: string) => BorderAnswer;
   /** How long one member's leg may take before it is `unknown: member slow`. Default {@link WALKY_LEG_MS}. */
   readonly legMs?: number;
   readonly now?: () => number;
@@ -475,7 +518,12 @@ export function olderThanWalky(version: string | null, own: string, compare: (a:
   return olderThanFloor(version, own, compare, WALKY_FIRST_VERSION);
 }
 
-function olderThanFloor(version: string | null, own: string, compare: (a: string, b: string) => number, first: string): boolean {
+/**
+ * Whether a version is below a feature's first release `first`, or, on a build made before `first` that
+ * carries the feature, below that build's own version. Shared by every floor of the crew: walky's, wake's,
+ * the space's and the tricks-and-Hill floor (hill/crew.ts).
+ */
+export function olderThanFloor(version: string | null, own: string, compare: (a: string, b: string) => number, first: string): boolean {
   // A version that names no release (`unknown`, a hash) is not called older either.
   if (version === null || !/^\d+\.\d+\.\d+/u.test(version)) return false;
   const floor = /^\d+\.\d+\.\d+/u.test(own) && compare(own, first) < 0 ? own : first;
@@ -492,6 +540,22 @@ export const WAKE_FIRST_VERSION = "1.26.1";
  */
 export function olderThanWake(version: string | null, own: string, compare: (a: string, b: string) => number): boolean {
   return olderThanFloor(version, own, compare, WAKE_FIRST_VERSION);
+}
+
+/**
+ * The first release that carries the sender's space and the outside flag on a message (M98): its
+ * canonical string may hold the space line and the `outside` line, and its bridge enforces the space
+ * border for its own panes. A bridge below it cannot verify a message with either line.
+ */
+export const SPACE_FIRST_VERSION = "1.29.0";
+
+/**
+ * Whether a version is too old for the space (M98): below 1.29.0, or, on a build made before 1.29.0 that
+ * carries the feature, below that build's own version. Same rules as {@link olderThanWalky}: a version
+ * that names no release, and no version at all, is never called older.
+ */
+export function olderThanSpace(version: string | null, own: string, compare: (a: string, b: string) => number): boolean {
+  return olderThanFloor(version, own, compare, SPACE_FIRST_VERSION);
 }
 
 /** One dial of the lead's seam: the member, the route's pane segment, and the target its receipts name. */
@@ -534,18 +598,36 @@ export function leadRouteRemote(deps: LeadRouteDeps): RouteRemote {
         if (!roster.includes(memberId)) return [ownReceipt(message, target, "refused", deps.self, now(), "no such member")];
         if (deps.older?.(memberId) === true) return [ownReceipt(message, target, "refused", deps.self, now(), "older member")];
         if (signing === null) return [ownReceipt(message, target, "refused", deps.self, now(), "no crew key")];
+        // A member older than 1.29.0 does not check the space border (M98, README decision 9a): this lead
+        // checks it here, before the hop, for a leg that names one pane (a pane address, or one pane of a
+        // scope). A leg to a whole machine needs no pane: an agent's `all` reached this point only with
+        // the outside flag, and such a member refuses an agent's broadcast on its own anyway.
+        const olderSpace = deps.olderThanSpace?.(memberId) === true;
+        if (olderSpace && segment !== WALKY_ALL_SEGMENT) {
+          const verdict = deps.border?.(message, memberId, segment) ?? { refuse: OLDER_MEMBER };
+          if ("refuse" in verdict) return [ownReceipt(message, target, "refused", deps.self, now(), verdict.refuse)];
+        }
         // A member older than 1.26.1 never rests a pane, so a plain send already types into every pane
         // there: `--wake` asks for nothing it does not do. Its bridge also cannot verify the canonical
         // string with the `wake` line, and would answer the uniform 401. So this leg carries the message
         // without `wake`, attested over that copy (plainCopy says what signature it carries). The sender's
         // own signature covered the `wake` string and cannot vouch for it, so the leg has no `sender` block.
-        const plain = message.wake === true && deps.olderThanWake?.(memberId) === true;
-        const legMessage = plain ? plainCopy(message, signing.keyPem, deps.self) : message;
+        // The same holds for the space line and the `outside` line on a member older than 1.29.0 (M98):
+        // this lead checked the border for it just above, so the copy drops both.
+        const dropWake = message.wake === true && deps.olderThanWake?.(memberId) === true;
+        const dropSpace = olderSpace && carriesNewLines(message);
+        const plain = dropWake || dropSpace;
+        const legMessage = plain ? plainCopy(message, { wake: dropWake, space: dropSpace }, signing.keyPem, deps.self) : message;
         const attest = attestFor(legMessage, signing.keyPem, signing.crewId, memberId);
         // Every member is dialled at once, and each leg is cut at WALKY_LEG_MS.
         const body = sender === null || plain ? { message: legMessage, attest } : { message: legMessage, attest, sender };
-        const answer = await within(deps.post(memberId, segment, JSON.stringify(body)), deps.legMs ?? WALKY_LEG_MS);
-        if (answer === null) return [ownReceipt(message, target, "unknown", deps.self, now(), MEMBER_SLOW)];
+        // At the leg's bound the dial is aborted too, not only no longer waited for (review round 9).
+        const stop = new AbortController();
+        const answer = await within(deps.post(memberId, segment, JSON.stringify(body), stop.signal), deps.legMs ?? WALKY_LEG_MS);
+        if (answer === null) {
+          stop.abort();
+          return [ownReceipt(message, target, "unknown", deps.self, now(), MEMBER_SLOW)];
+        }
         const receipts = receiptsOfAnswer(message, target, answer, deps.self, now(), "older member");
         // Only a 200 carries the member's own receipts; every other answer is this lead's word.
         if (answer.kind !== "answer" || answer.status !== 200) return receipts;
@@ -557,17 +639,41 @@ export function leadRouteRemote(deps: LeadRouteDeps): RouteRemote {
   };
 }
 
+/** Whether a message's canonical string holds the space line or the `outside` line (M98). */
+export function carriesSpace(message: Pick<WalkyMessage, "from" | "outside">): boolean {
+  return (message.from.space !== undefined && message.from.space !== null) || message.outside === true;
+}
+
 /**
- * The message without `wake`, as a member below 1.26.1 can take it. The lead's own message is signed
- * again with the lead's key, so the member still reads it as `origin`. Another member's message keeps
- * the signer and signature its sender made: they cover the string with the `wake` line, so they no
- * longer verify, but the member never checks them without a `sender` block. It trusts the lead's
- * attestation and reads the message as `lead`, exactly as it did before sender blocks existed. The
- * signer must stay the sender: the member's shape check refuses a signer that is not `from.memberId`.
+ * Whether a message's canonical string holds a line a bridge below 1.29.0 cannot verify: the space line,
+ * the `outside` line, or the subject line (M98 spec 07, also first in 1.29.0). 1.29.0-edge.1 counts as
+ * below: it has no subject line, and `compareSemver` puts it before 1.29.0. A lead drops all three for such
+ * a member. A member never refuses for the subject alone: it signs the message without it
+ * (service.ts `leadOlderThanSubject`).
  */
-function plainCopy(message: WalkyMessage, keyPem: string, self: string): WalkyMessage {
-  const { wake: _wake, ...rest } = message;
-  return message.signer === self ? signMessage(rest, keyPem, self) : rest;
+export function carriesNewLines(message: Pick<WalkyMessage, "from" | "outside" | "subject">): boolean {
+  return carriesSpace(message) || message.subject !== undefined;
+}
+
+/**
+ * The message without the lines an older member cannot verify: `wake` for a member below 1.26.1, the
+ * sender's space, `outside` and the subject for one below 1.29.0 (M98). The lead's own message is signed again with
+ * the lead's key, so the member still reads it as `origin`. Another member's message keeps the signer
+ * and signature its sender made: they cover the string with the dropped lines, so they no longer
+ * verify, but the member never checks them without a `sender` block. It trusts the lead's attestation
+ * and reads the message as `lead`, exactly as it did before sender blocks existed. The signer must stay
+ * the sender: the member's shape check refuses a signer that is not `from.memberId`.
+ */
+function plainCopy(message: WalkyMessage, drop: { readonly wake: boolean; readonly space: boolean }, keyPem: string, self: string): WalkyMessage {
+  const { wake, outside, subject, from, ...rest } = message;
+  const { space: _space, ...bare } = from;
+  const kept: WalkyMessage = { ...rest, from: drop.space ? bare : from };
+  const woken: WalkyMessage = wake === true && !drop.wake ? { ...kept, wake } : kept;
+  const outsideKept: WalkyMessage = outside === true && !drop.space ? { ...woken, outside } : woken;
+  // The subject goes with the space (M98 spec 07): an older member drops an unknown field when it reads
+  // the message, so a kept subject would only break the attestation it checks over its own copy.
+  const copy: WalkyMessage = subject !== undefined && !drop.space ? { ...outsideKept, subject } : outsideKept;
+  return message.signer === self ? signMessage(copy, keyPem, self) : copy;
 }
 
 /**
@@ -595,7 +701,8 @@ export interface MemberRouteDeps {
   readonly post: (payload: string) => Promise<CrewDialAnswer>;
   /**
    * The release this member last heard its lead state, or null when it heard none (a dev build, or a
-   * lead mid-update). A `wake` message is refused up front for a lead below 1.26.1. Absent: never known.
+   * lead mid-update). A `wake` message is refused up front for a lead below 1.26.1, and a message with
+   * the space line or the `outside` line for a lead below 1.29.0 (M98). Absent: never known.
    */
   readonly leadRelease?: () => string | null;
   /** This member's own version, the floor's stand-in on a build made before 1.26.1. */
@@ -605,6 +712,12 @@ export interface MemberRouteDeps {
   readonly now?: () => number;
 }
 
+/**
+ * The receipt reason for a message with the space line or the `outside` line (M98, every agent's message
+ * from 1.29.0 on) when the lead runs a release below 1.29.0: its bridge cannot verify that string and
+ * would answer the uniform 401. Members follow their lead's release, so this lasts until the lead updates.
+ */
+export const LEAD_OLDER_THAN_SPACE = "lead older than 1.29.0: update the lead";
 /** The receipt reason for a `wake` message a lead below 1.26.1 cannot take. */
 export const LEAD_OLDER_THAN_WAKE = "lead older than 1.26.1: send without --wake";
 /** The reason when the lead answered 401 to a `wake` message and its release was not known up front. */
@@ -620,11 +733,38 @@ export function memberRouteRemote(deps: MemberRouteDeps): RouteRemote {
     if (message.wake === true && deps.compare !== undefined && olderThanWake(deps.leadRelease?.() ?? null, deps.own ?? WAKE_FIRST_VERSION, deps.compare)) {
       return [ownReceipt(message, target, "refused", deps.self, now(), LEAD_OLDER_THAN_WAKE)];
     }
+    // The same for the space line and the `outside` line (M98), before any dial. A lead whose release is
+    // not known is dialled, and its 401 reads as `signature`, as before.
+    if (carriesSpace(message) && deps.compare !== undefined && olderThanSpace(deps.leadRelease?.() ?? null, deps.own ?? SPACE_FIRST_VERSION, deps.compare)) {
+      return [ownReceipt(message, target, "refused", deps.self, now(), LEAD_OLDER_THAN_SPACE)];
+    }
     const answer = await deps.post(JSON.stringify(message));
     if (message.wake === true && answer.kind === "answer" && answer.status === 401) {
       return [ownReceipt(message, target, "refused", deps.self, now(), LEAD_REFUSED_WAKE)];
     }
     return receiptsOfAnswer(message, target, answer, deps.self, now(), "older lead");
+  };
+}
+
+/** What `leadWhoRemote` needs: one signed dial of the lead's `walky/who` route. */
+export interface LeadWhoDeps {
+  /** POST the (empty) body to the lead's `/crew/v1/walky/who`, signed per §8.6. */
+  readonly post: (payload: string) => Promise<CrewDialAnswer>;
+  /** How long the lead may take. Default {@link WALKY_LEG_MS}, the bound of a message's dial. */
+  readonly legMs?: number;
+}
+
+/**
+ * A member's read of the crew's panes from its lead (M98 spec 04): the rows, or null when it has none to
+ * show. Null is every way the lead did not answer: refused or unknown dial, a status that is not 200
+ * (an older lead answers 404), a body that is not a pane list, or no answer in time. The caller then
+ * lists its own panes with the note it always printed.
+ */
+export function leadWhoRemote(deps: LeadWhoDeps): () => Promise<WalkyTarget[] | null> {
+  return async () => {
+    const answer = await within(deps.post("{}"), deps.legMs ?? WALKY_LEG_MS).catch(() => null);
+    if (answer === null || answer.kind !== "answer" || answer.status !== 200) return null;
+    return readWhoAnswer(answer.body ?? undefined);
   };
 }
 
@@ -642,12 +782,18 @@ export interface CrewMemberView {
  * Every agent pane on every member, from the bodies the lead's sweep already holds: no dial. A
  * member the lead cannot reach right now keeps its last panes, each with the state `unreachable`.
  * A pane that carries its instance token (`PaneWire.instance`) is listed as `<member>/<pane>#<token>`;
- * one from an older member, with no token, as `<member>/<pane>`.
+ * one from an older member, with no token, as `<member>/<pane>`. A pane that says its walky talky is
+ * off (`PaneWire.walkyOff`, M89) carries `walky: "off"`; an older member never says so, and reads as on.
  */
 export function crewTargets(members: readonly CrewMemberView[], titles: boolean): WalkyTarget[] {
   const out: WalkyTarget[] = [];
   for (const member of members) {
     const seen = new Set<string>();
+    // The member's first session, as merge.ts narrows to it: the flagged one, else the first listed. A
+    // pane in another session keys under that group, as the member keys it itself (space.ts). A member
+    // too old to widen tags no pane, and every pane of it keys as the first group's.
+    const sessions = member.body?.sessions ?? [];
+    const primary = (sessions.find((session) => session.isPrimary === true) ?? sessions[0])?.name;
     for (const pane of member.body?.agents ?? []) {
       if (pane.kind === "shell" || seen.has(pane.paneId)) continue;
       seen.add(pane.paneId);
@@ -655,14 +801,18 @@ export function crewTargets(members: readonly CrewMemberView[], titles: boolean)
       const facts = { paneId: pane.paneId, cwd: pane.cwd, branch, paneLabel: pane.paneLabel, terminalTitle: pane.terminalTitle };
       // The token is the member's word, already parsed at the merge (crew/merge.ts `untagPane`); checked again here.
       const instance = pane.instance !== undefined && INSTANCE_TOKEN.test(pane.instance) ? pane.instance : null;
-      out.push({
+      const target: WalkyTarget = {
         address: paneAddress(member.memberId, pane.paneId, instance),
         memberId: member.memberId,
         machine: member.name,
         harness: pane.agent,
         label: labelOf(facts, titles),
         state: member.reachable ? pane.status : "unreachable",
-      });
+        space: spaceOfPane(member.memberId, pane, groupOfSession(pane.session, primary)),
+      };
+      // The names ride the census: a member before 1.29.0 sends no agentTitle, and its rows carry none.
+      const named = withNames(target, namesOfPane(pane, titles));
+      out.push(pane.walkyOff === true ? { ...named, walky: "off" } : named);
     }
   }
   return out;

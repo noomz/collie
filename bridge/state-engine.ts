@@ -1,11 +1,16 @@
 import type { AgentSessionRef, ForegroundProcess } from "./journal/types.ts";
-import type { MuxAdapter, MuxAttention, MuxPane } from "./mux/types.ts";
+import type { MuxAdapter, MuxAttention, MuxPane, MuxSnapshot } from "./mux/types.ts";
+import { SCREEN_NAME_READERS } from "./harness-name-sources.ts";
+import { settleSuggestions, tagSuggestions } from "./suggestions.ts";
+import { normalizeTerminalTitle, normalizeTitle, type SessionTitles } from "./session-title.ts";
 import {
   type AgentStatus,
   type AgentView,
   type BridgeStatus,
   type MuxFault,
   muxFaultOf,
+  type PersonClaim,
+  type RelationClaim,
   type TabView,
   type WorkspaceView,
 } from "./types.ts";
@@ -14,6 +19,9 @@ import {
 // prompt-binding.ts does for web/src/lib/styled-region.ts.
 import { findInputFrame, plainRows } from "../web/src/lib/surface/frame.ts";
 import { requireProfile } from "../web/src/lib/surface/profile.ts";
+import { applyOrder, type SessionOrder } from "./order-store.ts";
+import { resolveRelations } from "./pane-relation.ts";
+import { sameEntry, type SessionParents } from "./pane-parent-store.ts";
 
 // Polls the multiplexer on an interval, builds the snapshot (agents + shell panes + spaces/tabs),
 // and emits transition events. Polling (vs the per-pane event subscription) keeps this resync-free:
@@ -250,6 +258,28 @@ function rankOf(order: ReadonlyMap<string, number>, key: string): number {
 }
 
 /**
+ * The place order of the views: space, then tab, then pane, each by its index in the ordered listing.
+ * Shared by the poll and by {@link StateEngine.applyOrderNow}, so both place a row the same way.
+ */
+function byPlaceIn(tabs: readonly { readonly tabId: string }[], panes: readonly { readonly paneId: string }[]): (a: AgentView, b: AgentView) => number {
+  const tabRank = new Map(tabs.map((t, i) => [t.tabId, i]));
+  const paneRank = new Map(panes.map((p, i) => [p.paneId, i]));
+  return (a, b) => a.workspaceNumber - b.workspaceNumber || rankOf(tabRank, a.tabId) - rankOf(tabRank, b.tabId) || rankOf(paneRank, a.paneId) - rankOf(paneRank, b.paneId);
+}
+
+/** Each pane's 0-based index among the panes of its tab, in listing order: the view's `tabPosition`. */
+function positionsInTab(panes: readonly MuxPane[]): Map<string, number> {
+  const position = new Map<string, number>();
+  const perTab = new Map<string, number>();
+  for (const p of panes) {
+    const i = perTab.get(p.tabId) ?? 0;
+    perTab.set(p.tabId, i + 1);
+    position.set(p.paneId, i);
+  }
+  return position;
+}
+
+/**
  * One pane the multiplexer reported, as the view Collie's clients read.
  *
  * Almost a rename, and that is the point: the port already carries everything a pane IS, so this
@@ -259,6 +289,50 @@ function rankOf(order: ReadonlyMap<string, number>, key: string): number {
  * afterwards from the pane's own text or its harness's journal (see
  * {@link StateEngine.enrichSessionNames}).
  */
+type MutableClaim = { -readonly [K in keyof RelationClaim]: RelationClaim[K] };
+
+/** Whether two views of one pane carry the same claim, relation and quiet mark (the rest is the same row's). */
+function sameRelationFields(a: AgentView, b: AgentView): boolean {
+  return a.paneId === b.paneId && a.relationClaim === b.relationClaim && a.quietWhenDone === b.quietWhenDone && JSON.stringify(a.relation) === JSON.stringify(b.relation);
+}
+
+/** The new rows, each replaced by its old object where its relation fields did not change. */
+function keptRows(now: readonly AgentView[], old: readonly AgentView[]): AgentView[] {
+  return now.map((row, i) => {
+    const was = old[i];
+    return was !== undefined && sameRelationFields(row, was) ? was : row;
+  });
+}
+
+/** Whether any row is a new object. */
+function rowsChanged(now: readonly AgentView[], old: readonly AgentView[]): boolean {
+  return now.some((row, i) => row !== old[i]);
+}
+
+/** Where an engine reads its session's hand-placed parents (ADR 0205), and drops the entries of gone panes. */
+export interface PaneParentsSource {
+  /** This session's entries now, or undefined for none. */
+  entries(): SessionParents | undefined;
+  /** Drop every entry whose child is not in `live`: called after a poll the multiplexer answered. Never throws. */
+  sweep(live: ReadonlySet<string>): void;
+}
+
+/**
+ * A claim with a person's entry put on it, or taken off it (ADR 0205): the same object when nothing changes,
+ * a claim of its own when the entry is the only source, and undefined when nothing is left of it.
+ */
+export function withPerson(claim: RelationClaim | undefined, entry: PersonClaim | undefined): RelationClaim | undefined {
+  if (entry === undefined) {
+    if (claim?.person === undefined) return claim;
+    const { person: _person, ...rest } = claim;
+    return rest.tag === undefined && rest.muxParent === undefined ? undefined : rest;
+  }
+  if (claim?.person !== undefined && sameEntry(claim.person, entry)) return claim;
+  const next: MutableClaim = { ...(claim ?? { ageMs: 0 }) };
+  next.person = entry;
+  return next;
+}
+
 function toView(pane: MuxPane, kind: "agent" | "shell"): AgentView {
   const view: AgentView = {
     paneId: pane.paneId,
@@ -275,14 +349,40 @@ function toView(pane: MuxPane, kind: "agent" | "shell"): AgentView {
   // Optional fields are ASSIGNED, never conditionally spread: absent stays absent, and each
   // condition below stays readable as the one rule it encodes.
   if (pane.paneLabel) view.paneLabel = pane.paneLabel;
+  // Why a blocked pane needs you when it is not a question (AgentView.blockedBy). Only with `blocked`.
+  if (pane.status === "blocked" && pane.blockedBy !== undefined) view.blockedBy = pane.blockedBy;
+  // The program's own report, as the adapter cleaned it (MuxPane.programStatus). It decides nothing here:
+  // a screen ask below may take `blockedBy` away, and the record stays as the program sent it.
+  if (pane.programStatus !== undefined) view.programStatus = pane.programStatus;
+  // Only a fact that differs from the default rides (see AgentView.workspaceNamed).
+  if (pane.spaceNamed !== undefined && pane.spaceNamed !== (pane.spaceLabel !== pane.spaceId)) view.workspaceNamed = pane.spaceNamed;
   // Denormalised alongside workspaceLabel so no client has to join tabs[].
   if (pane.tabLabel) view.tabLabel = pane.tabLabel;
-  if (pane.terminalTitle) view.terminalTitle = pane.terminalTitle;
+  // Every multiplexer's title goes through the one normalizer (session-title.ts), so a spinner glyph,
+  // a control byte or an endless title reads the same way on tmux, zellij, tern and the durable adapter
+  // as it already did on Herdr. The stale check below still reads the raw title.
+  const title = normalizeTerminalTitle(pane.terminalTitle);
+  if (title !== undefined) view.terminalTitle = title;
   // The program's own line under the title and its small mark, from an adapter with no screen. Absent
   // stays absent, so every other pane is byte-identical.
   if (pane.subtitle) view.subtitle = pane.subtitle;
   if (pane.badge) view.badge = pane.badge;
   if (pane.progress) view.progress = pane.progress;
+  // The pane signals' facts (ADR 0206), put on the pane by the bridge's own wrapper, never by an adapter.
+  if (pane.paneProgress !== undefined) view.paneProgress = pane.paneProgress;
+  if (pane.ports !== undefined && pane.ports.length > 0) view.ports = [...pane.ports];
+  if (pane.clipboard !== undefined) view.clipboard = pane.clipboard;
+  // What the sources say about the pane's parent (ADR 0204): a program's tag and the multiplexer's own
+  // record, kept apart. The age is stamped by the poll (it is this engine's own sighting), and the
+  // resolver there turns the claim into `relation`. Absent stays absent.
+  if (pane.tree !== undefined || pane.muxParent !== undefined) {
+    const claim: MutableClaim = { ageMs: 0 };
+    if (pane.tree !== undefined) claim.tag = pane.tree;
+    if (pane.muxParent !== undefined) claim.muxParent = pane.muxParent;
+    view.relationClaim = claim;
+  }
+  // A child terminal in its ancestor's tab with no split pane of its own (AgentView.unpaned).
+  if (pane.unpaned) view.unpaned = true;
   // The title is still on the wire; this only says the phone should read it quietly. Set only when
   // true, so every pane that was byte-identical before this field existed still is.
   if (terminalTitleIsStale(pane)) view.terminalTitleStale = true;
@@ -296,6 +396,10 @@ function toView(pane: MuxPane, kind: "agent" | "shell"): AgentView {
   // A finished sentence for the operator, composed server-side and carried through untouched. It is
   // presentation: nothing in this engine reads it, and it never reaches `agent` or `status` above.
   if (pane.hint) view.hint = pane.hint;
+  // The tags the agent published (a Herdr pane's `suggestion_N` tokens): carried here as raw claims and
+  // settled after the screen's ask is known (`settleSuggestions` in the poll), which adds the harness's
+  // ghost suggestion and drops the list unless the agent is idle or done. A bare shell has none.
+  if (kind === "agent" && pane.suggestions !== undefined && pane.suggestions.length > 0) view.suggestions = tagSuggestions(pane.suggestions);
   return view;
 }
 
@@ -320,18 +424,25 @@ export interface EngineSnapshot {
 export const ATTENTION_WINDOW_MS = 10_000;
 
 /**
- * The user-given name of the Muse session running in a pane, read out of Muse's own journal
- * (bridge/journal/muse.ts `museSessionNameReader`) — Muse paints no session name for the grid
- * scrape below to find. The contract mirrors {@link extractClaudeSessionName}'s: the name;
- * `null` when the pane's own session is known exactly and has no user-given name; `undefined`
- * when nothing can be said either way, so the sticky cache keeps the last-known name. Injected
- * rather than imported: the reader is filesystem state rooted in operator config, and this
+ * A harness's session name read out of its own journal when the pane reports no session ref, bound by
+ * the pane's foreground argv instead: Muse's user-given name (bridge/journal/muse.ts
+ * `museSessionNameReader`), which Muse paints nowhere for a screen read to find. The contract mirrors
+ * {@link extractClaudeSessionName}'s: the name; `null` when the pane's own session is known exactly and
+ * has no user-given name; `undefined` when nothing can be said either way, so the sticky cache keeps
+ * the last-known name. Injected rather than imported, and keyed by the harness word as data
+ * (harness-name-sources.ts): the reader is filesystem state rooted in operator config, and this
  * engine's world is the mux port.
  */
-export type MuseSessionNameProbe = (
+export type ArgvNameProbe = (
   ref: AgentSessionRef | undefined,
   processes: readonly ForegroundProcess[] | undefined,
 ) => Promise<string | null | undefined>;
+
+/**
+ * The cleaned names a harness's journal gives the session a pane names (bridge/session-titles.ts), read
+ * from memory. Injected: the tracker reads the journal, and this engine's world is the mux port.
+ */
+export type SessionTitleLookup = (pane: AgentView) => SessionTitles | undefined;
 
 type TransitionListener = (agent: AgentView, from: AgentStatus, to: AgentStatus) => void;
 type RemoveListener = (paneId: string) => void;
@@ -339,6 +450,8 @@ type UpdateListener = (snap: EngineSnapshot) => void;
 type TickListener = () => void;
 /** Whether the newest read of a pane's screen shows an ask the person must answer. */
 export type ScreenAsk = (paneId: string) => boolean;
+/** The harness's own grey suggestion in a pane's empty input box, as the newest screen read showed it; null when none. */
+export type ScreenGhost = (paneId: string) => string | null;
 
 export class StateEngine {
   private agents: AgentView[] = [];
@@ -363,10 +476,11 @@ export class StateEngine {
   // quit, then a bare `muse` in the same pane changes the argv and binds nothing, and the old
   // session's name must not stay on the new one.
   private readonly museBindings = new Map<string, string>();
-  // Revision at which each pane was last enriched. enrichSessionNames skips the readGrid /
-  // foreground RPC for any pane whose revision hasn't moved — O(enriched panes) socket calls
-  // per poll → O(changed).
-  private readonly enrichedAt = new Map<string, number>();
+  // Revision and session ref at which each pane was last enriched. enrichSessionNames skips the
+  // readGrid / foreground RPC when neither has moved — O(enriched panes) socket calls per poll →
+  // O(changed), while still re-checking if a hook attaches or switches the session ref at the
+  // same revision.
+  private readonly enrichedAt = new Map<string, string>();
   private readonly transitionListeners = new Set<TransitionListener>();
   private readonly removeListeners = new Set<RemoveListener>();
   private readonly updateListeners = new Set<UpdateListener>();
@@ -402,21 +516,44 @@ export class StateEngine {
   // the bridge came up, and holding the engine hot for each of them would spend a fast spell on every
   // restart.
   private sawHerd = false;
-  // The Muse journal name reader, when the bridge wired one (see {@link MuseSessionNameProbe}).
-  // Absent — every test, and a bridge with transcripts off — muse panes are never probed and
-  // carry no sessionName, exactly as before the reader existed.
-  private readonly museNameProbe: MuseSessionNameProbe | undefined;
+  // The argv-bound journal name readers the bridge wired, by harness word (see {@link ArgvNameProbe}).
+  // Absent (every test, and a bridge with transcripts off): those panes are never probed and carry no
+  // sessionName from here, exactly as before the reader existed.
+  private readonly argvNames: Readonly<Record<string, ArgvNameProbe>>;
+  // The journal's names for each pane's session (see {@link SessionTitleLookup}). Absent: no pane
+  // carries an agentTitle, and the screen read is the only person-set name, as before the tracker.
+  private readonly titles: SessionTitleLookup | undefined;
   // The screen's ask, when the bridge reads screens (see liftScreenAsks). Absent: the mux's status
   // stands as reported.
   private screenAsk: ScreenAsk | undefined;
+  // The suggestion in a pane's empty box, when the bridge reads screens (see readScreenGhosts). Absent:
+  // only the tags an agent published count.
+  private screenGhost: ScreenGhost | undefined;
+  // This session's lists of Collie's own order (ADR 0202), read on every poll. Absent: the mux's order.
+  private readonly order: (() => SessionOrder | undefined) | undefined;
+  // This session's hand-placed parents (ADR 0205, bridge/pane-parent-store.ts), read on every poll and put on
+  // each pane's raw claim as `person`; `sweep` drops the entries of gone panes after a poll the multiplexer
+  // answered. Absent (every test that passes none): no pane carries `person`, exactly as before.
+  private readonly parents: PaneParentsSource | undefined;
+  // When this engine first saw each pane (epoch ms), for the age a relation claim carries (ADR 0204): the
+  // older of two panes that claim one tag id owns it, and a cycle is cut at its youngest pane. In memory
+  // only: a restart makes every pane equally new, and the smaller pane id then decides.
+  private readonly firstSeen = new Map<string, number>();
+  // The multiplexer's last snapshot BEFORE Collie's order, and the order the views were placed by: a move
+  // Collie keeps itself is drawn at once from these (applyOrderNow), not after the next poll.
+  private lastMux: MuxSnapshot | null = null;
+  private placedBy: SessionOrder | undefined = undefined;
   constructor(
     private readonly mux: MuxAdapter,
     private readonly pollMs: number,
-    opts: { museSessionName?: MuseSessionNameProbe } = {},
+    opts: { argvNames?: Readonly<Record<string, ArgvNameProbe>>; titles?: SessionTitleLookup; order?: () => SessionOrder | undefined; parents?: PaneParentsSource } = {},
   ) {
     this.cadenceMs = pollMs;
     this.baseCadenceMs = pollMs;
-    this.museNameProbe = opts.museSessionName;
+    this.argvNames = opts.argvNames ?? {};
+    this.titles = opts.titles;
+    this.order = opts.order;
+    this.parents = opts.parents;
   }
 
   /**
@@ -425,10 +562,22 @@ export class StateEngine {
    * waits, because pi has no blocked state for an extension's question. Lifted before the
    * transitions are taken, so the "Needs you" mark and the push follow the screen. The read is the
    * previous poll's (the Surface reads after each poll), so the mark trails the screen by one poll
-   * either way. Only ever raises to `blocked`; a status the mux reports is never lowered.
+   * either way. Only ever raises to `blocked`; a status the mux reports is never lowered. A pane
+   * `blocked` by an error (`blockedBy: "error"`) whose screen shows an ask loses that mark and is a
+   * question.
    */
   liftScreenAsks(fn: ScreenAsk): void {
     this.screenAsk = fn;
+  }
+
+  /**
+   * The harness's own prompt suggestion rides on the pane (ADR 0200). The bridge's Surface already reads
+   * every agent pane's screen on its poll; this takes what that read found in the empty box, so the
+   * suggestion costs no screen read of its own and an idle pane nobody has open is read no more than
+   * before. Like {@link liftScreenAsks}, the read is the previous poll's.
+   */
+  readScreenGhosts(fn: ScreenGhost): void {
+    this.screenGhost = fn;
   }
 
   onTransition(fn: TransitionListener): () => void {
@@ -518,6 +667,85 @@ export class StateEngine {
     };
     if (this.muxFault !== undefined) snap.muxFault = this.muxFault;
     return snap;
+  }
+
+  /**
+   * Draw Collie's own order (ADR 0202) at once, over the rows of the last poll: called right after a move
+   * that Collie keeps itself (`via: "collie"`), so the next answer already shows it and a client that drew
+   * the receipt does not see the old place for the length of a poll. No multiplexer call: the last poll's
+   * snapshot is placed again by the stored order, and only the place fields change (the order of the lists,
+   * a space's `number` and a pane's `workspaceNumber`, a pane's `tabPosition`). Tells the update listeners
+   * when anything moved. A no-op before the first poll that reached the multiplexer.
+   */
+  applyOrderNow(): void {
+    if (this.lastMux === null || this.bridge !== "connected") return;
+    if (!this.placeByOrder()) return;
+    const snap = this.current();
+    for (const fn of this.updateListeners) fn(snap);
+  }
+
+  /**
+   * Judge the relations again at once (ADR 0205), over the rows of the last poll: called right after a person
+   * set or dropped a pane's parent, before the receipt goes out, so the next answer already shows it. No
+   * multiplexer call: each row's claim takes this session's entries as they are now, and the one resolver runs
+   * over the rows again. Tells the update listeners when a row changed. A no-op before the first poll that
+   * reached the multiplexer.
+   */
+  applyRelationsNow(): void {
+    if (this.lastMux === null || this.bridge !== "connected") return;
+    const entries = this.parents?.entries();
+    const restamp = (v: AgentView): AgentView => {
+      const claim = withPerson(v.relationClaim, entries?.get(v.paneId));
+      if (claim === v.relationClaim) return v;
+      const next: AgentView = { ...v };
+      if (claim === undefined) delete next.relationClaim;
+      else next.relationClaim = claim;
+      return next;
+    };
+    const [agents, shellPanes] = resolveRelations([this.agents.map(restamp), this.shellPanes.map(restamp)]);
+    // A row whose claim, relation and quiet mark say what they said keeps its old object, so an answer that did
+    // not change keeps its bytes and nobody is told.
+    const nextAgents = keptRows(agents ?? this.agents, this.agents);
+    const nextShells = keptRows(shellPanes ?? this.shellPanes, this.shellPanes);
+    if (!rowsChanged(nextAgents, this.agents) && !rowsChanged(nextShells, this.shellPanes)) return;
+    this.agents = nextAgents;
+    this.shellPanes = nextShells;
+    const snap = this.current();
+    for (const fn of this.updateListeners) fn(snap);
+  }
+
+  /** Place the views of the last poll by the stored order; true when a list or a place field changed. */
+  private placeByOrder(): boolean {
+    const raw = this.lastMux;
+    if (raw === null) return false;
+    const order = this.order?.();
+    if (order === this.placedBy) return false;
+    this.placedBy = order;
+    const { panes, spaces, tabs } = applyOrder(raw, order);
+    const numberOf = new Map(spaces.map((sp) => [sp.spaceId, sp.number]));
+    const position = positionsInTab(panes);
+    const byPlace = byPlaceIn(tabs, panes);
+    const place = (v: AgentView): AgentView => {
+      const workspaceNumber = numberOf.get(v.workspaceId) ?? v.workspaceNumber;
+      const tabPosition = position.get(v.paneId) ?? v.tabPosition;
+      return workspaceNumber === v.workspaceNumber && tabPosition === v.tabPosition ? v : { ...v, workspaceNumber, tabPosition };
+    };
+    const before = [this.agents, this.shellPanes, this.workspaces, this.tabs] as const;
+    this.agents = this.agents.map(place).toSorted(byPlace);
+    this.shellPanes = this.shellPanes.map(place).toSorted(byPlace);
+    this.workspaces = this.workspaces
+      .map((w) => {
+        const number = numberOf.get(w.workspaceId);
+        return number === undefined || number === w.number ? w : { ...w, number };
+      })
+      .toSorted((a, b) => a.number - b.number);
+    const tabRank = new Map(tabs.map((t, i) => [t.tabId, i]));
+    this.tabs = this.tabs.toSorted((a, b) => rankOf(tabRank, a.tabId) - rankOf(tabRank, b.tabId));
+    const after = [this.agents, this.shellPanes, this.workspaces, this.tabs] as const;
+    return after.some((list, i) => {
+      const old: readonly object[] = before[i] ?? [];
+      return list.length !== old.length || list.some((row, j) => row !== old[j]);
+    });
   }
 
   start(): void {
@@ -630,7 +858,12 @@ export class StateEngine {
     const before = new Set(this.prevStatus.keys());
     let fresh: AgentView[] | null = null;
     try {
-      const { panes, spaces, tabs } = await this.mux.snapshot();
+      // Collie's own order (ADR 0202, bridge/order-store.ts), applied once, here, before the place order
+      // below reads it: a moved space is renumbered, a moved tab or pane takes its new index. Absent (every
+      // test that passes none, and a list nobody moved): the multiplexer's order, exactly as before.
+      const listed = await this.mux.snapshot();
+      const placedBy = this.order?.();
+      const { panes, spaces, tabs } = applyOrder(listed, placedBy);
 
       // ── ONE STABLE ORDER, AND IT IS THE MULTIPLEXER'S ─────────────────────
       // Space, then tab, then pane, each read off the arrangement the mux reported: the tab's own
@@ -639,12 +872,7 @@ export class StateEngine {
       // order nobody can see — `%10` before `%2`, `pN` before `pC` — so two panes side by side on
       // the desk arrived at the phone in an order the desk never showed. Position is what the
       // operator arranged, and position is what the phone now reads back.
-      const tabRank = new Map(tabs.map((t, i) => [t.tabId, i]));
-      const paneRank = new Map(panes.map((p, i) => [p.paneId, i]));
-      const byPlace = (a: AgentView, b: AgentView) =>
-        a.workspaceNumber - b.workspaceNumber ||
-        rankOf(tabRank, a.tabId) - rankOf(tabRank, b.tabId) ||
-        rankOf(paneRank, a.paneId) - rankOf(paneRank, b.paneId);
+      const byPlace = byPlaceIn(tabs, panes);
 
       // PLACE ONLY, NEVER STATUS (ADR 0063). This list used to lead with STATUS_RANK, so every
       // status flip re-sorted it and a pane jumped to the top when it blocked and back when it
@@ -699,20 +927,45 @@ export class StateEngine {
       // panes of its tab, the same arrangement `byPlace` reads.
       const tabPanes = new Map(tabs.map((t) => [t.tabId, t.paneCount]));
       const source = new Map(panes.map((p) => [p.paneId, p]));
-      const position = new Map<string, number>();
-      const perTab = new Map<string, number>();
-      for (const p of panes) {
-        const i = perTab.get(p.tabId) ?? 0;
-        perTab.set(p.tabId, i + 1);
-        position.set(p.paneId, i);
-      }
+      const position = positionsInTab(panes);
+      const unpanedInTab = new Map<string, number>();
+      for (const p of panes) if (p.unpaned) unpanedInTab.set(p.tabId, (unpanedInTab.get(p.tabId) ?? 0) + 1);
       for (const v of [...agents, ...shellPanes]) {
         const pos = position.get(v.paneId);
         if (pos !== undefined) v.tabPosition = pos;
         const raw = source.get(v.paneId);
         const label = raw?.tabLabel?.trim();
-        if (tabPanes.get(v.tabId) === 1 && raw?.tabNamed === true && label) v.soleTabName = label;
+        // An unpaned child (AgentView.unpaned) has no split pane of its own, so it neither takes the tab's
+        // name nor counts toward "alone in the tab".
+        const unpanedHere = unpanedInTab.get(v.tabId) ?? 0;
+        if (!raw?.unpaned && (tabPanes.get(v.tabId) ?? 0) - unpanedHere === 1 && raw?.tabNamed === true && label) v.soleTabName = label;
       }
+
+      // Parents and children (ADR 0204): each claim takes this engine's age of the pane, then the one
+      // resolver judges them over every pane of the session. Before the transitions below, so the push
+      // coordinator reads `quietWhenDone` on the pane it is handed.
+      const seenAt = Date.now();
+      const present = new Set(panes.map((p) => p.paneId));
+      for (const id of this.firstSeen.keys()) if (!present.has(id)) this.firstSeen.delete(id);
+      for (const p of panes) if (!this.firstSeen.has(p.paneId)) this.firstSeen.set(p.paneId, seenAt);
+      // A person's choice (ADR 0205): its entry joins the claim, and an entry whose child is gone goes. The
+      // multiplexer answered this poll, so a gone pane is truly gone (never at a start before it answered).
+      if (this.parents !== undefined) {
+        this.parents.sweep(present);
+        const entries = this.parents.entries();
+        if (entries !== undefined) {
+          for (const v of [...agents, ...shellPanes]) {
+            const claim = withPerson(v.relationClaim, entries.get(v.paneId));
+            if (claim !== undefined) v.relationClaim = claim;
+          }
+        }
+      }
+      for (const v of [...agents, ...shellPanes]) {
+        if (v.relationClaim !== undefined) v.relationClaim = { ...v.relationClaim, ageMs: seenAt - (this.firstSeen.get(v.paneId) ?? seenAt) };
+      }
+      const [resolvedAgents, resolvedShells] = resolveRelations([agents, shellPanes]);
+      agents.splice(0, agents.length, ...(resolvedAgents ?? []));
+      shellPanes.splice(0, shellPanes.length, ...(resolvedShells ?? []));
 
       const live = new Set(agents.map((a) => a.paneId));
       for (const id of this.prevStatus.keys()) {
@@ -734,10 +987,26 @@ export class StateEngine {
       }
       await this.enrichSessionNames(agents, revisions);
 
-      // The screen's ask wins for `blocked` (see liftScreenAsks).
+      // The screen's ask wins for `blocked` (see liftScreenAsks). It also wins over an error: a pane whose
+      // program reported `error` while a dialog shows on its screen is a question, with every guard a
+      // question has, so the error's mark goes (AgentView.blockedBy).
       const screenAsk = this.screenAsk;
       if (screenAsk !== undefined) {
-        for (const a of agents) if (a.status !== "blocked" && screenAsk(a.paneId)) a.status = "blocked";
+        for (const a of agents) {
+          if (a.status === "blocked" && a.blockedBy === undefined) continue;
+          if (!screenAsk(a.paneId)) continue;
+          a.status = "blocked";
+          delete a.blockedBy;
+        }
+      }
+
+      // What each pane suggests next, once its status is final (the screen's ask above may have made it
+      // `blocked`): the agent's published tags and the harness's ghost suggestion, and nothing unless the
+      // agent has settled. The one rule for every client (bridge/suggestions.ts).
+      for (const a of agents) {
+        const settled = settleSuggestions({ status: a.status, tags: a.suggestions ?? [], ghost: this.screenGhost?.(a.paneId) });
+        if (settled.length > 0) a.suggestions = settled;
+        else delete a.suggestions;
       }
 
       // Detect transitions against the previous poll. First sighting of a pane never fires a
@@ -757,6 +1026,10 @@ export class StateEngine {
       this.shellPanes = shellPanes;
       this.workspaces = workspaceViews;
       this.tabs = tabViews;
+      this.lastMux = listed;
+      this.placedBy = placedBy;
+      // A move Collie keeps itself that landed while this poll ran: its views place by the newer order.
+      if (this.order?.() !== placedBy) this.placeByOrder();
       this.bridge = "connected";
       this.muxFault = undefined;
       this.pollFailureLogged = false;
@@ -815,90 +1088,119 @@ export class StateEngine {
   }
 
   /**
-   * Read each pane's own session name and attach it to the view, exactly parallel to
-   * `paneLabel`. Claude's lives only in the pane's rendered text — Herdr's pane metadata
-   * doesn't carry it — so it is scraped off the visible grid (see
-   * {@link extractClaudeSessionName}); Muse paints none anywhere, so its name comes from the
-   * journal probe ({@link MuseSessionNameProbe}) when the bridge wired one. This is the one
-   * place all panes can pick a name up (the web app only holds text for the open pane). Reads
-   * run in parallel and are individually best-effort: a read that fails or times out, a screen
-   * with no input box in view, or a probe that cannot bind the pane exactly keeps the
-   * last-known name (sticky cache) and never fails the poll; a proven-unnamed answer drops it,
-   * and so does a Muse pane whose binding changed under its name (see museBindings).
-   * A multiplexer that cannot hand over a rendered grid declines the read, which reads here as
-   * "keep whatever's cached" — exactly like a read that failed.
+   * Attach each pane's session names to its view, exactly parallel to `paneLabel`.
+   *
+   * THE JOURNAL FIRST. The title tracker (bridge/session-titles.ts) reads each harness's own records
+   * by session id and hands back two cleaned names: the one the person set in the harness, which
+   * becomes `sessionName`, and the agent's own title, which becomes `agentTitle`. It runs on this
+   * engine's poll and is read here from memory, so a fresh name trails the journal by one poll.
+   *
+   * THEN TWO FALLBACKS, each for a harness that declares one as data (harness-name-sources.ts), and
+   * only while the journal named no person-set name for the pane. A screen read: Claude paints its
+   * `/rename` name into its input box (see {@link extractClaudeSessionName}), which matters where the
+   * pane reports no session id. On a multiplexer that hands out plain text (`MuxGrid.unstyled`, the
+   * Herdr core) the read is skipped for a pane that has a session ref, because the journal can answer
+   * there and a mode badge cannot be told from a name without colour; a pane with no ref keeps the read.
+   * An argv-bound journal read: Muse names no session ref
+   * ({@link ArgvNameProbe}). Reads run in parallel and are individually best-effort: a read that fails
+   * or times out, a screen with no input box in view, or a probe that cannot bind the pane exactly keeps
+   * the last-known name (sticky cache) and never fails the poll; a proven-unnamed answer drops it, and so
+   * does an argv-bound pane whose binding changed under its name (see museBindings). A multiplexer that
+   * cannot hand over a rendered grid declines the read, which reads here as "keep whatever's cached".
    */
   private async enrichSessionNames(
     agents: AgentView[],
     revisions: Map<string, number>,
   ): Promise<void> {
-    const claude = agents.filter((a) => a.agent === "claude");
-    const probe = this.museNameProbe;
-    const muse = probe === undefined ? [] : agents.filter((a) => a.agent === "muse");
-    if (claude.length === 0 && muse.length === 0) return;
+    const journal = new Map(agents.map((a) => [a.paneId, this.titles?.(a)]));
+    const fallback = agents.filter((a) => journal.get(a.paneId)?.person === undefined);
+    const screened = fallback.filter((a) => SCREEN_NAME_READERS.has(a.agent));
+    const argvBound = fallback.filter((a) => this.argvNames[a.agent] !== undefined);
+    const enrichKey = (a: AgentView): string | undefined => {
+      const rev = revisions.get(a.paneId);
+      if (rev === undefined) return undefined;
+      const session = a.agentSession === undefined ? "" : `${a.agentSession.kind}:${a.agentSession.value}`;
+      return `${String(rev)}:${session}`;
+    };
+    const unchanged = (a: AgentView): boolean => {
+      const key = enrichKey(a);
+      return key !== undefined && this.enrichedAt.get(a.paneId) === key;
+    };
+    const markRead = (a: AgentView): void => {
+      const key = enrichKey(a);
+      if (key !== undefined) this.enrichedAt.set(a.paneId, key);
+    };
     await Promise.all([
-      ...claude.map(async (a) => {
-        const rev = revisions.get(a.paneId);
-        if (rev !== undefined) {
-          const prev = this.enrichedAt.get(a.paneId);
-          if (prev !== undefined && prev === rev) return;
-        }
+      ...screened.map(async (a) => {
+        const read = SCREEN_NAME_READERS.get(a.agent);
+        if (read === undefined || unchanged(a)) return;
         try {
           // `viewport` — never `recent`; see SESSION_NAME_READ_LINES for what a `recent` read does
           // to the operator's screen. The viewport is also strictly safer to parse: `recent` hands
           // back transcript scrollback, where Claude echoes past user messages as `❯ …` lines that
           // the prompt anchor would have to discriminate against. `preserve` because colour is the
           // only thing that tells a `/rename` name from a mode badge Claude draws in the same rule.
-          const read = await this.mux.readGrid(a.paneId, {
+          const grid = await this.mux.readGrid(a.paneId, {
             scope: "viewport",
             lines: SESSION_NAME_READ_LINES,
             styling: "preserve",
           });
-          if (!read.ok) return;
-          const name = extractClaudeSessionName(read.value.text);
+          if (!grid.ok) return;
+          // A multiplexer that hands out plain text (`unstyled`, the Herdr core) leaves nothing to tell a
+          // `/rename` name from a mode badge such as `ultracode` in the same rule. Where the journal
+          // can answer instead, the pane has a session ref and a title tracker is wired, the screen
+          // is not guessed from and the cached screen name is dropped, so it never outlives the ref.
+          // A pane with no ref keeps the screen read as it always did: a badge may show there as a
+          // name, but a real name is not lost. A styled read is never skipped.
+          if (grid.value.unstyled === true && this.titles !== undefined && a.agentSession !== undefined) {
+            this.sessionNames.delete(a.paneId);
+            markRead(a);
+            return;
+          }
+          const name = read(grid.value.text);
           // An input box in view with no name forgets the old one: a name renamed away, or a badge
           // once mistaken for a name, must not outlive the screen that showed it.
-          if (name) this.sessionNames.set(a.paneId, name);
+          const clean = normalizeTitle(name);
+          if (clean !== undefined) this.sessionNames.set(a.paneId, clean);
           else if (name === null) this.sessionNames.delete(a.paneId);
-          if (rev !== undefined) this.enrichedAt.set(a.paneId, rev);
+          markRead(a);
         } catch {
           // Keep whatever's cached (if anything) — a transient read failure must not blank the name.
         }
       }),
-      ...muse.map(async (a) => {
-        if (probe === undefined) return;
-        const rev = revisions.get(a.paneId);
-        if (rev !== undefined) {
-          const prev = this.enrichedAt.get(a.paneId);
-          if (prev !== undefined && prev === rev) return;
-        }
+      ...argvBound.map(async (a) => {
+        const probe = this.argvNames[a.agent];
+        if (probe === undefined || unchanged(a)) return;
         try {
           // A pane that already reports its session needs no argv to bind it, so the foreground
           // read is spent only where it can buy the binding (server.ts `discoveryHints`).
           const processes = a.agentSession === undefined ? await this.foregroundOf(a.paneId) : undefined;
           const binding = museBindingOf(a.agentSession, processes);
           const name = await probe(a.agentSession, processes);
-          // The same sticky contract as Claude's scrape: a name sets, a proven-unnamed exact
+          // The same sticky contract as the screen read: a name sets, a proven-unnamed exact
           // session (`null`) forgets, say-nothing (`undefined`) keeps the last-known name. One
           // addition: say-nothing on a pane whose readable binding is not the one the name was
           // read by forgets too, because the name belongs to a session that has left the pane.
-          if (name) {
-            this.sessionNames.set(a.paneId, name);
+          const clean = normalizeTitle(name);
+          if (clean !== undefined) {
+            this.sessionNames.set(a.paneId, clean);
             if (binding === null) this.museBindings.delete(a.paneId);
             else this.museBindings.set(a.paneId, binding);
           } else if (name === null || this.museBindingLost(a.paneId, binding)) {
             this.sessionNames.delete(a.paneId);
             this.museBindings.delete(a.paneId);
           }
-          if (rev !== undefined) this.enrichedAt.set(a.paneId, rev);
+          markRead(a);
         } catch {
           // Keep whatever's cached (if anything) — a transient probe failure must not blank the name.
         }
       }),
     ]);
     for (const a of agents) {
-      const name = this.sessionNames.get(a.paneId);
+      const titles = journal.get(a.paneId);
+      const name = titles?.person ?? this.sessionNames.get(a.paneId);
       if (name) a.sessionName = name;
+      if (titles?.agent) a.agentTitle = titles.agent;
     }
   }
 

@@ -24,17 +24,17 @@ describe("router: the pairing forward", () => {
     window.history.replaceState(null, "", "/");
   });
 
-  it("lands a scanned pairing link on System with the whole query intact", async () => {
+  it("lands a scanned pairing link on Devices and machines with the whole query intact", async () => {
     const router = await bootAt("/settings?h=badger&pair=ABCD2345");
-    await waitFor(() => expect(router.state.location.pathname).toBe("/settings/system"));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/settings/devices"));
     expect(router.state.location.search).toBe("?h=badger&pair=ABCD2345");
-    expect(window.location.pathname).toBe("/settings/system");
+    expect(window.location.pathname).toBe("/settings/devices");
   });
 
   it("replaces the entry, so there is no extra history step to bounce back through", async () => {
     const before = window.history.length;
     const router = await bootAt("/settings?pair=ABCD2345");
-    await waitFor(() => expect(router.state.location.pathname).toBe("/settings/system"));
+    await waitFor(() => expect(router.state.location.pathname).toBe("/settings/devices"));
     // bootAt pushed exactly one entry (the scanned URL); the forward replaced it instead of adding one.
     expect(window.history.length).toBe(before + 1);
   });
@@ -43,5 +43,34 @@ describe("router: the pairing forward", () => {
     const router = await bootAt("/settings");
     expect(router.state.location.pathname).toBe("/settings");
     expect(window.location.pathname).toBe("/settings");
+  });
+});
+
+// ADR 0179: the one alias. An old `/hill...` bookmark or notification replaces itself with `/asks`, the query kept.
+describe("router: the old /hill address", () => {
+  beforeEach(() => {
+    window.history.replaceState(null, "", "/");
+  });
+  afterEach(() => {
+    window.history.replaceState(null, "", "/");
+  });
+
+  it.each([
+    ["/hill", "/asks", ""],
+    ["/hill?h=badger", "/asks", "?h=badger"],
+    ["/hill/ask/ak_aaaaaaaaaaaa", "/asks", ""],
+    ["/hill/ask/dc_aaaaaaaaaaaa/context?h=badger", "/asks", "?h=badger"],
+  ])("sends %s to the board", async (from, pathname, search) => {
+    const router = await bootAt(from);
+    await waitFor(() => expect(router.state.location.pathname).toBe(pathname));
+    expect(router.state.location.search).toBe(search);
+    expect(window.location.pathname).toBe(pathname);
+  });
+
+  it("replaces the entry, so Back does not bounce", async () => {
+    const before = window.history.length;
+    const router = await bootAt("/hill");
+    await waitFor(() => expect(router.state.location.pathname).toBe("/asks"));
+    expect(window.history.length).toBe(before + 1);
   });
 });

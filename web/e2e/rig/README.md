@@ -13,9 +13,9 @@ Tier 1's config ignores `e2e/rig/`.
 
 The leg is a gate. It runs in these places:
 
-- **Before every release tag**, on the release head. All forty-one cases pass on the first tap:
-  thirty-four on the solo leg (three harnesses with five cases each, fourteen walky talky cases, case 22, case 25, case 26, case 28, and case 29) and
-  seven on the crew leg (below). A case that fails, or is not reached, holds the tag.
+- **Before every release tag**, on the release head. All fifty cases pass on the first tap:
+  forty-one on the solo leg (three harnesses with five cases each, fourteen walky talky cases, case 22, case 25, case 26, case 28, case 29, the four space cases 30 to 33, Deliver now, case 36, Edit on a waiting message, case 37, and the reminder of open asks, case 38) and
+  nine on the crew leg (below). A case that fails, or is not reached, holds the tag.
 - **Before every release tag**, patch tags included, also on herdr-core (M79, "On herdr-core" below):
   the solo leg with `make browser-leg DIR=... MUX=herdr-core` (replay, about 30 minutes), and the crew
   leg with the member on the core, `make browser-leg-crew DIR=... MUX=herdr,herdr-core` (about 4
@@ -29,11 +29,11 @@ The leg is a gate. It runs in these places:
 
 One solo run costs about 11 minutes. Claude Code, pi and omp replay recorded model streams ("Replay"
 below), so a run on recordings sends nothing to OpenRouter or Anthropic and spends no Claude turn. A run
-on a new Claude Code version runs Claude live once and records it, about 24 Claude Haiku turns on the
-subscription for the solo leg and 6 for the crew leg. A run on a new pi or omp version runs that harness live once and records it: the first
+on a new Claude Code version runs Claude live once and records it, 32 Claude turns on the
+subscription for the solo leg (27 on Haiku, 5 on Sonnet for case 38) and 6 for the crew leg. A run on a new pi or omp version runs that harness live once and records it: the first
 recording run (2026-10-26, pi 1.3.0, omp 18.6.1) sent 44 requests to OpenRouter Haiku 4.5, 21 for pi and
 23 for omp (a few cents). The crew leg adds about 4 minutes, 6 Claude turns
-and 4 pi turns, and the nightly run does both and then the core leg (about 30 more minutes). The turn cap is 20 per harness. "Cost of one run" below
+and 4 pi turns, and the nightly run does both and then the core leg (about 30 more minutes). The turn cap is 35 per harness. "Cost of one run" below
 has the detail.
 
 ### The nightly runner
@@ -111,8 +111,8 @@ a rig in `scripts/browser-leg-nightly.test.ts`, which `bun run test` runs.
 
 ## The cases
 
-Each harness runs the same five cases. The walky talky cases (6 to 11 and 16 to 24), the stop case (25), the steer case (26) and the queued case (29) run on the harnesses the
-last column names. Cases 12 to 15 and 19 to 21 run on the crew leg only (below).
+Each harness runs the same five cases. The walky talky cases (6 to 11 and 16 to 24), the space cases (30 to 33), the stop case (25), the steer case (26) and the queued case (29) run on the harnesses the
+last column names. Cases 12 to 15, 19 to 21, 34 and 35 run on the crew leg only (below).
 
 | # | Case | Harnesses | Spec |
 | --- | --- | --- | --- |
@@ -134,17 +134,26 @@ last column names. Cases 12 to 15 and 19 to 21 run on the crew leg only (below).
 | 16 | A message during a running turn. A long numbered list streams (160 items on Claude, 180 on pi, 80 on omp). The operator holds Send and taps "Send as message" while it runs. The list runs to its last line, the agent then answers the body, the header is on the screen once, and the receipt ends at `delivered`. The phone's line under the box goes from "queued" to "typed into the pane". Claude (Enter), pi (Alt+Enter) and omp (Ctrl+Q) may take it into their queue during the turn, so the note says when the header showed. A message must never steer the turn | claude, pi, omp | `walky.spec.ts`, `walky-harnesses.spec.ts` |
 | 17 | A message over a question card. Claude asks a pick-one question (no option has a preview). A message sent while the card shows is not typed into the dialog and its receipt stays `accepted`. The phone answers the question (Cherry), and then the message is typed once, the receipt says `delivered` and the agent answers the body. Case 9 does the same over a permission card | claude | `walky.spec.ts` |
 | 18 | An address of a pane that closed. A second Claude starts, `who` prints its address with a token, and its pane closes. After the bridge's 30 s sweep another Claude starts. A message to the old `#token` address is refused, and the new pane gets nothing. Herdr does not give a closed pane's id to the next pane, so the refusal is `no such pane` here. `pane replaced` needs a multiplexer that reuses ids (tmux, zellij), and the unit tests carry it | claude | `walky.spec.ts` |
-| 19 | Crew leg. Member to lead. pi on the member runs `collie walky who` (which lists its own machine and points to the lead), then sends to Claude's address on the lead, taken from the lead's `who` and put in the prompt. Claude's pane gets the one-line nudge with no body, reads it with `collie walky inbox <id>` and replies. The member's `collie walky status <id>` says `delivered` (the lead pushed the outcome back), and the lead's status of the reply says `delivered` (the member's report). Case 13 is the mirror image | claude (lead), pi (member) | `walky-crew.spec.ts` |
+| 19 | Crew leg. Member to lead. pi on the member runs `collie walky who` (which asks its lead and lists its space on every machine), then sends to Claude's address on the lead, taken from the lead's `who` and put in the prompt. Claude's pane gets the one-line nudge with no body, reads it with `collie walky inbox <id>` and replies. The member's `collie walky status <id>` says `delivered` (the lead pushed the outcome back), and the lead's status of the reply says `delivered` (the member's report). Case 13 is the mirror image | claude (lead), pi (member) | `walky-crew.spec.ts` |
 | 20 | Crew leg. Walky talky off on the member. The member's bridge restarts with `COLLIE_WALKY=off`. Claude on the lead sends to pi and reads `not sent: off`; the lead's status says `refused (off)`; pi's pane gets nothing. The Crew page's message to that machine (the sheet's "Send to" set to it) draws the receipt row `rig-member/all` with `not sent: off`, and the member counts the refusals in its own `refusals.json`. The lead's "Not sent on this machine" line counts only the lead's own refusals, so it stays empty. The member then restarts without the setting and is reachable | claude (lead), pi (member) | `walky-crew.spec.ts` |
-| 21 | Crew leg. The pair limit. A throwaway Claude on the lead sends seven messages to pi on the member through the CLI (`collie walky send` with that pane's markers). pi's box holds a draft, so the first six are held (`accepted`, and the lead reads the reason `draft present` from the member's report) and cost no model turn. Each send waits the CLI's 15 seconds for an outcome, so the six take about 90 seconds. The seventh is refused `pair limit` on the lead and never dialled, and the draft is untouched. The draft stays at the end: clearing it would type the six. This is the crew leg's last case, and the rig takes the holds down with it | claude (lead), pi (member) | `walky-crew.spec.ts` |
+| 21 | Crew leg. The pair limit. A throwaway Claude on the lead sends thirteen messages to pi on the member through the CLI (`collie walky send` with that pane's markers). pi's box holds a draft, so the first twelve are held (`accepted`, and the lead reads the reason `draft present` from the member's report) and cost no model turn. Each send waits the CLI's 15 seconds for an outcome, so the twelve take about 180 seconds. The thirteenth is refused `pair limit` on the lead and never dialled, and the draft is untouched. The draft stays at the end: clearing it would type the twelve. Cases 34 and 35 follow it and leave the draft alone, and the rig takes the holds down with it | claude (lead), pi (member) | `walky-crew.spec.ts` |
 | 22 | Model from the belt over a draft. A word typed into Claude's box outside the phone is a draft. The belt's Model is refused `draft_present`, and the phone offers Replace and Cancel, no Add, with the notice "Replace it, or cancel". One tap on Replace empties the box and sends `/model`: the picker opens on the pane and as a card on the phone, and the draft is gone. Escape outside the phone closes the picker. No model turn | claude | `claude.spec.ts` |
 | 23 | A held message cancelled by its sender (M62 spec 03). The operator's message over a draft is held (`accepted`, `draft present`). In the pane's Messages sheet the held row carries Cancel; a tap ends it as `inbox-only` with the reason `cancelled by sender`, the draft is untouched, and nothing is typed once the box is cleared | claude | `walky.spec.ts` |
-| 24 | A held message dropped by the pane's owner (M62 spec 03). A second Claude sends through the CLI over a draft, so the message is an agent's and held. The phone shows "1 message waits for the box to clear" above the box; a tap opens the Messages sheet on it, Drop ends it as `inbox-only` with the reason `dropped by the pane's owner`, the mark goes, and nothing is typed once the box is cleared | claude | `walky.spec.ts` |
-| 25 | Stop a running pi turn (M68, ADR 0116). A long numbered list streams (180 items), so the turn runs for tens of seconds. The belt shows Stop. The first tap arms it: the button reads "Stop?" and nothing is posted. The second tap posts one abort request, and the bridge presses pi's interrupt key as a person's tap. The receipt says `stopped`, the notice "Stopped." shows under the box, and the box reads free within 5 s. One model turn. | pi | `stop.spec.ts` |
+| 24 | A held message dropped by the pane's owner (M62 spec 03). A second Claude sends through the CLI over a draft, so the message is an agent's and held. The phone shows "1 message waits while you type" above the box; a tap opens the Messages sheet on it, Drop ends it as `inbox-only` with the reason `dropped by the pane's owner`, the mark goes, and nothing is typed once the box is cleared | claude | `walky.spec.ts` |
+| 25 | Stop a running pi turn (M68, ADR 0116). A long numbered list streams (180 items), so the turn runs for tens of seconds. The belt shows Stop. A short tap stops nothing: the button reads "Hold" and nothing is posted. A hold of two seconds posts one abort request, and the bridge presses pi's interrupt key as a person's tap. The receipt says `stopped`, the notice "Stopped." shows under the box, and the box reads free within 5 s. One model turn. | pi | `stop.spec.ts` |
 | 26 | Steer while working (M69). A bash call counts to 40 over 40 s (the lab's long turn, 2026-10-23). The operator types a line, holds Send and taps the Steer row. The receipt says `steered`, the phone says "Steered: the agent takes it after its current step." within 5 s, and the turn still runs right after, because a steer is taken after the current tool call in the same turn. The note says whether the agent answered the line | pi | `steer.spec.ts` |
 | 27 | Steer while working (Codex): case 26 on Codex, with the profile's `steerDelayMs` (1000) added to the 5 s window. Not built: this rig starts claude, pi and omp only, and a Codex harness needs a binary, a login seed, an entry in `harnesses.ts`, and a column in the nightly's table. `steer.spec.ts` carries the helper and its `steerDelayMs` parameter, so the case is one test line once the harness exists | none yet | `steer.spec.ts` |
 | 28 | Clear a draft from the Keys board (ADR 0116). A word is typed into pi's box outside the phone (the keys route, as case 22 types one) and never sent, so the Surface reads `draft` and the Keys board's Clear button is enabled. One tap posts one `POST /api/pane/:id/clear`, and the bridge presses pi's clear key as a person's tap. The receipt says `cleared`, the notice "Box cleared." shows under the box, the box reads free within 5 s and the word is gone from the screen. No prompt is sent: zero model turns, nothing on OpenRouter | pi | `clear.spec.ts` |
 | 29 | A queued send on omp (ADR 0122). Two passes over a long numbered list (80 items). In each, a send from the composer while the turn runs is queued: the receipt is `sent` + `queued`, and within one poll Chat shows the "Waiting to send" card with the text and no button. Stop (arm, then Stop) ends the turn, omp puts the text back into its box, and the card turns "Back in the box" with Send and Discard; the receipt carries `late: "returned"`. Pass 1 taps Send: the submit key goes alone, omp answers the text, the log holds it once and the card goes. Pass 2 taps Discard: the box reads empty, the card goes and the text never becomes a prompt. Three model turns | omp | `queued.spec.ts` |
+| 30 | The space border, inside (M98). A throwaway Claude in the run's own space sends to the session pane through the CLI, once plainly and once with `--outside`. A draft in the target's box holds both (`accepted`, `draft present`), and each receipt says it passed as `in`: a message to a pane of the sender's own space needs no flag, and the flag changes nothing. The `inbox` header of the `--outside` message has no `outside` word. Both are taken back with `collie walky cancel` before the draft is cleared. No model turn | claude | `walky.spec.ts` |
+| 31 | The space border, across. A throwaway Claude in another space sends to the idle session pane. The CLI exits 4 with the receipt `refused` (`outside your space`), and without `--json` prints `not sent: outside your space` with the three ways through. Nothing reaches the pane: not its screen, not its list, its box stays free. The bridge counts both refusals in `refusals.json`. No model turn | claude | `walky.spec.ts` |
+| 32 | The space border, a reply. The session pane writes first to the pane in the other space with `--outside`; that pane answers with a plain reply, which passes as `reply`; the session pane answers the reply, which passes as `reply` the other way. A fresh send from the other pane, not a reply, is refused `outside your space`. Both boxes hold a draft, so every message passed is held, and each is taken back before the drafts clear. No model turn | claude | `walky.spec.ts` |
+| 33 | The space border, `--outside`. A throwaway Claude in another space sends to the idle session pane with `--outside`. The receipt says `delivered` and `outside`. The nudge on the pane has the word `outside` after the sender's parenthesis and no body; the pane reads the body with `collie walky inbox <id>` and answers `OUTSIDE-OK`. One Claude turn | claude | `walky.spec.ts` |
+| 34 | Crew leg. The border across the crew. A throwaway Claude on the lead sends `here`. A named space is one space on every machine, so the receipts name Claude's pane on the lead and pi's pane on the member (the member's pane is in the space of the same name), not the sender. The member's own receipt for pi says `in`. A draft in each box holds the message, the lead's hold is taken back, and pi's draft is left alone. No model turn | claude (lead), pi (member) | `walky-crew.spec.ts` |
+| 35 | Crew leg. An unnamed space on the member. A second pi on the member is in a space with no name of its own, so it never joins a space elsewhere. `here` from the same sender does not name it, a message to its address is refused `outside your space` by the member (which owns the pane and counts the refusal), and nothing is typed into it. No model turn | claude (lead), pi (member) | `walky-crew.spec.ts` |
+| 36 | Deliver now (M99 spec 05). A draft in the session pane's box holds an operator message (`accepted`, `draft present`). The phone opens with its clock installed and moves it past the mark's grace (`WALKY_MARK_GRACE_MS`, `web/src/lib/walky-grace.ts`), so no case sleeps 20 seconds; the mark must not show before. On the data run (`COLLIE_RIG_DATA=1`) the pane read says `linked`, the mark carries Deliver now, one tap ends the receipt `delivered` with `overDraft`, its send typed no key, the note "Message delivered. Your text stays here." shows, the draft is still in the box after the turn, and a second ask answers `repeat`. One Claude turn. On the default run the pane is not linked, the mark has no Deliver now, and the message is dropped by the route with the draft untouched. No model turn | claude | `walky.spec.ts` |
+| 37 | Edit a waiting message (ADR 0122, the 2026-11-22 addendum). A long numbered list streams (150 items). A send from the composer while it runs goes into Claude's own queue (`sent` + `queued`), and the Chat's "Waiting to send" card shows it with Edit. One tap on Edit posts one `POST /api/pane/:id/dequeue`: the receipt says `taken`, the composer holds the text, the card goes and Claude's box reads empty. The person changes one word and sends it after the list: Claude answers the changed text, it is in the log once, and the first text never became a prompt. Two model turns. Written on 2026-11-22 and not run yet: its first run is live and records it | claude | `queue-edit.spec.ts` |
+| 38 | The reminder of open asks (.adr/0178), with real Claude Code and the real hook. A Claude session of its own (`harnesses.ts` `asks`: the folder `claude-asks`, Sonnet, and the hooks `collie hooks install claude` writes, made by the installer's own merge `installDocument` with the rig's `collie` shim, on Herdr and on the core). The case turns Asks on through `POST /api/hill/switch` and off at its end. The agent posts an ask with `collie walky ask`: the bridge lists it `open` and `fresh`, and the Asks page shows it. A prompt that settles nothing gets the full reminder (the stub saw it in the request), and its stop makes the ask `carried` with `confirmedAt`: the bridge handed it out to that prompt. A prompt that settles it in plain words gets the short reminder, and the agent closes it with `collie walky cancel <id> --answered`: `withdrawn`, "answered in the session", gone from the Asks page. A second ask: the hook, fed a real-shaped `UserPromptSubmit` with the pane's markers and another `session_id`, prints nothing and the ask stays open (with the pane's own id it lists it). Claude exits with `/exit` and `<start.sh> --resume <id>` starts in the same pane within about a second, well inside the 15 s sweep: the address is the same, the ask is open a sweep later, and the settling prompt gets it closed. Five model turns. Claude Code puts a hook's context in a `role: system` item, which the recordings never match on, so a change to the reminder's words is no mismatch and needs no new recording; the case reads the text from the stub's `reminders` instead (`replay/cassette.ts` `promptReminders`). A change to its prompts, to what `walky ask` prints or to the skill text records it again | claude | `asks.spec.ts` |
 
 The walky talky path is the same bridge code for every harness, so Claude carries most of the cases and
 pi and omp prove that their screens take the message. The table prints a row only for a harness a case
@@ -152,12 +161,12 @@ runs on, and only for the cases of its own leg (`scenarioApplies` in `scenarios.
 the request the Crew page's "Message all agents" sheet posts, to prove the fan-out on the solo rig;
 the sheet itself, tapped on the Crew page, is proved on the crew leg (case 12). Cases 8 and 9 use the
 `collie walky` verbs inside the agent: each harness starts with a `collie` first on PATH that runs this
-checkout's CLI (`harnesses.ts`), and with the walky talky skill in its scratch config. Claude's scratch
+checkout's CLI (`harnesses.ts`), and with the walky talky skill in its scratch config (the text a default install gives, Hill off). Claude's scratch
 settings allow `Bash(collie walky:*)`, so the verbs ask no permission.
 
 ## The crew leg
 
-A second Playwright config, `crew.config.ts`, runs the walky talky cases that need a crew (12 to 14 and 19 to 21), and the release-line case (15)
+A second Playwright config, `crew.config.ts`, runs the walky talky cases that need a crew (12 to 14, 19 to 21, 34 and 35), and the release-line case (15)
 against two machines on this one host:
 
 - **The lead** is the solo rig: Herdr session `collie-rig`, its attached client, and a bridge on a
@@ -208,6 +217,28 @@ bun e2e/rig/rig.ts down --crew
 `crew stop-member` and `crew start-member` signal the rig's daemon, which owns every process and is
 the one writer of `rig.json`. The member's Herdr and its agents keep running, as on a machine whose
 Collie stopped.
+
+## Spaces
+
+A walky talky message of an agent stays in its space (M98), so the rig says which space each pane is in, on
+every multiplexer, through its own start (`startInPane` in `rig-lib.ts`) and never in a spec. A space is
+known by its name, on every machine.
+
+- **Every harness pane is in one named space**, `RIG_SPACE`, on the lead and on the member. So the agents of
+  different harnesses and machines message each other as the cases always had them do, without `--outside`:
+  cases 8, 13, 19, 20, 21 and 24 depend on it.
+- **A pane in another space** is started with `startExtraAgent(rig, id, { space: OTHER_SPACE })`. **A pane in
+  a space with no name of its own** is `{ space: null }`; `{ machine: "member" }` starts it on the member.
+- **On Herdr** a space is a workspace and its label is its name; two workspaces with one name are one space. A
+  space with no name has its workspace renamed to its own id, which the adapter reads as no name.
+- **On herdr-core** a space is named only when herdr-app's layout document names it. The rig has no herdr-app,
+  so it writes the few fields herdr-app would (`doc.set` on the document `herdr-app`, through the core's
+  socket, once per name) and puts the `herdr.space` and `herdr.tab` labels on the terminal. A terminal with
+  no such labels is in the core's implicit space, which is unnamed (the view shell is).
+- **Held, not delivered.** The border cases send through the CLI with a pane's own markers and hold what
+  passes behind a draft in the target's box, so they spend no model turn. A case takes its held messages
+  back (`collie walky cancel`, from the sender) before it clears a draft. The crew cases never clear pi's
+  draft, which holds case 21's messages.
 
 ## On herdr-core
 
@@ -290,7 +321,9 @@ handled; none of them holds a case red:
   every later Claude case then missed its recording (M79 spec 03).
 - **Raw keys on other harnesses.** Under a CPU hog on every core (2026-11-01) 20 of 20 mid-turn Claude sends, 20 of 20 Codex sends and one opencode send ended `sent`; Kiro and Hermes are untested with raw keys on the core (not installed in the lab), and Windows ConPTY differs.
 - **A Claude case that is red stops the rest.** Claude's recordings replay one session in order. A card
-  left up and then cleared with Escape puts "Request interrupted" into Claude's next prompt, and a case
+  left up and then cleared with Escape puts "Request interrupted" in front of Claude's next prompt; the
+  match leaves that mark out (since 2026-12-08), so a recording made after a red case still matches a
+  replay where that case passed. A request that met a mismatch stays in the session, though, and a case
   left out moves the session's first prompt. Either way every later Claude request misses its recording.
   So on the core, as on Herdr, a Claude case after a red one says nothing until the red one is fixed.
 - **A shell terminal for the walky talky broadcast.** The core keeps each terminal's screen itself, with
@@ -347,6 +380,11 @@ After a crash, `bun e2e/rig/rig.ts down` stops what the rig started. The crew le
 With `COLLIE_RIG_OWNER_WATCH=1` a rig dies with the session that ran `up`. `make browser-leg` started in one
 Claude session and followed from a second one then stops when the first one ends. Start the leg from the session
 that will outlive it, from a plain shell, or leave the variable unset. It is off by default.
+
+The rig's bridge and stub take the first free port from 18700, in the 100 ports 18700-18799. A second session's
+rig sets `COLLIE_RIG_BASE_PORT=<1024-65000>` to start the range elsewhere (the 100 ports from that number), so it
+stays off the ports of another session's legs; `up` refuses any other value with one line before it starts or
+removes anything. Check `ss -ltn` first, and use a state folder of its own (`COLLIE_RIG_STATE`) too.
 
 On Linux, `up` starts the rig's daemon in a systemd scope of its own, `rig-<8 hex>-<pid>.scope`, with
 `TasksMax=700` (1400 for `up --crew`, which runs two servers and two bridges; `COLLIE_RIG_TASKS_MAX=<n>`
@@ -464,14 +502,29 @@ URL at all: it is the live run of before M67. Claude's summary keeps each `<syst
 prompt to its first line, plus any memory file the rig wrote, because the reminders carry the operator's
 own `~/.claude/CLAUDE.md` (Claude finds it on its walk up from the project) and the account's email. It
 leaves Claude's `role: system` items out (the OS version, the session's scratchpad), and adds a digest of
-the system prompt and the tool definitions, so a new tool list is a mismatch.
+the system prompt and the tool definitions, so a new tool list is a mismatch. A live login can get system
+prompt text that the dummy login of a replay never gets (on Sonnet, case 38). The digest drops such a paragraph
+when its sha256 is listed (`LIVE_ONLY_PARAGRAPHS` in `replay/cassette.ts`). When the text is not known, the
+recorded digest is listed with the replay's digest of the same request (`LIVE_ONLY_CONTEXTS`). Before you list
+a pair, prove that the replay sends the same prompt, tail and tools on Herdr and on herdr-core. The match leaves out the
+blocks that lead a prompt only by where its case falls in the session: the reminders of a session's first
+message, the record of a `/model` that the picker cases ran (`<command-name>`, `<local-command-stdout>`),
+and the mark `[Request interrupted by user for tool use]` that a card cleared with Escape leaves. Claude puts
+both in front of the next prompt, whichever case sends it.
 
 **The tier.** The global setup reads each harness's `--version` and picks one tier for the run:
 
 - **replay**: `cassettes/<harness>/<version>/meta.json` lists this leg, with the same model and the same
-  walky talky skill text (`cli/skills/walky-talky.md`, by hash). The stub answers every model call from
+  walky talky skill text (the key is the hash of the rendered text with the Hill switch off, the text
+  the agents read, see below). The stub answers every model call from
   the recordings, with their recorded pacing. It has no path to OpenRouter on this tier. The harness gets
   a dummy key, its start script does not open the key file, pi gets no `auth.json` and omp no `agent.db`.
+- **The skill text and its key.** The rig gives every agent what a default install gives: the product's own
+  render of `cli/skills/walky-talky.md` (`cli/skill-render.ts`, the function `renderWalkySkill` calls) with
+  the Hill switch off, the command `collie` and the version `rig`. `replay/skill-text.ts` holds it:
+  `rigSkillText()` is the text `writeWalkySkill` writes (Claude's skill file, pi's `AGENTS.md` block), and
+  `skillHash()` is the one key, the first 16 hex of its sha256. `tier.ts` and `nightly.ts` both use it. Text
+  that only the Hill part holds moves no key, and a change to the template's other words re-records every case.
 - **live**: there is no recording for this version, model or skill text. The stub passes each call on to
   OpenRouter (pi, omp) or Anthropic (Claude) with the harness's own key or login and records it, so the
   next run replays. Without a key file, pi and omp record nothing and their turn scenarios are "not
@@ -540,11 +593,22 @@ paints that text, and the case fails with the stub's message first. It never get
 Record again.
 
 **The redaction check.** `bun run e2e:recordings:check` in `web/` reads every file under
-`e2e/rig/cassettes/`. It fails on any of these:
+`e2e/rig/cassettes/` and `e2e/rig/cassettes-data/`. It fails on any of these:
 
 - an OpenRouter, Anthropic or OpenAI key pattern, or a bearer token;
 - an Authorization or x-api-key header;
 - a home path, or a host or company name of the owner;
+- the user name or the host name of the machine that runs the check, as a whole word in any case. The
+  names come from the OS at run time (`personalNames` in `replay/cassette.ts`), never from a file. A name
+  under four characters and a short list of generic runner and image names (`runner`, `root`, `ubuntu`,
+  `fedora` and the like) are skipped, so a CI runner's user is not a finding. The recorder refuses to
+  write a recording that holds such a name, because Claude can quote the skill text's example operator
+  label back, and a prompt can carry it. A refusal fails the case in the recording run, with a note that
+  names the guard and the kind of value (never the value). Nothing of that case stays on disk and it is
+  not listed as recorded. One dated line per refusal (case, harness, version, guard, kind) is appended to
+  `refused-recordings.log` in the rig's results folder (`~/.cache/collie-lab/browser-leg-state/results/`),
+  a file no run overwrites, and the leg's cost lines print `RECORDING REFUSED`. Mask the value in the rig's
+  literals (`rigLiterals`, `replay/tier.ts`) or remove it from the source text, then record the case again;
 - a `.jsonl` file over 1 MiB;
 - a case listed under `failed` in a `meta.json`.
 
@@ -559,13 +623,13 @@ On replay, pi, omp and Claude spend no model turn: the stub serves them. The tur
 leg asks of each harness, and on a live run (a new version, or forced) they are paid turns: OpenRouter
 for pi and omp, the subscription for Claude.
 
-- Claude: 24 model turns on Haiku (the count of `turns-claude` in the run folder): the permission
+- Claude: 25 model turns on Haiku in the leg's own session (the count of `turns-claude` in the run folder counts these and the turns of cases 37 and 38): the permission
   request, the pick-many question, the long list plus one message sent while it streams, seven prompts for the Load older history (each reads four tiny files and
-  replies with a marker), and 13 for walky talky: the operator's message (6), the nudge from pi (8), the
+  replies with a marker), and 14 for walky talky: the operator's message (6), the nudge from pi (8), the
   permission request, the message that waited behind it, the draft once sent and the message held behind
   it (9), the broadcast (10), the
   forged header (11, two), the long list and the message sent during it (16), and the question and the
-  message that waited behind it (17). The picker and case 18 need no turn. A run caps each harness at 25 turns (`TURN_CAP` in `leg.ts`), and every turn is logged in
+  message that waited behind it (17), and the nudge of `--outside` (33). The picker and cases 18, 30, 31 and 32 need no turn. Case 37 adds 2 turns (the long list, the answer to the changed text). Case 38 adds 5 turns on Sonnet in a Claude session of its own (two posts, a prompt that settles nothing, two that settle). A clean solo run therefore spends 32 Claude turns (33 on the data run, with case 36). A run caps each harness at 35 turns (`TURN_CAP` in `leg.ts`: the clean run plus a margin of 3), and every turn is logged in
   `~/.cache/collie-lab/browser-leg-state/turns.log`.
 - pi and omp: 11 turns each, replayed from the recordings (no cost), or on Haiku 4.5 when live. Case 26 adds 1 on pi (the long turn; the steered line is answered inside it). Case 28 adds none. Walky talky adds 6 on pi (case 7,
   the send and the reply nudge of case 8, the broadcast, and the two of case 16) and 4 on omp (case 7, the
@@ -573,8 +637,8 @@ for pi and omp, the subscription for Claude.
   seven prompts ("Reply with exactly DONE-n") and 45 shell lines (`!echo`) after the first, which run
   without the model and pad the rows past the 40-row page floor. omp's permission case runs
   omp with `--approval-mode write`, so a bash call asks.
-- The crew leg (cases 12 to 15 and 19 to 21) adds 6 Claude turns and 4 pi turns, and about 4 minutes plus the rig's
-  start. A nightly run is therefore about 15 minutes, 29 Claude turns, 21 pi turns and 15 omp turns.
+- The crew leg (cases 12 to 15, 19 to 21, 34 and 35; the last two spend no turn) adds 6 Claude turns and 4 pi turns, and about 4 minutes plus the rig's
+  start. A solo and a crew leg together are therefore about 15 minutes, 38 Claude turns, 21 pi turns and 15 omp turns.
 - Time: about 11 minutes for all three harnesses, about 3 of them for Claude alone. A case that waits
   out its reply timeouts adds up to 4 minutes.
 
@@ -590,7 +654,11 @@ for pi and omp, the subscription for Claude.
 - The operator's bridges, from inside a harness. Each harness starts with `COLLIE_STATE_DIR` set to
   the rig's state dir. So a `collie walky` that an agent runs in a rig pane reaches the rig's bridge
   first. Without it, the CLI looks for bridges in the hook target registry under the real home. The
-  rig's bridge is not listed there, because it registers under its own HOME.
+  rig's bridge is not listed there, because it registers under its own HOME. The harness's `collie` shim
+  also sets the machine's own config folder, instance, port, `COLLIE_SKILL_SYNC=off` and the bridge's
+  scratch HOME, so the CLI never reads the operator's `.env` and never goes on to a live bridge after the
+  rig's bridge answers "not here" (the trick-flow lab, 2026-11-16). The rig's bridges run with
+  `COLLIE_SKILL_SYNC=off` too, so a Hill switch never rewrites a skill file.
 - The operator's agent config. Each harness gets a scratch config under
   `~/.cache/collie-lab/browser-leg-state/harness/<id>/`. Only what it needs is copied there at
   0600: Claude's OAuth file without its refresh token (a dummy login when Claude replays), and pi's `auth.json` only when there is no key

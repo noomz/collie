@@ -11,15 +11,25 @@ import {
 } from "@/lib/operator-config";
 import { useAuthedUrl } from "@/lib/authed-url";
 import { normalizeHost, normalizeSession, type Scope } from "@/lib/scope";
-import { getSessionCard, useSessionCard } from "@/lib/session-cards";
-import type { MuxCapability, MuxConfig, MuxTopologyLatency, SessionSummary } from "@/lib/types";
+import { getSessionCard, otherLocalSessionNames, subscribeSessionCards, useSessionCard } from "@/lib/session-cards";
+import type { MuxCapability, MuxConfig, MuxTopologyLatency, PaneSignalKind, SessionSummary } from "@/lib/types";
 
 // THE ONE QUESTION THE UI MAY ASK ABOUT THE MULTIPLEXER: "can you do this?" — never "which one are
 // you?" (M10/06). Every control whose backing verb an adapter may lack comes through here, and the
 // answer arrives already true for whichever multiplexer is underneath, so no component learns a
 // name. scripts/check-mux-names.sh keeps it that way.
 //
-// ── The default is CAPABLE, and that direction is deliberate ────────────────────────────────────
+// ── The seed is "last known, else capable; a real read replaces it" ────────────────────────────
+//
+// The first frame draws from the LAST KNOWN answer of this machine, remembered on the device after
+// each successful read (lib/remembered-mux.ts, seeded into the store at module load), so a control
+// stands where it stood last time and nothing swaps in when the read lands (DESIGN.md §2). The read
+// that follows REPLACES the seed in full, never merges into it, so a remembered "not capable" never
+// hides a control once the bridge says capable. Only the front machine's own answer is remembered: a
+// crew member's block and a session's block answer with the front machine's until their own read.
+//
+// With nothing remembered (a first visit, a wiped device) the answer is CAPABLE, and that direction
+// is deliberate.
 //
 // The bridge's own declaration fails CLOSED (bridge/mux/capabilities.ts: a capability nobody
 // answered for is absent), because there the risk is promising behaviour no adapter implements.
@@ -27,7 +37,7 @@ import type { MuxCapability, MuxConfig, MuxTopologyLatency, SessionSummary } fro
 // a bridge mid-upgrade, would hide controls that work perfectly. An operator whose Rename button
 // vanished for the length of a page cache has no way to tell that from a bug. So: no `mux` block,
 // or a block that does not mention the capability, reads as PRESENT. A capability is absent only
-// when a bridge said `false` about it.
+// when a bridge said `false` about it, now or on the last read this device saw.
 //
 // The cost of that choice is bounded and visible: a control that should have been hidden is offered
 // once, the call answers `unsupported`, and the operator sees a refusal instead of an explanation.
@@ -108,7 +118,7 @@ export function paneSessionLog(capability: MuxCapabilityState, hasSession: boole
 
 /**
  * Whether a bridge SAID a capability is present. The opposite default to {@link muxCapability}'s, and
- * only for the program's own controls (`steerTurn`, `abortTurn`, `starters`).
+ * only for the program's own controls (`sendTurn`, `steerTurn`, `abortTurn`, `starters`).
  *
  * The fail-open rule above protects controls that already work from a stale cache. These three are
  * the other way round: they are drawn for a durable program's pane alone, a bridge older than the
@@ -305,6 +315,29 @@ export function useMuxDeclared(capability: MuxCapability, scope?: Scope): boolea
   return muxDeclared(useScopedMuxConfig(scope), capability);
 }
 
+/** Whether a declaration lists a pane signal kind. An absent list (an older bridge) is none. */
+export function muxReportsSignal(cfg: MuxConfig | null, kind: PaneSignalKind): boolean {
+  return cfg?.paneSignals?.includes(kind) === true;
+}
+
+/**
+ * Whether the setting for program notifications is offered: at least one of the lead's own sessions
+ * lists `notification` in its `MuxConfig.paneSignals`. The primary answers off the machine's block; each other
+ * local session answers off its own block (read once per page load). A crew member's sessions send no
+ * program notification, so they are not asked. Absent or unread reads as no, so the switch never shows for a
+ * program nobody said can send one.
+ */
+export function usePaneNotificationsOffered(): boolean {
+  const lead = useMuxConfig();
+  const others = useSyncExternalStore(subscribeSessionCards, otherLocalSessionNames, otherLocalSessionNames);
+  useEffect(() => {
+    for (const session of others === "" ? [] : others.split("\n")) void loadSessionMuxConfig({ session });
+  }, [others]);
+  const fromOthers = () => others !== "" && others.split("\n").some((session) => muxReportsSignal(getSessionMuxConfig({ session }), "notification"));
+  const sessions = useSyncExternalStore(subscribeOperatorConfig, fromOthers, fromOthers);
+  return muxReportsSignal(lead, "notification") || sessions;
+}
+
 /**
  * The multiplexer's display name, for the header's "on <name>" line — display only.
  *
@@ -329,11 +362,34 @@ export function useMuxName(): string {
  * "this is what that multiplexer looks like", which would be false.
  */
 export function useMuxLogoUrl(): string {
+  return useMuxLogo().url;
+}
+
+/** {@link useMuxLogo}'s answer: the URL once it is here, and whether it is known to come but not here yet. */
+export interface MuxLogo {
+  /** The object URL to print into a `src`, or `""` while there is none. */
+  url: string;
+  /**
+   * The bridge published a mark and its bytes are still being read. The header holds a box of the
+   * mark's final size for as long as this is true, so the word beside it never moves when the image
+   * lands (DESIGN.md §2). False when no mark was published and when the read failed: the box goes then.
+   */
+  held: boolean;
+}
+
+/**
+ * {@link useMuxLogoUrl} with the one fact it hides: a mark that is on its way. The name and the mark's
+ * path come in the same `/api/config` answer, and the bytes need a second read, so for a moment the
+ * header knows there IS a mark and has no picture to draw. No remembered answer is needed for that
+ * moment: the line holds nothing before the config lands, because the name is not there either.
+ */
+export function useMuxLogo(): MuxLogo {
   // The bridge publishes a root-absolute path. Reads need the pairing token (ADR 0086) and an
   // `<img src>` cannot send it, so the bytes are fetched with it and drawn from an object URL
   // (lib/authed-url.ts); the fetch applies the mount (ADR 0052). Empty until they are here.
   const path = useMuxConfig()?.logoUrl ?? "";
-  return useAuthedUrl(path === "" ? null : path).url ?? "";
+  const { url, failed } = useAuthedUrl(path === "" ? null : path);
+  return { url: url ?? "", held: path !== "" && url === null && !failed };
 }
 
 /**

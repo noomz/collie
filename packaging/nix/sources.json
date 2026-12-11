@@ -1,17 +1,17 @@
 {
-  "version": "1.26.4",
+  "version": "1.32.1",
   "platforms": {
     "linux-x64": {
-      "url": "https://github.com/AltanS/collie/releases/download/v1.26.4/collie-1.26.4-linux-x64.tar.gz",
-      "sha256": "4bd403ed43c9fa9cb2cbc7ae019e21d1a9d241062861be533b18cfd185a4e668"
+      "url": "https://github.com/AltanS/collie/releases/download/v1.32.1/collie-1.32.1-linux-x64.tar.gz",
+      "sha256": "abd3586e1f7dd837286dc2a0e3d3a6a1d95256894f69f4e5fd737105bce304d2"
     },
     "linux-arm64": {
-      "url": "https://github.com/AltanS/collie/releases/download/v1.26.4/collie-1.26.4-linux-arm64.tar.gz",
-      "sha256": "8473645ae528d26ca316972971cb440e080b66f819451ad6c638f6573c90a589"
+      "url": "https://github.com/AltanS/collie/releases/download/v1.32.1/collie-1.32.1-linux-arm64.tar.gz",
+      "sha256": "010abbf4602499822c55b1006dc9d96ec62ded196683e43404100a5c64a2fbae"
     },
     "darwin-arm64": {
-      "url": "https://github.com/AltanS/collie/releases/download/v1.26.4/collie-1.26.4-macos-arm64.tar.gz",
-      "sha256": "bcc1fe7ffddf59369c2b6d52ebd4dad9b9d4b769eb4044201e91100a2a83a1cf"
+      "url": "https://github.com/AltanS/collie/releases/download/v1.32.1/collie-1.32.1-macos-arm64.tar.gz",
+      "sha256": "7e53b3e4faab3f8e5210590a84b5ab630a145179653fbfb685e8c14b9b835f45"
     }
   }
 }

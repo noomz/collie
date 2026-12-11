@@ -32,6 +32,13 @@ const MAX_FIELD_CHARS = 4096;
 /** Most marker sets one pane can plausibly report. Nesting is real; forty deep is not. */
 const MAX_MARKERS = 8;
 
+/**
+ * An agent session id, as a hook payload's `session_id` may be: the shape `collie beacon emit` accepts
+ * (cli/beacon.ts), the edge parser keeps, and the walky socket takes on `ask.remind`. A value that never
+ * leaves this shape can never leave a path root built from it either.
+ */
+export const AGENT_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u;
+
 function readObject(value: JsonValue | undefined): JsonObject | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   return value;
@@ -161,6 +168,18 @@ const PROMPT_HASH = /^[0-9a-f]{64}$/u;
 /** A model name on a start edge: printable ASCII, no newline, at most 128 characters. */
 const EDGE_MODEL = /^[\x20-\x7e]{1,128}$/u;
 
+/** How a session began, as a start edge names it: a short lower-case word (`startup`, `resume`, ...). */
+const EDGE_SOURCE = /^[a-z_]{1,32}$/u;
+
+/**
+ * A start edge's `source` as an edge may carry it, or null. A word the build does not know is carried
+ * as text, because the router treats every word but `startup` and `clear` alike (it clears nothing);
+ * only a value that is not a short lower-case word is dropped.
+ */
+export function edgeSourceOf(raw: JsonValue | undefined): string | null {
+  return typeof raw === "string" && EDGE_SOURCE.test(raw) ? raw : null;
+}
+
 /**
  * A model name as an edge may carry it, or null. Read raw, never trimmed: a value with a newline or a
  * control character is refused whole rather than cleaned, because the emitter (`cli/beacon.ts`) and
@@ -215,5 +234,10 @@ export function parseEdge(text: string): EdgeRecord | null {
   // The start edge's model: a malformed one drops the field, never the edge.
   const model = edgeModelOf(row.model);
   if (model !== null) record = { ...record, model };
+  // The start edge's source: a malformed one drops the field, never the edge.
+  const source = edgeSourceOf(row.source);
+  if (source !== null) record = { ...record, source };
+  // The agent session: a malformed one drops the field, never the edge.
+  if (typeof row.session === "string" && AGENT_SESSION_ID.test(row.session)) record = { ...record, session: row.session };
   return record;
 }

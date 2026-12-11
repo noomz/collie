@@ -6,8 +6,8 @@ import { server } from "@/test/setup";
 import { clearStatus, useStatus } from "@/lib/status";
 import { resetPollIntent, topologyBursting } from "@/lib/poll-intent";
 import { currentPins, pinMatcher, setPinned } from "@/lib/pins";
-import { __resetOperatorCommands } from "@/lib/operator-config";
-import type { AgentView, MuxConfig, ServerSummary } from "@/lib/types";
+import { __resetOperatorCommands, loadOperatorCommands } from "@/lib/operator-config";
+import type { AgentView, BridgeConfig, MuxConfig, ServerSummary } from "@/lib/types";
 import { CrewProvider } from "./crew-provider";
 import { PaneActionsSheet } from "./pane-actions-sheet";
 
@@ -246,7 +246,7 @@ describe("PaneActionsSheet — read-only", () => {
 // a half-known "did the close land?" on a real terminal is the worst outcome to hand somebody.
 describe("PaneActionsSheet — a pane on an unreachable machine", () => {
   const roster: ServerSummary[] = [
-    { id: "bluefin", name: "bluefin", isLead: true, reachable: true, protocol: "ok", lastSeenAt: 9_000 },
+    { id: "lodge", name: "lodge", isLead: true, reachable: true, protocol: "ok", lastSeenAt: 9_000 },
     { id: "workshop", name: "workshop", isLead: false, reachable: false, protocol: "ok", lastSeenAt: 1_000 },
   ];
   const crew = ({ children }: { children: React.ReactNode }) => (
@@ -265,7 +265,7 @@ describe("PaneActionsSheet — a pane on an unreachable machine", () => {
   });
 
   it("leaves a pane on a reachable member of the same crew exactly as it was", () => {
-    render(<PaneActionsSheet {...renderProps({ pane: { ...agent, host: "bluefin" } })} />, {
+    render(<PaneActionsSheet {...renderProps({ pane: { ...agent, host: "lodge" } })} />, {
       wrapper: crew,
     });
     expect(screen.getByRole("button", { name: /rename/i })).toBeInTheDocument();
@@ -381,7 +381,7 @@ describe("PaneActionsSheet — the read rows", () => {
 //     hand-authored produces that join).
 describe("PaneActionsSheet — title row names the machine", () => {
   const roster: ServerSummary[] = [
-    { id: "bluefin", name: "bluefin", isLead: true, reachable: true, protocol: "ok", lastSeenAt: 9_000 },
+    { id: "lodge", name: "lodge", isLead: true, reachable: true, protocol: "ok", lastSeenAt: 9_000 },
     { id: "workshop", name: "workshop", isLead: false, reachable: true, protocol: "ok", lastSeenAt: 9_000 },
   ];
   const crew = ({ children }: { children: React.ReactNode }) => (
@@ -501,7 +501,7 @@ describe("PaneActionsSheet — pin", () => {
   it("survives an unreachable machine: a pane on a quiet peer can still be pinned", async () => {
     const user = userEvent.setup();
     const roster: ServerSummary[] = [
-      { id: "bluefin", name: "bluefin", isLead: true, reachable: true, protocol: "ok", lastSeenAt: 9_000 },
+      { id: "lodge", name: "lodge", isLead: true, reachable: true, protocol: "ok", lastSeenAt: 9_000 },
       { id: "workshop", name: "workshop", isLead: false, reachable: false, protocol: "ok", lastSeenAt: 1_000 },
     ];
     const quiet = { ...agent, host: "workshop" };
@@ -696,16 +696,32 @@ describe("PaneActionsSheet — a saved copy", () => {
 describe("PaneActionsSheet — Messages (M62)", () => {
   it("shows no Messages row on a door that passes no callback", () => {
     renderSheet();
-    expect(screen.queryByRole("button", { name: "Messages" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "WalkyTalky" })).toBeNull();
   });
 
   it("closes the sheet first, then opens the Messages sheet, and stays a read row on a read-only device", async () => {
     const user = userEvent.setup();
     const onMessages = vi.fn();
     const props = renderSheet({ onMessages, readOnly: true });
-    await user.click(screen.getByRole("button", { name: "Messages" }));
+    await user.click(screen.getByRole("button", { name: "WalkyTalky" }));
     expect(onMessages).toHaveBeenCalledOnce();
     expect(vi.mocked(props.onClose).mock.invocationCallOrder[0]!).toBeLessThan(onMessages.mock.invocationCallOrder[0]!);
+  });
+});
+
+describe("PaneActionsSheet — a session with its walky talky off (M89 spec 04)", () => {
+  it("names the row `WalkyTalky off` and wears the struck radio while the session is off", () => {
+    renderSheet({ onMessages: vi.fn(), pane: { ...agent, walkyOff: true } });
+    const row = screen.getByRole("button", { name: "WalkyTalky off" });
+    expect(row.querySelector("svg.lucide-walky-talky-off")).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "WalkyTalky" })).toBeNull();
+  });
+
+  it("keeps the plain row and the plain radio for a session that is on", () => {
+    renderSheet({ onMessages: vi.fn() });
+    const row = screen.getByRole("button", { name: "WalkyTalky" });
+    expect(row.querySelector("svg.lucide-walky-talky")).not.toBeNull();
+    expect(row.querySelector("svg.lucide-walky-talky-off")).toBeNull();
   });
 });
 
@@ -725,5 +741,186 @@ describe("PaneActionsSheet — report a problem (ADR 0123)", () => {
   it("is absent when the caller passes no report (a crew member's pane)", () => {
     renderSheet({ onFind: vi.fn() });
     expect(screen.queryByRole("button", { name: "Report a problem" })).toBeNull();
+  });
+});
+
+describe("PaneActionsSheet — manual mark seen / unseen", () => {
+  // The row is offered only where the machine says it has the route (`paneSeen` of /api/config, ADR 0201).
+  const configWith = (paneSeen: number | undefined) => {
+    const config: BridgeConfig = { push: false, vapidPublicKey: "" };
+    if (paneSeen !== undefined) config.paneSeen = paneSeen;
+    server.use(http.get("/api/config", () => HttpResponse.json(config)));
+  };
+  beforeEach(async () => {
+    __resetOperatorCommands();
+    configWith(1);
+    await loadOperatorCommands();
+  });
+  afterEach(() => __resetOperatorCommands());
+
+  it("marks a settled seen pane unseen above Close, uses decorative UnseenMark, closes the sheet, stamps topology, and calls onSeenChange", async () => {
+    const user = userEvent.setup();
+    const onSeenChange = vi.fn();
+    const status = renderHook(() => useStatus());
+    const bodies: unknown[] = [];
+    server.use(
+      http.post(/\/api\/pane\/[^/]+\/seen$/, async ({ request }) => {
+        bodies.push(await request.json());
+        return HttpResponse.json({ ok: true, seen: false, changed: true });
+      }),
+    );
+
+    const seenPane: AgentView = { ...agent, status: "idle", lastActiveAt: 100, lastSeenAt: 200 };
+    const props = renderSheet({ pane: seenPane, onSeenChange });
+    expect(screen.queryByRole("button", { name: "Mark as seen" })).toBeNull();
+
+    const closeBtn = screen.getByRole("button", { name: "Close pane" });
+    const markBtn = screen.getByRole("button", { name: "Mark as unseen" });
+    // Above Close, so the destructive row stays last.
+    expect(markBtn.compareDocumentPosition(closeBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(markBtn.querySelector("svg[role='img']")).toBeNull();
+    expect(markBtn.querySelector("span[aria-hidden='true'] svg")).not.toBeNull();
+
+    await user.click(markBtn);
+    await waitFor(() => expect(onSeenChange).toHaveBeenCalledOnce());
+    expect(bodies).toEqual([{ seen: false }]);
+    expect(props.onClose).toHaveBeenCalledOnce();
+    expect(topologyBursting()).toBe(true);
+    expect(status.result.current).toMatchObject({ text: "Marked as unseen", tone: "success" });
+  });
+
+  it("marks an unseen pane seen using the done icon and notifies onSeenChange", async () => {
+    const user = userEvent.setup();
+    const onSeenChange = vi.fn();
+    const status = renderHook(() => useStatus());
+    const bodies: unknown[] = [];
+    server.use(
+      http.post(/\/api\/pane\/[^/]+\/seen$/, async ({ request }) => {
+        bodies.push(await request.json());
+        return HttpResponse.json({ ok: true });
+      }),
+    );
+
+    const unseenPane: AgentView = { ...agent, status: "done", lastActiveAt: 500, lastSeenAt: 100 };
+    renderSheet({ pane: unseenPane, onSeenChange });
+    expect(screen.queryByRole("button", { name: "Mark as unseen" })).toBeNull();
+
+    const markBtn = screen.getByRole("button", { name: "Mark as seen" });
+    expect(markBtn.querySelector("svg.lucide-check")).not.toBeNull();
+    await user.click(markBtn);
+    await waitFor(() => expect(onSeenChange).toHaveBeenCalledOnce());
+    expect(bodies).toEqual([{ seen: true }]);
+    expect(status.result.current).toMatchObject({ text: "Marked as seen", tone: "success" });
+  });
+
+  it("reports direction-specific failure toasts when the endpoint refuses without a detail message", async () => {
+    const user = userEvent.setup();
+    const status = renderHook(() => useStatus());
+    server.use(http.post(/\/api\/pane\/[^/]+\/seen$/, () => HttpResponse.json({ ok: false })));
+
+    const { rerender } = render(
+      <PaneActionsSheet {...renderProps({ pane: { ...agent, status: "idle", lastActiveAt: 100, lastSeenAt: 200 }, onSeenChange: vi.fn() })} />,
+    );
+    await user.click(screen.getByRole("button", { name: "Mark as unseen" }));
+    await waitFor(() => expect(status.result.current).toMatchObject({ text: "Couldn't mark as unseen", tone: "error" }));
+
+    rerender(
+      <PaneActionsSheet {...renderProps({ pane: { ...agent, status: "done", lastActiveAt: 200, lastSeenAt: 100 }, onSeenChange: vi.fn() })} />,
+    );
+    await user.click(screen.getByRole("button", { name: "Mark as seen" }));
+    await waitFor(() => expect(status.result.current).toMatchObject({ text: "Couldn't mark as seen", tone: "error" }));
+
+    server.use(
+      http.post(/\/api\/pane\/[^/]+\/seen$/, () => new HttpResponse("pane is not settled", { status: 409 })),
+    );
+    const onSeenChange = vi.fn();
+    rerender(
+      <PaneActionsSheet
+        {...renderProps({
+          pane: { ...agent, status: "done", lastActiveAt: 200, lastSeenAt: 100 },
+          onSeenChange,
+        })}
+      />,
+    );
+    resetPollIntent();
+    await user.click(screen.getByRole("button", { name: "Mark as seen" }));
+    await waitFor(() => expect(status.result.current).toMatchObject({ text: "pane is not settled", tone: "error" }));
+    expect(topologyBursting()).toBe(true);
+    expect(onSeenChange).toHaveBeenCalledOnce();
+  });
+
+  it("names a coded refusal in the person's words, from its code and not from its text", async () => {
+    const user = userEvent.setup();
+    const status = renderHook(() => useStatus());
+    server.use(
+      http.post(/\/api\/pane\/[^/]+\/seen$/, () =>
+        HttpResponse.json({ ok: false, code: "seen.not_settled", error: "the agent has not finished a turn yet" }, { status: 409 }),
+      ),
+    );
+    renderSheet({ pane: { ...agent, status: "done", lastActiveAt: 200, lastSeenAt: 100 }, onSeenChange: vi.fn() });
+    await user.click(screen.getByRole("button", { name: "Mark as seen" }));
+    await waitFor(() => expect(status.result.current).toMatchObject({ text: "That session has not finished a turn, so it cannot be marked.", tone: "error" }));
+  });
+
+  it("hides the stale seen action when the refreshed pane is no longer settled after a 409", async () => {
+    const user = userEvent.setup();
+    server.use(http.post(/\/api\/pane\/[^/]+\/seen$/, () => new HttpResponse("pane is not settled", { status: 409 })));
+
+    const pane: AgentView = { ...agent, status: "done", lastActiveAt: 200, lastSeenAt: 100 };
+    const onSeenChange = vi.fn();
+    const props = renderProps({ pane, onSeenChange, herd: [pane] });
+    const { rerender } = render(<PaneActionsSheet {...props} />);
+    await user.click(screen.getByRole("button", { name: "Mark as seen" }));
+    await waitFor(() => expect(onSeenChange).toHaveBeenCalledOnce());
+
+    rerender(<PaneActionsSheet {...props} herd={[{ ...pane, status: "working" }]} />);
+    expect(screen.queryByRole("button", { name: "Mark as seen" })).not.toBeInTheDocument();
+    expect(props.onClose).not.toHaveBeenCalled();
+  });
+
+  it("hides the row where the machine has no seen route (an older bridge), and on the pane you have open", async () => {
+    const settledSeen: AgentView = { ...agent, status: "idle", lastActiveAt: 100, lastSeenAt: 200 };
+    // The bridge says nothing: no `paneSeen`, no row. The callback does not matter: the table decides.
+    __resetOperatorCommands();
+    configWith(undefined);
+    await loadOperatorCommands();
+    const { unmount: unmountOld } = render(<PaneActionsSheet {...renderProps({ pane: settledSeen, onSeenChange: vi.fn() })} />);
+    expect(screen.queryByRole("button", { name: /Mark as (un)?seen/ })).toBeNull();
+    unmountOld();
+
+    __resetOperatorCommands();
+    configWith(1);
+    await loadOperatorCommands();
+    // Offered with no callback at all: the row is drawn by the table, the callback only tells the list to read again.
+    const { unmount: unmountNoCb } = render(<PaneActionsSheet {...renderProps({ pane: settledSeen })} />);
+    expect(screen.getByRole("button", { name: "Mark as unseen" })).toBeInTheDocument();
+    unmountNoCb();
+    // The pane on screen, from its header menu or its own pill: opening a pane marks it seen.
+    const { unmount: unmountOpen } = render(<PaneActionsSheet {...renderProps({ pane: settledSeen, row: "open-pane", paneOpen: true })} />);
+    expect(screen.queryByRole("button", { name: /Mark as (un)?seen/ })).toBeNull();
+    unmountOpen();
+  });
+
+  it("hides the row when lastActiveAt is absent/0, on shells, tricks, working/blocked, conversations, read-only, and saved copies", () => {
+    const settledSeen: AgentView = { ...agent, status: "idle", lastActiveAt: 100, lastSeenAt: 200 };
+
+    for (const candidate of [
+      { ...settledSeen, lastActiveAt: undefined },
+      { ...settledSeen, lastActiveAt: 0 },
+      { ...settledSeen, kind: "shell" as const, agent: "shell", status: "unknown" as const },
+      { ...settledSeen, kind: "trick" as const, agent: "trick", status: "idle" as const },
+      { ...settledSeen, status: "working" as const },
+      { ...settledSeen, status: "blocked" as const },
+    ]) {
+      const { unmount } = render(<PaneActionsSheet {...renderProps({ pane: candidate, onSeenChange: vi.fn() })} />);
+      expect(screen.queryByRole("button", { name: /Mark as (un)?seen/ })).toBeNull();
+      unmount();
+    }
+
+    for (const flags of [{ conversation: true }, { readOnly: true }, { savedCopy: true }]) {
+      const { unmount } = render(<PaneActionsSheet {...renderProps({ pane: settledSeen, onSeenChange: vi.fn(), ...flags })} />);
+      expect(screen.queryByRole("button", { name: /Mark as (un)?seen/ })).toBeNull();
+      unmount();
+    }
   });
 });

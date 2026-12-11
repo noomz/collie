@@ -6,6 +6,11 @@
 // become tabs, and each conversation becomes a pane. There is no pty and no terminal, so every verb
 // that needs a screen, a key press or a new shell answers the contract's `unsupported`.
 //
+// TWO ROADS WERE TURNED DOWN: faking a terminal (a pty and a text grammar for a program that already
+// holds its state as data, which ADR 0008 closed off for the same reason) and a new crew role (its own
+// protocol, its own merge and a version bump for every old lead). If the port ever cannot hold a pane
+// with no screen without a change to every other adapter, this decision is wrong and the work stops.
+//
 // WHAT IS HERE: the hello and ready and epoch rules (WIRE.md sections 2 and 8), the snapshot with
 // its ETag and 304 (section 7.1), the 250 ms floor between two snapshot reads, the mapping, and the
 // events reader that fills the bridge's pane log (`syncEvents()`, events.ts, bridge/durable/log.ts).
@@ -55,6 +60,7 @@ import {
   type MuxStarters,
   type MuxSpaceRequest,
   type MuxSubscription,
+  type MuxSplitRequest,
   type MuxTabRequest,
   type MuxWatchOptions,
 } from "../types.ts";
@@ -331,13 +337,14 @@ const NO_STRUCTURE = "A durable agent lays out its own workspaces, tabs and conv
  * are absent too. `idlePollMs` is the transport's slowest census: a change the program did not
  * announce is seen within it.
  *
- * `steerTurn`, `abortTurn`, `starters`, `renameTab` and `closePane` are the PROGRAM'S OWN `caps.steer`, `caps.abort`,
+ * `sendTurn`, `steerTurn`, `abortTurn`, `starters`, `renameTab` and `closePane` are the PROGRAM'S OWN `caps.send`, `caps.steer`, `caps.abort`,
  * `caps.starters`, `caps.rename` and `caps.close` from `hello` (WIRE.md section 4), so a program that declares a cap gets the control
  * on the phone and one that does not gets none. `caps` is null until the first good read; then all
  * four read absent, which is the fail-closed direction.
  */
 function durableCapabilities(idlePollMs: number, caps: DurableCaps | null): MuxCapabilityDeclaration {
   const supports: MuxCapability[] = ["agentDetection", "agentSessionRef"];
+  if (caps?.send === true) supports.push("sendTurn");
   if (caps?.steer === true) supports.push("steerTurn");
   if (caps?.abort === true) supports.push("abortTurn");
   if (caps?.starters === true) supports.push("starters");
@@ -1032,7 +1039,7 @@ export class DurableMux implements MuxAdapter {
       if (this.kept === null) return muxUnreachable("unreadable snapshot: 304 with nothing held");
       // The clock moved even when the program did not: an ask past its `expiresAt` leaves the open asks now.
       const fresh = withoutExpired(this.kept.snapshot, this.clock.now());
-      if (fresh !== this.kept.snapshot) this.kept = { ...this.kept, snapshot: fresh, mux: toMuxSnapshot(fresh) };
+      if (fresh !== this.kept.snapshot) this.kept = { ...this.kept, snapshot: fresh, mux: this.withLogRefs(toMuxSnapshot(fresh)) };
       return muxOk(this.kept.mux);
     }
     const refused = this.refusalFor(reply);
@@ -1227,6 +1234,11 @@ export class DurableMux implements MuxAdapter {
 
   async setFocus(_paneId: string): Promise<MuxAck> {
     return muxUnsupported("setFocus", "There is no terminal to show a conversation in.");
+  }
+
+  /** Declared absent (M110): a durable agent has no terminal and no tab to split */
+  splitPane(_request: MuxSplitRequest): Promise<MuxOutcome<MuxCreatedPane>> {
+    return Promise.resolve(muxUnsupported("splitPane", "a durable agent has no terminal and no tab to split"));
   }
 
   async createTab(_request: MuxTabRequest): Promise<MuxOutcome<MuxCreatedPane>> {

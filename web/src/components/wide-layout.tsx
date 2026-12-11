@@ -1,19 +1,22 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useRevalidator } from "react-router";
-import { ChevronDown, ChevronUp, Columns2, PanelLeftClose, PanelLeftOpen, Plus, Replace } from "lucide-react";
+import { Icon } from "@/components/icons/icon";
 
 import { ActionRow } from "@/components/action-sheet-rows";
 import { ThreadSidebar } from "@/components/agent-sidebar";
-import { SettingsGear, useHeaderDock } from "@/components/app-header";
+import { PaneActionsSheet } from "@/components/pane-actions-sheet";
+import { NAV_MARK_PX, SettingsGear, useHeaderDock } from "@/components/app-header";
+import { ActionsButton } from "@/components/actions-palette";
 import { useHostHealth } from "@/components/crew-provider";
 import { StatusDot } from "@/components/status-badge";
 import { TabStrip } from "@/components/tab-strip";
 import { ColumnControls, ColumnHeader, PaneColumnBody, columnFrame } from "@/components/strip-column";
-import { Button } from "@/components/ui/button";
+import { NAV_EDGE, RECESS_ACCENT } from "@/components/ui/nav-edge";
+import { Button, FOCUS_RING, HOVER_FILL } from "@/components/ui/button";
 import { PaneGlyph } from "@/components/ui/pane-glyph";
 import { BottomSheet } from "@/components/ui/sheet";
-import { Wordmark } from "@/components/wordmark";
+import { CollieWordmark } from "@/components/collie-wordmark";
 import { openForCount, useDashPrefs } from "@/hooks/use-dash-prefs";
 import { useElementWidth } from "@/hooks/use-element-width";
 import { useLocale } from "@/hooks/use-locale";
@@ -23,16 +26,23 @@ import { useNoPromptsGuard } from "@/hooks/use-no-prompts-guard";
 import type { FoldPosture } from "@/hooks/use-fold-posture";
 import { useRootOverscrollLock } from "@/hooks/use-root-overscroll-lock";
 import { useRowDrag, useVerticalSwipe, type DropTarget } from "@/hooks/use-row-drag";
+import { useOrder } from "@/hooks/use-order";
+import { sendMove } from "@/components/move-rows";
+import { canReorder, moveForDrop, snapSpaceGap } from "@/lib/order-move";
+import { useShortcutHandler } from "@/hooks/use-shortcut-handler";
 import { tabCreateKey, useSpaceActions } from "@/hooks/use-spaces";
 import { useStripSnap } from "@/hooks/use-strip-snap";
+import { useViewGlide } from "@/hooks/use-view-glide";
 import { queueBeltIntent, type BeltIntent } from "@/lib/belt-intent";
 import { writeRefusal } from "@/lib/host-health";
-import { hostKey, hostName, isMultiHost, paneRowKey } from "@/lib/hosts";
+import { landingAfterPaneClose, landingAfterTabClose, useCloseOrder } from "@/lib/close-neighbour";
+import { hostName, isMultiHost, paneRowKey } from "@/lib/hosts";
 import { t } from "@/lib/i18n";
 import { useLaunchers } from "@/lib/launchers";
-import { homePath, newPath, panePath } from "@/lib/nav";
+import { homePath, trickSessionPath, newPath, panePath } from "@/lib/nav";
 import { useTabLook } from "@/lib/tab-look";
-import type { WorkspaceGroup } from "@/lib/pane-groups";
+import { workspaceGroupKey, type WorkspaceGroup } from "@/lib/pane-groups";
+import { treeSpaceMoveRows } from "@/lib/pane-tree";
 import { paneName } from "@/lib/pane-name";
 import { isOpenBeside, queueOpenBeside, takeOpenBeside } from "@/lib/open-beside";
 import { usePairing } from "@/lib/pairing";
@@ -42,15 +52,20 @@ import { useRootData } from "@/lib/route-data";
 import { paneScopeKey, type Scope } from "@/lib/scope";
 import { shortenHome } from "@/lib/shorten-home";
 import { COLUMN_SNAP_CLASSES, STRIP_SNAP_CLASSES, leftmostWholeColumn, shouldFollowFocus } from "@/lib/strip-snap";
+import { pickTabPane } from "@/lib/tab-pane-memory";
 import { shownStatus } from "@/lib/triage";
-import { isReadOnly, statusLabel, type AgentView } from "@/lib/types";
+import { isReadOnly, statusLabel, type AgentView, type WorkspaceView } from "@/lib/types";
+import { shortcutTarget } from "@/lib/shortcuts/target";
 import { cn } from "@/lib/utils";
+import { takeSidebarReveal } from "@/lib/new-over";
+import { queueSpaceLanding } from "@/lib/space-landing";
 import {
   allowedPresets,
   arrive,
   columnKeyOf,
   cycleWidth,
   dropIndexAt,
+  followTarget,
   hasWidthChoice,
   insertAt,
   isWideMode,
@@ -63,16 +78,22 @@ import {
   RAIL_WIDTH,
   removeColumn,
   scopeOfPane,
-  scrollTargetFor,
   shownPreset,
   SIDEBAR_WIDTH,
   spaceKeyOf,
   spacesInOrder,
   spaceSwipe,
-  wholeColumnStart,
+  springEasing,
+  springRestMs,
+  stepWidth,
+  stripGeometry,
   type Places,
   type SpaceStrip,
 } from "@/lib/wide-layout";
+import { enterSidebarFocus, leaveSidebarFocus, moveSidebarFocus, openSidebarFocus, settleSidebarFocus } from "@/lib/shortcuts/sidebar-focus";
+import { useShortcutMode } from "@/lib/shortcuts/state";
+import { SpaceActionsSheet } from "@/components/space-actions-sheet";
+import { useMuxDeclared } from "@/lib/mux-capability";
 import { setSidebarOpen, setSpaceStrip, spaceStrip, useSidebarOpen, useSpaceStrips } from "@/lib/wide-layout-store";
 
 // THE PANE SCREEN ON A LARGE SCREEN (ADR 0120). From 600px wide, and only on `pane/:paneId`, the
@@ -92,6 +113,14 @@ import { setSidebarOpen, setSpaceStrip, spaceStrip, useSidebarOpen, useSpaceStri
 /** A press that travels further than this is a scroll, not a tap. */
 const TAP_SLOP_PX = 10;
 
+/** The sidebar and the rail stand on the recess; see the aside below. */
+/**
+ * The house focus ring (FOCUS_RING) on the mark's button, which `CollieHome` portals into the sidebar's mark slot: the
+ * slot puts it on the button inside, so the header's own copy of the button keeps the browser's ring (DESIGN.md §14).
+ */
+const MARK_RING = "[&_button]:focus-visible:outline-2 [&_button]:focus-visible:outline-offset-2 [&_button]:focus-visible:outline-ring";
+const SIDEBAR_PLANE = cn(NAV_EDGE, RECESS_ACCENT, "bg-surface-recess [--card:var(--surface-recess)]");
+
 /** On a column: its scrollers pass a sideways overscroll up to the strip (important, to win over the
  *  transcript list's own `overscroll-contain`). Vertical overscroll is untouched. */
 const COLUMN_PASSES_X = "[&_*]:overscroll-x-auto!";
@@ -99,8 +128,11 @@ const COLUMN_PASSES_X = "[&_*]:overscroll-x-auto!";
 /** The mark's drawing in the rail's top row; its 44px tap box is the header's. */
 const RAIL_MARK_PX = 26;
 
-/** The mark's drawing in the open sidebar's top row, a step above the rail's; the row stays 48px (h-12). */
-const SIDEBAR_MARK_PX = 36;
+/** The mark's drawing in the open sidebar's top row, a step above the rail's; the row stays 48px (h-12)
+ *  and the mark's tap box 44px (size-11). 32 leaves 8px above and below it in the row, the head's step
+ *  (2026-11-21; it was 40, then 36). To change it, change this line and the row's left padding in
+ *  `SidebarTop` with it, so the drawing still starts 16px in: (44 - size) / 2 + padding = 16. */
+const SIDEBAR_MARK_PX = NAV_MARK_PX;
 
 interface WideLayoutProps {
   widthClass: "medium" | "expanded";
@@ -125,6 +157,11 @@ function isTypingInLayout(strip: HTMLElement): boolean {
   return active instanceof HTMLTextAreaElement || active instanceof HTMLInputElement || active.isContentEditable;
 }
 
+/** A sidebar row drawn under its parent (ui/tree-row.tsx `data-nested`): it moves with its parent (ADR 0204). */
+function isNestedRow(el: Element): boolean {
+  return el.closest("[data-slot=tree-row][data-nested]") !== null;
+}
+
 export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "flat" }: WideLayoutProps) {
   useLocale();
   const tabLook = useTabLook();
@@ -133,6 +170,19 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
   const open = useSidebarOpen();
   const stored = useSpaceStrips();
   const reduced = useMediaQuery("(prefers-reduced-motion: reduce)");
+  // ARRIVED FROM THE SPACE ADDRESS (routes/space.tsx): the sidebar brings the landed row near its top once, with
+  // its Space's heading above it. Any other arrival moves nothing in the sidebar.
+  useEffect(() => {
+    if (!takeSidebarReveal(paneId)) return;
+    const frame = requestAnimationFrame(() => {
+      const row = document.querySelector<HTMLElement>('[data-slot="wide-layout"] aside [aria-current="page"]');
+      let scroller = row?.parentElement ?? null;
+      while (scroller !== null && !/(auto|scroll)/u.test(getComputedStyle(scroller).overflowY)) scroller = scroller.parentElement;
+      if (row === null || scroller === null) return;
+      scroller.scrollTop += row.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 48;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [paneId]);
 
   const places = useMemo<Places>(() => ({ scope, servers: root.servers, sessions: root.sessions }), [scope, root.servers, root.sessions]);
   const herd = useMemo(() => [...root.agents, ...root.shellPanes], [root.agents, root.shellPanes]);
@@ -193,14 +243,17 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
   const allowed = allowedPresets(stripWidth, MIN_PANE_WIDTH);
   const widthChoice = wide && hasWidthChoice(stripWidth, MIN_PANE_WIDTH);
 
-  const shown = strip.cols.filter((c) => c.key === strip.focus || byColumn.has(c.key));
+  const shownOf = (s: SpaceStrip) => s.cols.filter((c) => c.key === s.focus || byColumn.has(c.key));
+  const fractionsOf = (s: SpaceStrip) => shownOf(s).map((c) => (wide ? PRESET_FRACTION[shownPreset(c.preset, allowed)] : 1));
+  const shown = shownOf(strip);
   const framed = shown.length > 1;
-  const fractions = shown.map((c) => (wide ? PRESET_FRACTION[shownPreset(c.preset, allowed)] : 1));
+  const fractions = fractionsOf(strip);
+  const signature = fractions.join(",");
   // THE ADD COLUMN ends every flat strip: a scroll or a swipe right always lands on it. It is at least
   // a pane wide, and as wide as the room the last column leaves, so the last column can still rest at
   // the left edge and one column at 1/2 has the rest of the strip as its add column. It is no column
   // of the strip: no focus, no frame, no count, never a landing for the focus that follows the view.
-  const addWidth = book ? 0 : Math.max(MIN_PANE_WIDTH, (1 - (fractions.at(-1) ?? 1)) * stripWidth);
+  const addWidth = book ? 0 : stripGeometry(fractions, stripWidth, wide).addWidth;
   const tail = stripWidth > 0 ? addWidth / stripWidth : 0;
   const focusAt = shown.findIndex((c) => c.key === strip.focus);
   // BOOK: exactly two columns, one per segment: the focused one and its right neighbour, or its left
@@ -228,9 +281,17 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
     const target = key === strip.focus && next.focus !== null ? byColumn.get(next.focus) : undefined;
     if (target !== undefined) goTo(target);
   };
-  const cycle = (key: string) => {
-    if (spaceKey !== null) setSpaceStrip(spaceKey, cycleWidth(strip, key, allowed));
+  // A width the person picks GLIDES on the view's spring (hooks/use-view-glide.ts); every other change of
+  // the bases, a window that crosses wide mode, a column that opens or closes, is drawn in one frame as
+  // before. The strip's own scroll to the focus moves on the same spring.
+  const { claim: claimGlide, run: runGlide, follow: followView, gliding } = useViewGlide(scroller);
+  const resize = (next: SpaceStrip) => {
+    if (spaceKey === null) return;
+    const drawn = fractionsOf(next).join(",");
+    if (drawn !== signature) claimGlide(drawn);
+    setSpaceStrip(spaceKey, next);
   };
+  const cycle = (key: string) => resize(cycleWidth(strip, key, allowed));
   const moveSpace = (by: -1 | 1) => {
     const target = spaces[spaceAt + by];
     const targetKey = spaceKeys[spaceAt + by];
@@ -263,29 +324,94 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
   // to land on goes up to Home.
   const revalidator = useRevalidator();
   const revalidate = () => void revalidator.revalidate();
+  // The tab strip as the last snapshot that still held this pane showed it (lib/close-neighbour.ts).
+  const closeOrderFor = useCloseOrder(agent, root);
   const closedTab = (tabId: string) => {
     if (agent === undefined || tabId !== agent.tabId) return revalidate();
     // Published before the move, as the pane view does: the tab you were in is gone either way.
     setStatus(t("space.tab.closed"), "info");
-    // The strip's own order and neighbours: the next tab first, the previous only past the end, then
-    // on in both directions, because a neighbour can be an empty tab with no pane to land on.
-    const mine = root.tabs.filter((tab) => tab.workspaceId === agent.workspaceId && hostKey(tab) === hostKey(agent));
-    const at = mine.findIndex((tab) => tab.tabId === tabId);
-    for (const tab of [...mine.slice(at + 1), ...mine.slice(0, Math.max(at, 0)).toReversed()]) {
-      const target = herd.find((p) => p.tabId === tab.tabId && p.workspaceId === agent.workspaceId && p.host === agent.host);
-      if (target !== undefined) return goTo(target);
-    }
+    // The strip's own order and neighbours (lib/close-neighbour.ts, the walk the pane view's tab close shares).
+    const target = landingAfterTabClose(agent, tabId, { tabs: root.tabs, agents: root.agents, shellPanes: root.shellPanes }, closeOrderFor(agent));
+    if (target !== undefined) return goTo(target);
+    nav.up(homePath({ host: scope.host, session: scope.session }));
+  };
+  // A pane closed from its sidebar row (ADR 0201). Another pane only revalidates. The route's own pane lands on
+  // the column still on screen, when there is one: that is where the person is looking. With no other column it
+  // lands where the pane view's own close lands (lib/close-neighbour.ts `landingAfterPaneClose`, the walk agent-chat.tsx
+  // `closeCurrentPane` takes), and only a space with nothing left to land on goes up to Home. The answer can arrive
+  // after the person has moved on, so it runs against the render that is current then, through this ref.
+  const closedRow = useRef<(closed: AgentView) => void>(() => undefined);
+  closedRow.current = (closed: AgentView) => {
+    const key = columnKeyOf(closed, places);
+    if (key !== routeKey) return revalidate();
+    const next = removeColumn(strip, key);
+    if (spaceKey !== null && next !== strip) setSpaceStrip(spaceKey, next);
+    const column = next !== strip && next.focus !== null ? byColumn.get(next.focus) : undefined;
+    if (column !== undefined) return goTo(column);
+    const target = agent === undefined ? undefined : landingAfterPaneClose(agent, { tabs: root.tabs, agents: root.agents, shellPanes: root.shellPanes }, closeOrderFor(agent));
+    if (target !== undefined) return goTo(target);
     nav.up(homePath({ host: scope.host, session: scope.session }));
   };
   const toTab = (tabId: string) => {
     if (agent === undefined || tabId === agent.tabId) return;
-    const target = herd.find((p) => p.tabId === tabId && p.host === agent.host);
+    const target = pickTabPane(
+      herd.filter((p) => p.tabId === tabId && p.host === agent.host),
+      { host: agent.host, session: agent.session, tabId },
+    );
     if (target !== undefined) goTo(target);
   };
   const onIntent = (pane: AgentView, intent: BeltIntent) => {
     queueBeltIntent(columnKeyOf(pane, places), intent);
     goTo(pane);
   };
+
+  // ── The keyboard (M108): each shortcut calls the act a control on this screen already makes ─────
+  // A shortcut is a second path to a visible control, so each is offered only where its control is: the
+  // sidebar's toggle hides in the fold, the width button where there is a width to choose, the chevrons
+  // at the ends of the spaces, and "remove from view" while more than one column stands.
+  const stepFocus = (by: -1 | 1, wraps: boolean) => {
+    if (focusAt < 0) return;
+    const to = wraps ? (focusAt + by + shown.length) % shown.length : focusAt + by;
+    const key = shown[to]?.key;
+    const pane = key === undefined ? undefined : byColumn.get(key);
+    if (pane !== undefined && to !== focusAt) goTo(pane);
+  };
+  const stepWidthOf = (by: -1 | 1) => {
+    if (strip.focus !== null) resize(stepWidth(strip, strip.focus, allowed, by));
+  };
+  const focusedKey = strip.focus;
+  useShortcutHandler("toggle_sidebar", book ? undefined : () => setSidebarOpen(!open));
+  // On the strip the sidebar IS the switcher (the pane view draws none), so opening it is "go to".
+  useShortcutHandler("switch_pane", book ? undefined : () => setSidebarOpen(true));
+  useShortcutHandler("focus_pane_left", () => stepFocus(-1, false));
+  useShortcutHandler("focus_pane_right", () => stepFocus(1, false));
+  useShortcutHandler("cycle_pane_next", framed ? () => stepFocus(1, true) : undefined);
+  useShortcutHandler("cycle_pane_previous", framed ? () => stepFocus(-1, true) : undefined);
+  useShortcutHandler("previous_space", spaceAt > 0 ? () => moveSpace(-1) : undefined);
+  useShortcutHandler("next_space", spaceAt >= 0 && spaceAt < spaces.length - 1 ? () => moveSpace(1) : undefined);
+  useShortcutHandler("remove_from_view", framed && focusedKey !== null ? () => remove(focusedKey) : undefined);
+  useShortcutHandler("resize_narrower", widthChoice ? () => stepWidthOf(-1) : undefined);
+  useShortcutHandler("resize_wider", widthChoice ? () => stepWidthOf(1) : undefined);
+  // NAVIGATE MODE walks the sidebar's rows with a focus ring and changes nothing on screen until Enter opens
+  // the focused row (lib/shortcuts/sidebar-focus.ts). Offered where the sidebar's rows are drawn: not in
+  // the fold's two-column book, where the sidebar is a rail with no toggle.
+  const canMoveInSidebar = !book || sidebarShown;
+  useShortcutHandler("navigate_down", canMoveInSidebar ? () => moveSidebarFocus(1) : undefined);
+  useShortcutHandler("navigate_up", canMoveInSidebar ? () => moveSidebarFocus(-1) : undefined);
+  useShortcutHandler("navigate_open", canMoveInSidebar ? openSidebarFocus : undefined);
+  // The mode's own enter and leave. `prefix` over the mode is neither: the ring stays. A leave by Enter
+  // has already run `openSidebarFocus` by the time this effect sees the mode, and the leave repeats safely.
+  const shortcutMode = useShortcutMode();
+  useLayoutEffect(() => {
+    if (shortcutMode === "navigate") enterSidebarFocus();
+    if (shortcutMode === "normal" || shortcutMode === "resize") leaveSidebarFocus();
+  }, [shortcutMode]);
+  // The sidebar draws its rows after it opens from a rail, and again when its list changes: place a waiting
+  // ring and keep the paint on the rows that stand now.
+  useLayoutEffect(() => {
+    settleSidebarFocus();
+  });
+  useEffect(() => leaveSidebarFocus, []);
 
   // ── Row gestures: the menu, the drag ────────────────────────────────────────────────────────
   const [menuRow, setMenuRow] = useState<string | null>(null);
@@ -314,10 +440,40 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
     if (x >= r.left && x < r.left + 56) node.scrollLeft -= 14;
     else if (x <= r.right && x > r.right - 56) node.scrollLeft += 14;
   }, []);
+  // A DROP IN THE LIST MOVES THE ROW (ADR 0202): a drag released in the sidebar's list, not in the strip of columns,
+  // puts the pane at that place across its whole space, in the list's place order, where the pane's machine
+  // takes `POST /api/order` and this device may write. The rows of other spaces do not count.
+  const sidebarList = useRef<HTMLDivElement>(null);
+  const dashPrefs = useDashPrefs();
+  const orderRoute = useOrder(undefined);
+  const canMoveRows = canReorder({ route: orderRoute, writable: !readOnly && !root.error, placeOrder: dashPrefs.prefs.paneOrder === "place" });
+  const moveInList = (rowKey: string, x: number, y: number) => {
+    const list = sidebarList.current;
+    const pane = byRow.get(rowKey);
+    if (!canMoveRows || list === null || pane === undefined) return;
+    const box = list.getBoundingClientRect();
+    if (x < box.left || x > box.right || y < box.top || y > box.bottom) return;
+    const sameSpace = (p: AgentView) => p.workspaceId === pane.workspaceId && (p.host ?? "") === (pane.host ?? "") && (p.session ?? "") === (pane.session ?? "");
+    // A child drawn under its parent moves with it (ADR 0204): it neither moves on its own nor counts as a gap,
+    // so a drop names a root, which the bridge's order and the drawing agree on.
+    const rows = [...list.querySelectorAll<HTMLElement>("[data-pane-key]")].flatMap((el) => {
+      const row = byRow.get(el.dataset.paneKey ?? "");
+      return row !== undefined && sameSpace(row) && !isNestedRow(el) ? [{ el, id: row.paneId, tabId: row.tabId }] : [];
+    });
+    const spaceRows = rows.map((r) => ({ id: r.id, tabId: r.tabId }));
+    const rects = rows.map((r) => {
+      const rect = r.el.getBoundingClientRect();
+      return { start: rect.top, size: rect.height };
+    });
+    const gap = snapSpaceGap(spaceRows, rects, pane.paneId, y);
+    const move = moveForDrop(spaceRows, pane.paneId, gap);
+    if (move !== undefined) void sendMove(move, scopeOfPane(pane, places), revalidate);
+  };
   const { drag, hostProps } = useRowDrag({
     onMenu: setMenuRow,
     locate,
     edgeScroll,
+    onRelease: moveInList,
     onDrop: (rowKey, index) => {
       const pane = byRow.get(rowKey);
       if (pane === undefined) return;
@@ -347,23 +503,22 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
     restTimer.current = setTimeout(() => setMoving(false), 900);
   }, [measure]);
   useEffect(() => () => clearTimeout(restTimer.current), []);
-  const signature = fractions.join(",");
   useLayoutEffect(() => {
     const node = scroller.current;
-    if (node === null || book) return;
+    if (node === null) return;
+    // The signature is the fractions joined, and a number's text reads back to the same number.
+    const drawn = signature === "" ? [] : signature.split(",").map(Number);
+    const input = { signature, fractions: drawn, addWidth: stripGeometry(drawn, stripWidth, wide).addWidth, stripWidth, wide, focusAt };
+    // A width the person picked: the glide moves the columns and the scroll to the same end as below.
+    if (runGlide(input, { reduced, book, onEnd: measure })) return;
+    if (book) return;
     const cols = [...node.querySelectorAll<HTMLElement>("[data-col-index]")];
     const lefts = cols.map((c) => c.offsetLeft);
     const widths = cols.map((c) => c.offsetWidth);
-    let to = scrollTargetFor(focusAt, lefts, widths, node.scrollLeft, node.clientWidth, node.scrollWidth);
-    if (to === null) {
-      const whole = wholeColumnStart(lefts, node.scrollLeft);
-      const f = cols[focusAt];
-      const keepsFocus = whole === null || f === undefined || (f.offsetLeft >= whole - 0.5 && f.offsetLeft + f.offsetWidth <= whole + node.clientWidth + 0.5);
-      to = keepsFocus ? whole : (f?.offsetLeft ?? null);
-    }
-    if (to !== null) node.scrollTo?.({ left: to, behavior: reduced ? "auto" : "smooth" });
+    const to = followTarget(focusAt, lefts, widths, node.scrollLeft, node.clientWidth, node.scrollWidth);
+    if (to !== null) followView(to, { reduced, onEnd: measure });
     measure();
-  }, [focusAt, signature, stripWidth, reduced, measure, book]);
+  }, [focusAt, signature, stripWidth, wide, reduced, measure, book, runGlide, followView]);
 
   // ── Wheel and trackpad settle on a column start; the focus follows the view, as in niri ─────
   // Touch is the browser's own momentum and mandatory snap. After a wheel gesture settles, a focused
@@ -414,6 +569,33 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
   });
   const machine = isMultiHost(root.servers) && agent ? hostName(root.servers, agent.host) : undefined;
 
+  // ── Rename space, from the Actions palette (ADR 0165) ──────────────────────────────────────
+  // The space in view, renamed with the phone space strip's own sheet, on its rename view. Offered where the
+  // multiplexer declares `renameSpace` (a durable program that takes renames) and the device may write. On a
+  // large screen `/space/:id` opens this view (routes/space.tsx), so this is where the space strip's command lives.
+  const [renamingSpace, setRenamingSpace] = useState<WorkspaceView | null>(null);
+  const canRenameSpace = useMuxDeclared("renameSpace", scope);
+  const openWorkspace =
+    agent === undefined ? undefined : root.workspaces.find((w) => w.workspaceId === agent.workspaceId && (w.host ?? undefined) === (agent.host ?? undefined));
+  useShortcutHandler(
+    "rename_space",
+    canRenameSpace && openWorkspace !== undefined && !readOnly && !root.error ? () => setRenamingSpace(openWorkspace) : undefined,
+  );
+
+  // ── Open this space (open_space) ────────────────────────────────────────────────────────────
+  // On a large screen the space has no page of its own (ADR 0173): the Dashboard is its overview, a column for
+  // each space. So the move is up to the Dashboard (`upTo`, as `open_dashboard`), and the Dashboard lands on
+  // this space's column (lib/space-landing.ts). Offered where the space is known and the screen is the large
+  // one; the medium tier keeps the page, and agent-chat.tsx answers there. The space's name in the bar is its door.
+  const openSpaceDoor =
+    widthClass === "expanded" && agent !== undefined && space !== undefined
+      ? () => {
+          queueSpaceLanding(workspaceGroupKey(agent));
+          nav.upTo(homePath({ host: scope.host, session: scope.session }));
+        }
+      : undefined;
+  useShortcutHandler("open_space", openSpaceDoor);
+
   // ── The add column's sheet: the space's other panes, to move here, and a new agent ──────────
   const [adding, setAdding] = useState(false);
   const inView = new Set(shown.map((c) => c.key));
@@ -433,11 +615,23 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
         data-segment={book ? "left" : undefined}
         aria-label={t("wide.sidebar.label")}
         // Folded with one column, the sidebar fills the left segment; with two, it is the rail.
-        className={cn("flex shrink-0 flex-col border-r border-rule bg-card", book && sidebarShown && "fold-left-full")}
+        // `pt-[env(safe-area-inset-top)]`: the sidebar and the tab row beside it are the layout's top
+        // edge, so the two of them clear the status bar; the header docked lower down does not
+        // (app-header.tsx). The recess paints under the bar, so the strip it reserves is the panel's own.
+        // THE RECESS (DESIGN.md §4, "The large screen's three planes"): the navigation stands one step
+        // below the page, and the step is the cut, so its right edge is only the faint `NAV_EDGE`. The list inside is the
+        // phone's switcher too, which stands on a card; here `--card` and `--accent` are re-pointed, so its
+        // grounds and the status marks backed with them take the recess, and the selected row the paper.
+        className={cn("flex shrink-0 flex-col border-r", SIDEBAR_PLANE, "pt-[env(safe-area-inset-top)]", book && sidebarShown && "fold-left-full")}
         style={book && sidebarShown ? undefined : { width: sidebarShown ? SIDEBAR_WIDTH[widthClass] : RAIL_WIDTH }}
       >
         <SidebarTop open={sidebarShown} setMark={setMark} toggle={!book} />
-        <div {...hostProps} className="min-h-0 flex-1 overflow-y-auto [-webkit-touch-callout:none]">
+        {/* `relative`: the list's scroller is the containing block of everything absolute in it. A
+            row's `sr-only` word is `position: absolute`, and with no positioned box above it its
+            containing block was the page: a word far down a long list escaped this scroller and the
+            app's root and made the document taller than the screen, so a drag on the header scrolled
+            the whole app up under the status bar (1.27.1). */}
+        <div ref={sidebarList} {...hostProps} data-slot="sidebar-list" className="relative min-h-0 flex-1 select-none overflow-y-auto [-webkit-touch-callout:none]">
           {sidebarShown ? (
             <SidebarList agent={agent} paneId={paneId} scope={scope} onSelect={goTo} />
           ) : (
@@ -446,18 +640,24 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
         </div>
         {/* NEW SPACE and SETTINGS, pinned under the list so both are one tap away, however long the
             list. The pane header has no gear; this is the large screen's way to Settings. */}
+        {/* The foot clears the gesture bar the way the composer beside it does (composer.tsx's
+            bottom pad), so the two columns end on one line and NEW SPACE never sits under the bar.
+            With no bottom inset it is the 4px it always was. */}
         <div
           data-slot="sidebar-foot"
-          className={cn("flex shrink-0 items-center border-t border-rule", sidebarShown ? "gap-1 px-2 py-1" : "flex-col py-1")}
+          className={cn(
+            "flex shrink-0 items-center border-t border-rule pt-1 pb-[calc(0.25rem+env(safe-area-inset-bottom))]",
+            sidebarShown ? "gap-1 px-2" : "flex-col",
+          )}
         >
           {sidebarShown ? (
-            <Button variant="ghost" data-slot="new-space" className="h-11 min-w-0 flex-1 justify-start gap-2.5 px-2 text-sm font-medium" onClick={toNew}>
-              <Plus className="size-5" aria-hidden />
+            <Button variant="ghost" data-slot="new-space" {...shortcutTarget("new_space")} className="h-11 min-w-0 flex-1 justify-start gap-2.5 px-2 text-sm font-medium" onClick={toNew}>
+              <Icon name="new-space" className="size-5" aria-hidden />
               <span className="truncate">{t("wide.newSpace")}</span>
             </Button>
           ) : (
-            <Button variant="ghost" size="lg" data-slot="new-space" className="size-11 px-0" aria-label={t("wide.newSpace")} onClick={toNew}>
-              <Plus className="size-5" aria-hidden />
+            <Button variant="ghost" size="lg" data-slot="new-space" {...shortcutTarget("new_space")} className="size-11 px-0" aria-label={t("wide.newSpace")} onClick={toNew}>
+              <Icon name="new-space" className="size-5" aria-hidden />
             </Button>
           )}
           <SettingsGear scope={scope} />
@@ -471,16 +671,23 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
         <div
           data-slot="space-header"
           {...swipe}
-          className={cn("flex h-12 shrink-0 touch-none items-center gap-1 border-b border-rule bg-band-ground", bookPair ? "pr-1" : "pl-4 pr-1")}
+          // The row keeps its 48px and the status bar's inset goes on top of it, in the row's own
+          // ground, beside the sidebar's (the aside above says why). With no inset it is 48px as before.
+          className={cn(
+            // THE BAR STANDS ON A FIRM EDGE (strip-head round, 2026-11-21): `--edge-firm`, 3:1 or more against the
+            // recess above it and the page band below it in every bundled theme. The faint `NAV_EDGE` it had
+            // measured 1.0:1 where a theme's recess clamps to its page (Nightwatch, Harbour), and the open tab
+            // stands on this line in both looks (tab-strip.tsx). It meets the sidebar's own rule at 48px.
+            "flex h-[calc(3rem+env(safe-area-inset-top))] shrink-0 touch-none items-center gap-1 border-b border-edge-firm bg-surface-recess pt-[env(safe-area-inset-top)] [--band-ground:var(--surface-recess)] [--chrome:var(--surface-recess)]",
+            bookPair ? "pr-1" : "pl-4 pr-1",
+          )}
         >
           {/* Folded with two columns, the header is cut at the fold like the strip under it: the name
-              over the left column, the buttons over the right one, nothing on the hinge. */}
-          <div className={cn("flex min-w-0 items-center", bookPair ? "fold-left-col pl-4" : "flex-1")}>
-            {/* The bar's title: the space, in the face and weight of the pane names under it. */}
-            <div data-slot="space-title" className="min-w-0 max-w-[45%] shrink-0 truncate text-sm font-semibold">
-              {space?.label ?? ""}
-              {machine !== undefined && <span className="font-normal text-muted-foreground"> · {machine}</span>}
-            </div>
+              over the left column, the buttons over the right one, nothing on the hinge.
+              `self-stretch`: the block is the bar's whole height, so the tab row inside it can stand on the
+              bar's lower edge exactly (it sat a pixel above it while this block was only as tall as the row). */}
+          <div className={cn("flex min-w-0 items-center self-stretch", bookPair ? "fold-left-col pl-4" : "flex-1")}>
+            <SpaceTitle label={space?.label ?? ""} machine={machine} widthClass={widthClass} besideTabs={agent !== undefined} onOpen={openSpaceDoor} />
             {agent !== undefined ? (
               <TabStrip
                 workspaceId={agent.workspaceId}
@@ -500,36 +707,52 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
                 savedCopy={root.error}
                 onRenamed={revalidate}
                 onClosed={closedTab}
-                // Under the folder look the row sits on the bar's bottom edge, one pixel over the
-                // bar's own rule, so the open tab covers that rule and joins the page below the bar
-                // (tab-strip.tsx). Plain: centred in the bar, as it always was.
-                className={cn("min-w-0 flex-1 bg-transparent", tabLook === "folder" && "self-end -mb-px")}
+                bar
+                // The row stands on the bar's lower edge in both looks. Under the folder look it reaches over the
+                // edge, by the theme's border width (Nightwatch draws 2px), so the open tab covers it and opens into the page band under the bar; plain
+                // ends on the edge, so the open tab's mark of ink stands on it (tab-strip.tsx).
+                className={cn("min-w-0 flex-1 self-end bg-transparent", tabLook === "folder" && "mb-[calc(var(--surface-border-width)*-1)]")}
               />
             ) : (
               <span className="flex-1" />
             )}
-            {spaceAt >= 0 && (
-              <span data-slot="space-position" className="shrink-0 px-2 text-xs tabular-nums text-muted-foreground">
-                {t("wide.space.position", { index: spaceAt + 1, total: spaces.length })}
-              </span>
-            )}
           </div>
           {bookPair && <span aria-hidden className="fold-gutter shrink-0" />}
           {bookPair && <span aria-hidden className="flex-1" />}
-          <Button variant="ghost" size="lg" className="size-11 px-0" aria-label={t("wide.space.previous")} disabled={spaceAt <= 0} onClick={() => moveSpace(-1)}>
-            <ChevronUp className="size-5" />
+          {/* THE BAR'S THIRD GROUP: where you are among the spaces and the two ways through them, and the Actions
+              palette, behind one hairline (`--border`), the same one that sets a column's controls apart from
+              its name (strip-column.tsx). So the bar reads as three groups: the title, the tabs, the controls. */}
+          <div data-slot="space-controls" className="flex shrink-0 items-center gap-1 self-center border-l border-border pl-1">
+          {/* "space 1 of 2" only where the row has room for it. At the medium tier the chevrons beside
+              it still step through the spaces and the sidebar lists them all. */}
+          {spaceAt >= 0 && widthClass !== "medium" && (
+            <span data-slot="space-position" className="shrink-0 px-2 text-xs tabular-nums text-muted-foreground">
+              {t("wide.space.position", { index: spaceAt + 1, total: spaces.length })}
+            </span>
+          )}
+          {/* The Actions palette (ADR 0165), the header's door to it; the focused pane's belt pins the same button. */}
+          <ActionsButton />
+          <Button variant="ghost" size="lg" className="size-11 px-0" aria-label={t("wide.space.previous")} {...shortcutTarget("previous_space")} disabled={spaceAt <= 0} onClick={() => moveSpace(-1)}>
+            <Icon name="space-prev" className="size-5" />
           </Button>
           <Button
             variant="ghost"
             size="lg"
             className="size-11 px-0"
             aria-label={t("wide.space.next")}
+            {...shortcutTarget("next_space")}
             disabled={spaceAt < 0 || spaceAt >= spaces.length - 1}
             onClick={() => moveSpace(1)}
           >
-            <ChevronDown className="size-5" />
+            <Icon name="space-next" className="size-5" />
           </Button>
+          </div>
         </div>
+        {/* THE PAGE BAND: 6px of the page colour under the bar's edge, across the whole strip. The folder tab is
+            cut from it (tab-strip.tsx), so the open tab opens into the work area whichever column has the focus.
+            It is the bar's height, not the columns': a column header is 6px lower on the large screen in return
+            (app-header.tsx, strip-column.tsx), so the transcript keeps its top, its height and its first line. */}
+        <div aria-hidden data-slot="space-band" className="h-1.5 shrink-0 bg-background" />
 
         {/* The strip and its position line share a box, so the line can float over the strip's top edge
             instead of taking a row of its own under it. */}
@@ -537,9 +760,11 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
           <div
             ref={setScroller}
             data-slot="strip"
+            data-gliding={gliding || undefined}
             onScroll={onStripScroll}
             className={cn(
-              "relative flex min-h-0 flex-1 overflow-y-hidden",
+              // The strip's own ground, seen around the add column, is the recess too.
+              "relative flex min-h-0 flex-1 overflow-y-hidden bg-surface-recess",
               book ? "overflow-x-hidden" : "overflow-x-auto",
               book || drag !== null ? "snap-none overscroll-x-contain" : STRIP_SNAP_CLASSES,
             )}
@@ -563,7 +788,13 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
                   aria-label={pane ? paneName(pane) : undefined}
                   aria-current={isFocus && framed ? "true" : undefined}
                   className={cn(
-                    "flex h-full shrink-0 border-r border-rule",
+                    // `min-w-0`: a flex item's automatic minimum is its content's width, so a column
+                    // whose pane holds a wide line (a mirror row, a table, a status footer) grew past
+                    // its 100% basis and the strip scrolled sideways inside the content. Out of wide
+                    // mode the inline `minWidth` below is not set, so this is the column's floor.
+                    // The seam between two columns is a component edge (`--border`), not a region's rule:
+                    // a line stays quieter than the step between the planes it separates (§4).
+                    "flex h-full min-w-0 shrink-0 border-r border-border",
                     COLUMN_SNAP_CLASSES,
                     // A sideways wheel over a column must reach the strip. The transcript list is
                     // `overscroll-contain` on both axes for the phone, which stopped the chain inside
@@ -593,9 +824,10 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
                     goTo(pane);
                   }}
                 >
-                  {/* THE FRAME: reserved on every column, drawn on the focused one while the strip shows more
-                      than one, so a focus change recolours and moves nothing (DESIGN.md §2). */}
-                  <div data-slot="column-frame" className={cn("relative flex min-w-0 flex-1 flex-col overflow-hidden bg-background", columnFrame(isFocus, framed))}>
+                  {/* THE PLANE AND THE FRAME: the focused column is the paper inside the focus frame, also when
+                      it is the only one; the frame is reserved on every column, so a focus change recolours and
+                      moves nothing (DESIGN.md §2, §4). */}
+                  <div data-slot="column-frame" className={cn("relative flex min-w-0 flex-1 flex-col overflow-hidden", columnFrame(isFocus))}>
                     {isFocus ? (
                       <>
                         <div ref={setRow} data-slot="column-head" className="shrink-0" />
@@ -629,7 +861,7 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
                       and stays in the visible part, at either edge of the strip. */}
                   <Button variant="ghost" data-slot="add-button" className="sticky inset-x-3 h-auto flex-col gap-2 px-3 py-2 text-sm text-muted-foreground" onClick={() => setAdding(true)}>
                     <span aria-hidden className="grid size-11 place-items-center rounded-md border border-rule bg-card text-foreground">
-                      <Plus className="size-5" />
+                      <Icon name="add" className="size-5" />
                     </span>
                     {t("wide.add.label")}
                   </Button>
@@ -640,7 +872,7 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
               <span aria-hidden data-slot="drop-bar" className="pointer-events-none absolute inset-y-0 z-20 w-1 bg-primary" style={{ left: drag.drop.markerX - 2 }} />
             )}
           </div>
-          {!book && shown.length > 1 && <PositionStrip widths={fractions} focus={focusAt} view={view} tail={tail} moving={moving} />}
+          {!book && shown.length > 1 && <PositionStrip widths={fractions} focus={focusAt} view={view} tail={tail} moving={moving} glide={gliding} />}
         </div>
       </div>
 
@@ -681,7 +913,7 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
           ))}
           {agent !== undefined && space !== undefined && (
             <ActionRow
-              icon={<Plus className="size-5" />}
+              icon={<Icon name="new-agent" className="size-5" />}
               label={t("wide.add.newAgentHere")}
               onClick={() => {
                 setAdding(false);
@@ -690,7 +922,7 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
             />
           )}
           <ActionRow
-            icon={<Plus className="size-5" />}
+            icon={<Icon name="new-agent" className="size-5" />}
             label={t("wide.add.newAgent")}
             onClick={() => {
               setAdding(false);
@@ -700,26 +932,47 @@ export function WideLayout({ widthClass, paneId, scope, agent, focused, fold = "
         </div>
       </BottomSheet>
 
-      <BottomSheet open={menuPane !== undefined} onClose={() => setMenuRow(null)} title={menuPane ? paneName(menuPane) : undefined}>
-        <div className="flex flex-col py-1">
-          <ActionRow
-            icon={<Replace className="size-5" />}
-            label={t("wide.openHere")}
-            onClick={() => {
-              setMenuRow(null);
-              if (menuPane) write(menuPane, openHere);
-            }}
-          />
-          <ActionRow
-            icon={<Columns2 className="size-5" />}
-            label={t("wide.openBeside")}
-            onClick={() => {
-              setMenuRow(null);
-              if (menuPane) write(menuPane, openBeside);
-            }}
-          />
-        </div>
-      </BottomSheet>
+      {/* THE WHOLE PANE SHEET, as every other door to a pane opens it (the row menu table, lib/row-menu.ts): Open here and
+          Open beside lead, then the rows of the pane, and Close last with its two taps and its write gates. A hold,
+          a right click and the Menu key open it, on the host around the list (hooks/use-row-drag.ts). */}
+      <PaneActionsSheet
+        open={menuPane !== undefined}
+        onClose={() => setMenuRow(null)}
+        pane={menuPane ?? null}
+        scope={menuPane ? scopeOfPane(menuPane, places) : scope}
+        readOnly={readOnly}
+        savedCopy={root.error}
+        row="sidebar-pane"
+        paneOpen={menuPane !== undefined && shown.some((c) => c.key === columnKeyOf(menuPane, places))}
+        onOpenHere={() => {
+          if (menuPane) write(menuPane, openHere);
+        }}
+        onOpenBeside={() => {
+          if (menuPane) write(menuPane, openBeside);
+        }}
+        onRenamed={revalidate}
+        onClosed={() => {
+          if (menuPane) closedRow.current(menuPane);
+        }}
+        onSeenChange={revalidate}
+        herd={herd}
+        // Move up and down (ADR 0202): across the whole space, in the list's place order only. The sidebar and
+        // the Dashboard nest by space, so only the space's roots take part, and a nested child has none (ADR 0204).
+        {...(menuPane !== undefined && canMoveRows ? { move: { rows: treeSpaceMoveRows(herd, menuPane, workspaceGroupKey, root.tabs), axis: "y" as const } } : {})}
+        // Put under another session, or out of its parent (ADR 0205), in the list's place order only. The sidebar has no
+        // drop of its own for it: the two entries are how a person does it here.
+        {...(dashPrefs.prefs.paneOrder === "place" ? { parent: { tabs: root.tabs } } : {})}
+      />
+      <SpaceActionsSheet
+        open={renamingSpace !== null}
+        onClose={() => setRenamingSpace(null)}
+        space={renamingSpace}
+        scope={scope}
+        readOnly={readOnly}
+        savedCopy={root.error}
+        onRenamed={revalidate}
+        openInRename
+      />
     </div>
   );
 }
@@ -733,6 +986,7 @@ function SidebarTop({ open, setMark, toggle: hasToggle }: { open: boolean; setMa
       variant="ghost"
       size="lg"
       data-slot="sidebar-toggle"
+      {...shortcutTarget("toggle_sidebar")}
       className="size-11 shrink-0 px-0 text-muted-foreground"
       aria-label={t("wide.sidebar.label")}
       aria-expanded={open}
@@ -741,24 +995,25 @@ function SidebarTop({ open, setMark, toggle: hasToggle }: { open: boolean; setMa
       {/* 20px, like every icon button around it (the order glyphs, the space chevrons). A lucide stroke
           scales with its drawing, so at 24px this glyph drew a 2px line beside their 1.7px ones and
           read as another icon set. */}
-      {open ? <PanelLeftClose className="size-5 shrink-0" /> : <PanelLeftOpen className="size-5 shrink-0" />}
+      {open ? <Icon name="sidebar-hide" className="size-5 shrink-0" /> : <Icon name="sidebar-show" className="size-5 shrink-0" />}
     </Button>
   );
   if (!open) {
     return (
       <div className="flex shrink-0 flex-col items-center">
-        <div ref={setMark} data-slot="sidebar-mark" className="flex h-12 items-center justify-center" />
+        <div ref={setMark} data-slot="sidebar-mark" className={cn("flex h-12 items-center justify-center", MARK_RING)} />
         <div className="flex h-12 items-center justify-center border-b border-rule">{toggle}</div>
       </div>
     );
   }
   return (
-    // `pl-3`: the mark's box is 44px and its drawing SIDEBAR_MARK_PX (36), so the drawing starts
-    // 12 + 4 = 16px in, on the list's inset; `-ml-0.5` pulls the word to the drawing past the box's air.
+    // `pl-2.5`: the mark's box is 44px and its drawing SIDEBAR_MARK_PX (32), so the drawing starts
+    // 10 + 6 = 16px in, on the list's inset, the x of every text and icon below it. The word follows the
+    // box and the gap: 6px of air + 4px gap = 10px from the drawing.
     // `wordmark-lockup`: the row is the pointer target that lights the name's suffix (index.css).
-    <div className="wordmark-lockup flex h-12 shrink-0 items-center gap-1 border-b border-rule pl-3 pr-1">
-      <div ref={setMark} data-slot="sidebar-mark" className="flex size-11 shrink-0 items-center justify-center" />
-      {/* The product's name outside (components/wordmark.tsx): Collie in the text colour, PWA in the
+    <div data-slot="sidebar-top" className="wordmark-lockup flex h-12 shrink-0 items-center gap-1 border-b border-rule pl-2.5 pr-1">
+      <div ref={setMark} data-slot="sidebar-mark" className={cn("flex size-11 shrink-0 items-center justify-center", MARK_RING)} />
+      {/* The product's name outside (components/collie-wordmark.tsx, the brand's outlines): Collie in the text colour, PWA in the
           herd's three colours under a pointer. Not translated. */}
       {/* The word is part of the mark's button: a tap on it is the mark's tap (home, up a level,
           DESIGN.md §12). Hidden from the a11y tree and the tab order, so the row is ONE control. */}
@@ -768,9 +1023,9 @@ function SidebarTop({ open, setMark, toggle: hasToggle }: { open: boolean; setMa
         aria-hidden
         data-slot="sidebar-word"
         onClick={(e) => e.currentTarget.parentElement?.querySelector<HTMLButtonElement>('[data-slot="sidebar-mark"] button')?.click()}
-        className="-ml-0.5 flex h-11 min-w-0 flex-1 items-center truncate text-left text-lg font-semibold text-foreground"
+        className={cn("flex h-11 min-w-0 flex-1 items-center truncate text-left text-lg text-foreground", FOCUS_RING)}
       >
-        <Wordmark />
+        <CollieWordmark />
       </button>
       {toggle}
     </div>
@@ -780,6 +1035,7 @@ function SidebarTop({ open, setMark, toggle: hasToggle }: { open: boolean; setMa
 /** The real switcher list, with the switcher sheet's own wiring: pins, Shells, Launch. */
 function SidebarList({ agent, paneId, scope, onSelect }: { agent: AgentView | undefined; paneId: string; scope: Scope; onSelect: (pane: AgentView) => void }) {
   const root = useRootData();
+  const nav = useNav();
   const dash = useDashPrefs();
   const pins = usePins();
   const { launchers, home: launchersHome } = useLaunchers(scope);
@@ -790,6 +1046,7 @@ function SidebarList({ agent, paneId, scope, onSelect }: { agent: AgentView | un
   // A saved copy acts on nothing (M46 spec 11), so a launch from it is refused like every write.
   const canWrite = useCallback(() => !root.error, [root.error]);
   const { launch, launching } = useSpaceActions(canWrite);
+  const revalidator = useRevalidator();
   return (
     <>
       <ThreadSidebar
@@ -797,6 +1054,11 @@ function SidebarList({ agent, paneId, scope, onSelect }: { agent: AgentView | un
         shellPanes={root.shellPanes}
         currentPaneKey={agent ? paneRowKey(agent) : ""}
         onSelect={onSelect}
+        // A tap on a row's unseen mark marks it seen (components/seen-mark-target.tsx), on a device that may write.
+        {...(!readOnly && !root.error ? { onSeen: () => void revalidator.revalidate() } : {})}
+        // The Tricks Space's sessions (M94 slice 03), one level down from the pane.
+        trickSessions={root.trickSessions}
+        onSelectTrick={(pane) => nav.down(trickSessionPath(pane.paneId))}
         tabs={root.tabs}
         servers={root.servers}
         workspaces={root.workspaces}
@@ -826,7 +1088,9 @@ function SidebarList({ agent, paneId, scope, onSelect }: { agent: AgentView | un
         onLaunchOpenChange={dash.setLaunchOpen}
         order={dash.prefs.paneOrder}
         onOrderChange={dash.setPaneOrder}
-        className="px-2 py-2"
+        // No top pad: the head block (the filter and the summary row) sticks at the top of the scroller and
+        // draws its own 8px steps, its rule across the sidebar.
+        className="px-2 pt-0 pb-2"
         roomy
       />
       {sheet}
@@ -869,10 +1133,30 @@ function Rail({ spaces, hereKey, onSelect }: { spaces: readonly WorkspaceGroup[]
   );
 }
 
+/** The position strip's segments while a width glides: the view's spring from rest over a full-strip
+ *  change, as a CSS `linear()` easing sampled from it (lib/wide-layout.ts `springEasing`). */
+const POSITION_GLIDE_MS = springRestMs(1120);
+const POSITION_GLIDE = `width ${POSITION_GLIDE_MS}ms ${springEasing(POSITION_GLIDE_MS)}`;
+
 /** Where the strip is: one segment per column, the focused one solid, the visible window framed.
  *  It floats over the strip's top edge and takes no row of its own: shown while the strip moves, it
  *  fades out once the strip rests, the way an overlay scroll bar does. It never takes a pointer. */
-function PositionStrip({ widths, focus, view, tail, moving }: { widths: readonly number[]; focus: number; view: { start: number; size: number }; tail: number; moving: boolean }) {
+function PositionStrip({
+  widths,
+  focus,
+  view,
+  tail,
+  moving,
+  glide,
+}: {
+  widths: readonly number[];
+  focus: number;
+  view: { start: number; size: number };
+  tail: number;
+  moving: boolean;
+  /** A width change glides: the segments ease to their new shares on the glide's speed and curve. */
+  glide: boolean;
+}) {
   const total = widths.reduce((n, w) => n + w, 0) + tail || 1;
   return (
     <div
@@ -886,10 +1170,86 @@ function PositionStrip({ widths, focus, view, tail, moving }: { widths: readonly
     >
       <div className="relative flex min-w-0 flex-1 gap-px">
         {widths.map((w, i) => (
-          <span key={i} className={cn("h-full", i === focus ? "bg-foreground" : "bg-muted-foreground/40")} style={{ width: `${(w / total) * 100}%` }} />
+          <span
+            key={i}
+            className={cn("h-full", i === focus ? "bg-foreground" : "bg-muted-foreground/40", glide && "motion-reduce:transition-none!")}
+            style={{ width: `${(w / total) * 100}%`, transition: glide ? POSITION_GLIDE : undefined }}
+          />
         ))}
         <span className="pointer-events-none absolute inset-y-[-1px] border border-foreground" style={{ left: `${view.start * 100}%`, width: `${view.size * 100}%` }} />
       </div>
+    </div>
+  );
+}
+
+/**
+ * The bar's title: the space, in the face and weight of the pane names under it. At the medium tier it
+ * gives up more of the row to the tabs: there a long name and the position left the tab row under 90px
+ * on a 705px foldable, so the open tab was cut and its "+" fell off the end (1.27.1). Beside tabs it takes
+ * at most a third of the row.
+ *
+ * ONE LINE, AND THE TABS START AFTER IT. The tab row cancels its own 16px gutter so its first label sits
+ * on the route's edge, and the folder look's card then starts on the row's very first pixel: flush
+ * against the end of this title, where a long name and its machine read as running under the open tab
+ * (since 1.27.0, the folder look). `mr-3` keeps the scroller's own 12px between the two. Where room runs
+ * out the machine gives way first (`shrink-[999]`: it is gone before the name loses a letter), then the
+ * name ends in an ellipsis; `title` carries the whole line.
+ *
+ * THE DOOR TO THE SPACE (`open_space`). Given `onOpen`, the same line is a button that runs it. The line does
+ * not move: the button stands 10px wider each side than the text and takes the 10px back in negative margins, so
+ * the box the tabs measure from is the box they always had (the gap the `mr-3` leaves is wider than its fill). 10px
+ * is also what keeps the key cap, which is 20px and centred on the button's top right corner, off the last letter.
+ * Its look is the house hover fill and focus ring; the name and the machine keep their order and their rules.
+ */
+export function SpaceTitle({
+  label,
+  machine,
+  widthClass,
+  besideTabs,
+  onOpen,
+}: {
+  label: string;
+  machine: string | undefined;
+  widthClass: WideLayoutProps["widthClass"];
+  besideTabs: boolean;
+  onOpen?: (() => void) | undefined;
+}) {
+  const line = (
+    <>
+      <span data-slot="space-title-name" className="min-w-0 truncate">
+        {label}
+      </span>
+      {machine !== undefined && (
+        <span data-slot="space-title-machine" className="min-w-0 shrink-[999] truncate font-normal text-muted-foreground">
+          {"\u00a0· "}
+          {machine}
+        </span>
+      )}
+    </>
+  );
+  return (
+    <div
+      data-slot="space-title"
+      title={machine === undefined ? label : `${label} · ${machine}`}
+      className={cn(
+        "mr-3 flex min-w-0 shrink-0 items-center whitespace-nowrap text-sm font-semibold",
+        widthClass === "medium" ? "max-w-[30%]" : besideTabs ? "max-w-1/3" : "max-w-[45%]",
+      )}
+    >
+      {onOpen === undefined ? (
+        line
+      ) : (
+        <button
+          type="button"
+          data-slot="space-title-door"
+          onClick={onOpen}
+          aria-label={t("wide.space.openAria", { workspace: label })}
+          {...shortcutTarget("open_space")}
+          className={cn("-mx-2.5 flex h-8 min-w-0 items-center rounded-md px-2.5 text-left transition-colors", FOCUS_RING, HOVER_FILL)}
+        >
+          {line}
+        </button>
+      )}
     </div>
   );
 }

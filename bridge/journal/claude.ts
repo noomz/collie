@@ -27,7 +27,7 @@
 // Claude writes when a session is compacted.
 
 import { readdir, stat } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 import { observedClaim, type Sourced } from "../cache/claims.ts";
 import type { CacheProbe, ChoiceOnly } from "../cache/engine.ts";
@@ -36,29 +36,38 @@ import {
   createUnknownCounter,
   type KnownTypes,
   QUEUE_MAX,
+  QUEUE_MOVES_KEPT,
   NO_CHANGE,
   noteBlockTypes,
   parseWith,
   reduction,
   rememberPending,
   type PendingTool,
+  type QueueMark,
+  type QueueMove,
   type Reduction,
   type RowReducer,
 } from "./reduce.ts";
 import { asRecord, asText, probeTail, tokenCount } from "./cache-probe.ts";
+import { newestOf, stringField } from "./name-probe.ts";
+import type { NameReading } from "../session-title.ts";
 import { choicesBeforeFirstTurn, claudeResets, effortChosenAfter, lastTwoTurns, modelChoiceAfter } from "./claude-resets.ts";
 // The shared guard on what an image block may become. It lives in pi's adapter because it also
 // resolves pi's `blob:sha256:` refs against pi's own store, and `bridge/server.ts` reaches for it
 // from there for the same reason. The rule it enforces is not pi's, though: a journal is an AGENT's
 // output, so an `http://` value in a block never becomes a fetch the phone makes.
 import { resolveImage } from "./pi.ts";
+import { liftedSpelling } from "../../web/src/lib/harness/claude/paste.ts";
 import {
   containedRealpath,
   exists,
+  existingNewestFirst,
+  firstContained,
   head,
   loadTail,
   readSinceFile,
-  rootList,
+  rootReader,
+  type RootSource,
   statFile,
   tailBytes,
 } from "./files.ts";
@@ -90,8 +99,14 @@ export function isAgentId(value: string): boolean {
 
 /** Inner text of the first `<tag>…</tag>`, trimmed; null when the tag isn't present. */
 function inner(tag: string, text: string): string | null {
-  const m = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(text);
-  return m ? (m[1] ?? "").trim() : null;
+  // `indexOf`, not `<tag>([\s\S]*?)</tag>`: on an open tag repeated with no close that regex read the
+  // rest of the text again from each one (quadratic, 2 s at 256 KB). The first open tag pairs with
+  // the first close after it, as the regex did.
+  const open = `<${tag}>`;
+  const start = text.indexOf(open);
+  if (start === -1) return null;
+  const end = text.indexOf(`</${tag}>`, start + open.length);
+  return end === -1 ? null : text.slice(start + open.length, end).trim();
 }
 
 /** True when the content IS this envelope (rather than merely mentioning the tag in prose). */
@@ -111,8 +126,66 @@ function isEnvelope(tag: string, text: string): boolean {
  * the operator said, not an edge case. The tags are Claude Code's own and the operator never typed
  * them; drawn as text they open the turn with markup, and in the queue row they took a tenth of its
  * 200 characters.
+ *
+ * The grammar, as the regex `(^|\n)<pasted_content id="([0-9a-f]+)">\n?([\s\S]*?)\n?<\/pasted_content(?:\s+id="\2")?>`
+ * had it: an open tag at the start or after a line break, a hex id, one optional line break, the
+ * pasted text up to the FIRST close that fits (an unlabelled `</pasted_content>` or one with the same
+ * id), one optional line break before that close. It is walked by hand now, because the text is
+ * whatever a person pasted: on open tags repeated with no close, that regex read the rest of the
+ * prompt again from each one (quadratic, 2.6 s at 256 KB, the bridge stopped meanwhile).
  */
-const PASTED_CONTENT = /(^|\n)<pasted_content id="([0-9a-f]+)">\n?([\s\S]*?)\n?<\/pasted_content(?:\s+id="\2")?>/g;
+const PASTE_OPEN = '<pasted_content id="';
+const PASTE_CLOSE = "</pasted_content";
+const PASTE_ID = /[0-9a-f]+/y;
+const PASTE_CLOSE_ID = /\s+id="([0-9a-f]+)">/y;
+
+/** One close tag: where it starts, where it ends, and the id it names (null: unlabelled). */
+interface PasteClose {
+  at: number;
+  end: number;
+  id: string | null;
+}
+
+/** Every close tag in `text`, in order. A `</pasted_content` of neither shape closes nothing. */
+function pasteCloses(text: string): PasteClose[] {
+  const closes: PasteClose[] = [];
+  for (let at = text.indexOf(PASTE_CLOSE); at !== -1; at = text.indexOf(PASTE_CLOSE, at + PASTE_CLOSE.length)) {
+    const after = at + PASTE_CLOSE.length;
+    if (text[after] === ">") {
+      closes.push({ at, end: after + 1, id: null });
+      continue;
+    }
+    PASTE_CLOSE_ID.lastIndex = after;
+    const m = PASTE_CLOSE_ID.exec(text);
+    if (m) closes.push({ at, end: PASTE_CLOSE_ID.lastIndex, id: m[1] ?? "" });
+  }
+  return closes;
+}
+
+/**
+ * The first close at or after `from` that fits an open tag with `id`. Each list is read once from its
+ * front, so the calls must come with `from` never moving back, as the walk in `unwrapPastes` does.
+ */
+function pasteCloseFinder(closes: readonly PasteClose[]): (id: string, from: number) => PasteClose | undefined {
+  const lists = new Map<string | null, { closes: PasteClose[]; next: number }>();
+  for (const close of closes) {
+    const list = lists.get(close.id);
+    if (list) list.closes.push(close);
+    else lists.set(close.id, { closes: [close], next: 0 });
+  }
+  const firstIn = (key: string | null, from: number): PasteClose | undefined => {
+    const list = lists.get(key);
+    if (!list) return undefined;
+    while (list.next < list.closes.length && list.closes[list.next]!.at < from) list.next++;
+    return list.closes[list.next];
+  };
+  return (id, from) => {
+    const plain = firstIn(null, from);
+    const named = firstIn(id, from);
+    if (!plain || !named) return plain ?? named;
+    return plain.at < named.at ? plain : named;
+  };
+}
 
 /** The text with each recorded paste replaced by what was pasted, trimmed at both ends. A tag with no
  *  matching close (same id) is left as it is.
@@ -123,7 +196,29 @@ const PASTED_CONTENT = /(^|\n)<pasted_content id="([0-9a-f]+)">\n?([\s\S]*?)\n?<
  *  a receipt. Change the two together when Claude Code changes the wrapper. */
 export function unwrapPastes(text: string): string {
   if (!text.includes("<pasted_content ")) return text;
-  return text.replace(PASTED_CONTENT, "$1$3").trim();
+  const firstClose = pasteCloseFinder(pasteCloses(text));
+  let out = "";
+  let copied = 0;
+  for (let at = text.indexOf(PASTE_OPEN); at !== -1; ) {
+    PASTE_ID.lastIndex = at + PASTE_OPEN.length;
+    const id = at === 0 || text[at - 1] === "\n" ? PASTE_ID.exec(text)?.[0] : undefined;
+    const idEnd = at + PASTE_OPEN.length + (id?.length ?? 0);
+    if (id === undefined || !text.startsWith('">', idEnd)) {
+      at = text.indexOf(PASTE_OPEN, at + 1);
+      continue;
+    }
+    const body = text[idEnd + 2] === "\n" ? idEnd + 3 : idEnd + 2;
+    const close = firstClose(id, body);
+    if (close === undefined) {
+      at = text.indexOf(PASTE_OPEN, at + 1);
+      continue;
+    }
+    const bodyEnd = close.at > body && text[close.at - 1] === "\n" ? close.at - 1 : close.at;
+    out += text.slice(copied, at) + text.slice(body, bodyEnd);
+    copied = close.end;
+    at = text.indexOf(PASTE_OPEN, copied);
+  }
+  return (out + text.slice(copied)).trim();
 }
 
 /**
@@ -181,6 +276,17 @@ function localCommandContent(row: RawRow): string | null {
   if (row.subtype !== "local_command" || typeof row.content !== "string") return null;
   const text = stripAnsi(row.content);
   return isEnvelope("command-name", text) || isEnvelope("local-command-stdout", text) ? row.content : null;
+}
+
+/**
+ * The text of a recap row, `system` / `away_summary`: what Claude Code prints as `※ recap: …` when the person comes
+ * back to a session that sat idle (2.1.34x). Its own tail, "(turn off recaps in /config)", is a hint for the
+ * terminal and is cut. Null for any other row, and for an empty one.
+ */
+function awaySummary(row: RawRow): string | null {
+  if (row.subtype !== "away_summary" || typeof row.content !== "string") return null;
+  const text = stripAnsi(row.content).replace(/\s*\(turn off recaps in \/config\)\s*$/, "").trim();
+  return text === "" ? null : text;
 }
 
 /** Flatten a `tool_result.content`, which is either a plain string or a list of text blocks. */
@@ -370,10 +476,11 @@ function opensEnvelope(tag: string, text: string): boolean {
  * Counted over the 400 newest sessions on one host, 2026-10-01: of 5,738 `enqueue` rows,
  * `<task-notification>` is 4,906, `<cross-session-message …>` 513 and `<agent-message …>` about 16.
  * **286 are plain text** — the human's own. So 95 in 100 queued messages are Claude Code talking to
- * itself, and a queue drawn without this list is a screen of plumbing.
+ * itself, and a queue drawn without this list is a screen of plumbing. Code Mode's `<event …>`, a REPL
+ * result for the agent, joined the list on 2026-11-30: 193 of the 216 `enqueue` rows of one session.
  *
  * A DENY list rather than an allow list, deliberately. An allow list of "what a human types" has no
- * end. If Claude Code adds a seventh envelope, one plumbing line appears in the queue row, which is
+ * end. If Claude Code adds another envelope, one plumbing line appears in the queue row, which is
  * visible and fixable; an allow list would instead hide the operator's own message, which is not.
  */
 const QUEUE_ENVELOPES = [
@@ -384,6 +491,7 @@ const QUEUE_ENVELOPES = [
   "local-command-caveat",
   "local-command-stdout",
   "command-name",
+  "event",
 ] as const;
 
 /**
@@ -569,7 +677,10 @@ const MAX_QUEUED_CHARS = 200;
  * FOUR OPERATIONS, and the row shapes are measured over 19,000-odd `queue-operation` rows in the 570
  * newest sessions here (2026-10-08):
  *
- *   `enqueue`  `content` — the message. Every row carries one.
+ *   `enqueue`  `content` — the message. Every row carried one until 2026-11-14: a message queued
+ *              while a compaction runs is an `enqueue` with NO `content` (2.1.323, two of 209 rows in
+ *              one session). It takes its place like any other, with no words; {@link
+ *              QueueTracker.unnamed} counts it so the window can name it from Collie's receipt.
  *   `dequeue`  NO `content` at all. It says one came off, never which.
  *   `remove`   `content` and a `reason`: `absorbed_mid_turn`, `delivered_to_agent` or, once,
  *              `agent_stopped`. All mean it left the queue. 560 rows from older Claude Code carry
@@ -582,13 +693,20 @@ const MAX_QUEUED_CHARS = 200;
  * operator's own words held places, that dequeue would pop THEIR message off the list while Claude
  * Code still shows it waiting. Plumbing holds its place and is never drawn.
  *
+ * ONE DEQUEUE IS NOT THE FRONT. In Code Mode, Claude Code enqueues each REPL result as an `<event …>`
+ * and the Poll tool takes it the moment it is queued, wherever it stands, with the same contentless
+ * `dequeue` (measured 2026-11-30 on 2.1.332, 1,406 of them over 48 sessions). So a `dequeue` on the
+ * queue row right after an `<event>`'s `enqueue` takes that event, not the front: taking the front left the
+ * event drawn as the operator's words for good and cleared a message still waiting.
+ *
  * A PLACE THAT IS NEVER CLEARED IS THE WORST FAULT HERE, because it sits at the front and every later
  * `dequeue` pops it instead of the message that really left, so a delivered message reads "waiting"
  * for the rest of the session. So a place is cleared by whichever of these finds it first:
  *
  *  1. A `remove`, matched in three steps: the exact content; then the same {@link readQueueEntry} `id`,
  *     which survives Claude Code rewriting an envelope's attributes; then, for plumbing only, the
- *     OLDEST place of the same kind. The last step never takes the operator's words, and a `remove`
+ *     OLDEST place of the same kind. The operator's words that match nothing take the oldest place
+ *     with no words, when there is one (an `enqueue` with no content cannot be matched any other way). The last step never takes the operator's words, and a `remove`
  *     of the operator's words that matches nothing leaves the queue alone (the window opened after
  *     its enqueue, which is ordinary).
  *  2. THE DELIVERY ITSELF. Every message that leaves the queue shows up again as a row: a
@@ -600,9 +718,10 @@ const MAX_QUEUED_CHARS = 200;
  *
  * WHAT THIS GETS WRONG, AND IN WHICH DIRECTION. A window that opened between an enqueue and its
  * dequeue pops the wrong front, and the plumbing fallback can take a different notice than the one
- * named, so the answer can be short. It can never be long: every item on it came off an `enqueue` row
- * this reducer actually read and has not been seen delivered. See `RowReducer.queued` for why short
- * is the side to be wrong on.
+ * named, so the answer can be short. It is long only by one row: if that `dequeue` after an
+ * `<event>` took the operator's words instead (never seen), they stay until their own `user` turn
+ * clears them (step 2). Otherwise every item on it came off an `enqueue` row this reducer actually
+ * read and has not been seen delivered. See `RowReducer.queued` for why short is the side to be wrong on.
  */
 interface QueueTracker {
   /** Fold one `queue-operation` row in. Anything unrecognised leaves the queue alone. */
@@ -611,12 +730,43 @@ interface QueueTracker {
   readonly delivered: (content: string) => void;
   /** A SNAPSHOT, so a later `push` cannot change what a caller is holding. */
   readonly queued: () => readonly string[];
+  /** How many places came from an `enqueue` with no content: a message waits, its words are not in the log. */
+  readonly unnamed: () => number;
+  /** The queue for a take-back: the person's words whole, and the numbered moves (RowReducer.queueMark). */
+  readonly mark: () => QueueMark;
 }
 
 /** One place in the queue: a {@link QueueEntry} and the raw key an exact `remove` names it by. */
 interface QueueSlot extends QueueEntry {
   /** The raw `content`, bounded so a huge envelope costs little. */
   readonly raw: string;
+  /** The `enqueue` carried no content: a place with no words (a message queued during a compaction). */
+  readonly blind: boolean;
+  /** The person's words whole, for a take-back ({@link wholeQueued}); null for plumbing and for words it cannot give whole. */
+  readonly whole: string | null;
+}
+
+/**
+ * The longest text a take-back gives back. The box is emptied with the profile's clear key, at most
+ * twelve batches of 256 keys (bridge/surface/clear.ts), so a longer text could not be cleared whole.
+ */
+const TAKE_MAX_CHARS = 3000;
+
+/** A picture's marker, as Claude Code writes it into a queued message (`liftedSpelling`'s grammar). */
+const IMAGE_MARKER = /\[Image #\d+\]/u;
+
+/**
+ * A queued message's words whole, as the person would edit them, or null when the log cannot give them
+ * whole: plumbing, a place with no words, a recorded paste (the box holds a marker for it, not its text),
+ * a picture (its marker is no text the composer could send back), or a text past {@link TAKE_MAX_CHARS}.
+ */
+function wholeQueued(content: JsonValue | undefined): string | null {
+  if (typeof content !== "string") return null;
+  if (readQueueEntry(content).kind !== null) return null;
+  const text = stripAnsi(content).trim();
+  if (text === "" || text.length > TAKE_MAX_CHARS) return null;
+  if (text.includes(PASTE_OPEN) || IMAGE_MARKER.test(text)) return null;
+  return text;
 }
 
 /**
@@ -641,11 +791,26 @@ function slotKey(content: string): string {
   return `${content.length}:${content.slice(0, QUEUE_ID_CHARS)}`;
 }
 
+/** A queue move that took or added `slot`: the person's words moved when the slot was theirs (a place with no words is theirs too). */
+function slotMove(slot: QueueSlot | undefined): QueueMove["kind"] {
+  return slot === undefined || slot.kind !== null ? "plumbing" : "words";
+}
+
 function createQueueTracker(): QueueTracker {
   let queue: QueueSlot[] = [];
   // Messages that left through a queue row, with the operation count they left at (step 2 above).
   let departed: { id: string; at: number }[] = [];
   let clock = 0;
+  // The moves a take-back ties its proof to (RowReducer.queueMark): numbered, the newest kept.
+  let moves = 0;
+  let recent: QueueMove[] = [];
+  // The place the queue row just before added, when that row was an `enqueue`; null after any other one.
+  let justQueued: QueueSlot | null = null;
+  const moved = (kind: QueueMove["kind"], words: string | null = null): void => {
+    moves += 1;
+    recent.push({ n: moves, kind, words });
+    if (recent.length > QUEUE_MOVES_KEPT) recent = recent.slice(-QUEUE_MOVES_KEPT);
+  };
 
   const depart = (slot: QueueSlot | undefined): void => {
     if (slot === undefined) return;
@@ -669,23 +834,57 @@ function createQueueTracker(): QueueTracker {
   return {
     apply(row) {
       clock += 1;
+      const fresh = justQueued;
+      justQueued = null;
       departed = departed.filter((note) => clock - note.at <= DEPARTED_TTL);
       const op = row.operation;
       const content = row.content;
       if (op === "enqueue") {
         const text = typeof content === "string" ? content : "";
-        queue.push({ ...readQueueEntry(text), raw: slotKey(text) });
+        const slot: QueueSlot = { ...readQueueEntry(text), raw: slotKey(text), blind: typeof content !== "string", whole: wholeQueued(content) };
+        queue.push(slot);
+        justQueued = slot;
+        moved(slotMove(slot));
         if (queue.length > QUEUE_SLOTS_MAX) queue.shift();
       } else if (op === "dequeue") {
-        depart(queue.shift());
+        // Code Mode's Poll takes the `<event>` the row before queued, wherever it stands (header above).
+        const at = fresh?.kind === "event" ? queue.lastIndexOf(fresh) : -1;
+        const slot = at !== -1 ? queue.splice(at, 1)[0] : queue.shift();
+        moved(slotMove(slot));
+        depart(slot);
       } else if (op === "remove") {
-        // A `remove` with no content (older Claude Code) names nothing; its delivery row settles it.
-        if (typeof content !== "string") return;
+        // A `remove` with no content (older Claude Code) names nothing; its delivery row settles it. Whose
+        // message left is not known, so a take-back reads it as the person's.
+        if (typeof content !== "string") {
+          moved("words");
+          return;
+        }
         const at = removeAt(content);
-        if (at !== -1) depart(queue.splice(at, 1)[0]);
+        if (at !== -1) {
+          const slot = queue.splice(at, 1)[0];
+          moved(slotMove(slot));
+          depart(slot);
+          return;
+        }
+        // The operator's words that match no place: when a place with no words waits, it is that one
+        // (its enqueue named nothing to match), so it goes and never sits at the head for the next
+        // `dequeue` to take instead of the message really at the front. Plumbing never takes it.
+        if (readQueueEntry(content).kind !== null) {
+          moved("plumbing");
+          return;
+        }
+        moved("words");
+        const blind = queue.findIndex((slot) => slot.blind);
+        if (blind !== -1) depart(queue.splice(blind, 1)[0]);
       } else if (op === "popAll") {
+        // The row names what went back when it carries `content` (measured 2026-11-22: 14 of 22 rows did,
+        // each one the message that was waiting); the take-back compares it with the queue it read.
+        moved("back", typeof content === "string" ? stripAnsi(content).trim() : null);
         queue = [];
         departed = [];
+      } else {
+        // An operation this reducer does not know leaves the queue alone, and a take-back cannot tie its proof across it.
+        moved("words");
       }
     },
     delivered(content) {
@@ -699,9 +898,17 @@ function createQueueTracker(): QueueTracker {
         return;
       }
       const at = queue.findIndex((slot) => slot.id === id);
-      if (at !== -1) queue.splice(at, 1);
+      if (at === -1) return;
+      moved(slotMove(queue[at]));
+      queue.splice(at, 1);
     },
     queued: () => queue.flatMap((slot) => (slot.text === null ? [] : [slot.text])).slice(-QUEUE_MAX),
+    unnamed: () => queue.filter((slot) => slot.blind).length,
+    mark: () => {
+      const mine = queue.filter((slot) => slot.kind === null);
+      const texts = mine.every((slot) => slot.whole !== null) ? mine.map((slot) => slot.whole!) : null;
+      return { moves, texts, recent: [...recent] };
+    },
   };
 }
 
@@ -881,6 +1088,18 @@ export function createClaudeReducer(opts: { includeSidechains?: boolean } = {}):
     // rows and 319 stdout rows across the local logs on 2026-10-08). Same envelope, other carrier, and
     // never both for one run (the two `/model` pairs found were separate runs minutes apart), so it is
     // read through the `user` path below and cannot show twice.
+    //
+    // A second `system` row is speech too: `away_summary`, the recap Claude Code writes to the person when they come
+    // back to an idle session. It is the agent's text, so it is an `assistant` turn, and its part is marked `recap`
+    // so Chat can set it apart from a reply.
+    const recap = type === "system" ? awaySummary(row) : null;
+    if (recap !== null) {
+      if (row.isSidechain === true && !opts.includeSidechains) return NO_CHANGE;
+      const at = typeof row.timestamp === "string" ? row.timestamp : "";
+      const id = typeof row.uuid === "string" ? row.uuid : "";
+      entries.push({ uuid: id, ts: at, role: "assistant", parts: [{ kind: "text", text: recap, recap: true }] });
+      return reduction(entries, changed);
+    }
     const systemCommand = type === "system" ? localCommandContent(row) : null;
     if (type !== "user" && type !== "assistant" && systemCommand === null && absorbed === null) return NO_CHANGE;
     if (row.isSidechain === true && !opts.includeSidechains) return NO_CHANGE;
@@ -932,8 +1151,12 @@ export function createClaudeReducer(opts: { includeSidechains?: boolean } = {}):
             if (text.trim() !== "") parts.push({ kind: "text", ...clamp(text, MAX_TEXT_CHARS) });
           }
         } else if (b.type === "thinking" && typeof b.thinking === "string") {
-          if (b.thinking.trim() !== "")
-            parts.push({ kind: "thinking", ...clamp(stripAnsi(b.thinking), MAX_TEXT_CHARS) });
+          if (b.thinking.trim() !== "") {
+            const thinking = clamp(stripAnsi(b.thinking), MAX_TEXT_CHARS);
+            // A row with `thinkingDisplay: "updates"` holds a progress line Claude Code prints to the person
+            // as its own row (`● … · summary`), not reasoning (TranscriptPart § thinking).
+            parts.push(row.thinkingDisplay === "updates" ? { kind: "thinking", ...thinking, update: true } : { kind: "thinking", ...thinking });
+          }
         } else if (b.type === "image") {
           const image = imageBlock(b);
           if (image === null) continue;
@@ -1020,7 +1243,7 @@ export function createClaudeReducer(opts: { includeSidechains?: boolean } = {}):
     return reduction(entries, changed);
   }
 
-  return { push, unknowns: unknown.tally, queued: queue.queued };
+  return { push, unknowns: unknown.tally, queued: queue.queued, unnamedQueued: queue.unnamed, queueMark: queue.mark };
 }
 
 /**
@@ -1095,6 +1318,29 @@ export function handedOverTo(lines: readonly string[]): string | null {
   return null;
 }
 
+/** Bounds on the shared per-directory sibling metadata snapshot for continuation following. */
+const DIR_SCAN_MAX = 64;
+/** Matches CacheTracker's 5 s floor so N panes in one project folder share a single directory scan. */
+export const DIR_SCAN_TTL_MS = 5_000;
+
+interface DirFileMeta {
+  readonly size: number;
+  readonly mtimeMs: number;
+}
+
+interface DirScan {
+  readonly dirMtimeMs: number;
+  readonly scannedAt: number;
+  readonly files: ReadonlyMap<string, DirFileMeta>;
+}
+
+/** Optional seams for testing continuation directory caching without stubbing node:fs globally. */
+export interface ClaudeTranscriptSourceDeps {
+  readonly now?: () => number;
+  readonly stat?: (path: string) => Promise<DirFileMeta>;
+  readonly readdir?: (path: string) => Promise<readonly string[]>;
+}
+
 /**
  * Real filesystem source rooted at Claude's projects directory.
  *
@@ -1121,10 +1367,29 @@ export class ClaudeTranscriptSource implements TranscriptSource {
    */
   private readonly handOvers = new Map<string, { size: number; mtimeMs: number; next: string | null }>();
 
-  private readonly roots: string[];
+  /**
+   * Shared short-TTL per-directory `.jsonl` stat snapshots for {@link followContinuation}, plus
+   * in-flight coalescing, so N panes in a large project folder share one scan per tick instead of
+   * executing N full `readdir` + `stat` sweeps.
+   */
+  private readonly dirScans = new Map<string, DirScan>();
+  private readonly inFlightDirScans = new Map<string, Promise<ReadonlyMap<string, DirFileMeta> | null>>();
 
-  constructor(roots: string | readonly string[]) {
-    this.roots = rootList(roots);
+  private readonly rootsNow: () => string[];
+  private readonly now: () => number;
+  private readonly statFs: (path: string) => Promise<DirFileMeta>;
+  private readonly readdirFs: (path: string) => Promise<readonly string[]>;
+
+  /** The roots now: fixed, or the live list an added account joins (M101). */
+  private get roots(): string[] {
+    return this.rootsNow();
+  }
+
+  constructor(roots: RootSource, deps: ClaudeTranscriptSourceDeps = {}) {
+    this.rootsNow = rootReader(roots);
+    this.now = deps.now ?? Date.now;
+    this.statFs = deps.stat ?? stat;
+    this.readdirFs = deps.readdir ?? readdir;
   }
 
   async resolve(ref: AgentSessionRef): Promise<string | null> {
@@ -1134,13 +1399,16 @@ export class ClaudeTranscriptSource implements TranscriptSource {
     const sessionId = ref.value;
     const cached = this.pathCache.get(sessionId);
     if (cached !== undefined) {
-      // Re-verify: a cached path can vanish when a session is deleted.
+      // Re-verify per-root containment on every hit: exists() follows symlinks, so a file replaced
+      // by an outward link after the first resolve would otherwise be served.
       //
       // The cache memoises only the EXPENSIVE part — the global scan that maps a uuid to its file,
       // which never changes. Continuation-following must still run on every call, because the
       // conversation rotates into a new file WHILE the bridge is up: caching its result would pin the
       // answer to whatever was true at the first request and go stale minutes later.
-      if (await exists(cached.path)) return this.follow(cached.path, cached.root);
+      // A root that left the config (an account removed) serves nothing more, cache or not.
+      const real = this.roots.includes(cached.root) ? await containedRealpath(cached.path, cached.root) : null;
+      if (real !== null) return this.follow(real, cached.root);
       this.pathCache.delete(sessionId);
     }
 
@@ -1214,26 +1482,21 @@ export class ClaudeTranscriptSource implements TranscriptSource {
    * One root's projects directories, searched for `<sessionId>.jsonl`. The contained real path, or null.
    *
    * Null covers both "not here" and "here, but pointing out of this root": the caller moves on to the
-   * next root either way.
+   * next root either way. A log by this name that points out of this root is not this root's to serve,
+   * and it is never accepted under a sibling root either (files.ts header); the next project folder
+   * of the SAME root that holds the name is asked instead (#839, see {@link firstContained}), so a
+   * planted or dangling symlink in one project folder cannot blank the log that sits in another.
+   * The logs are tried newest modified first ({@link existingNewestFirst}): the folder names carry no time.
    */
   private async scanRoot(sessionId: string, root: string): Promise<string | null> {
     const file = `${sessionId}.jsonl`;
-    let dirs: string[];
+    let dirs: readonly string[];
     try {
-      dirs = await readdir(root);
+      dirs = await this.readdirFs(root);
     } catch {
       return null; // this projects dir doesn't exist — a profile that isn't on this machine
     }
-    for (const dir of dirs) {
-      const candidate = join(root, dir, file);
-      if (!(await exists(candidate))) continue;
-      // A log by this name exists here but points out of this root, so it is not this root's to serve —
-      // and we do not go on to accept it under a sibling root either (files.ts header). Abandoning the
-      // root rather than the whole search is the only multi-root difference: a planted symlink in one
-      // profile can't blank the history of the others.
-      return containedRealpath(candidate, root);
-    }
-    return null;
+    return firstContained(await existingNewestFirst(root, dirs, file), root);
   }
 
   /**
@@ -1300,6 +1563,67 @@ export class ClaudeTranscriptSource implements TranscriptSource {
   }
 
   /**
+   * Return a shared short-TTL `(size, mtimeMs)` snapshot for `.jsonl` siblings in `dir`.
+   * Re-scans immediately when `stat(dir).mtimeMs` changes (a new rotation file created or deleted)
+   * or after {@link DIR_SCAN_TTL_MS} (so in-place writes to existing siblings and transient `stat`
+   * failures are picked up on the next tick). Concurrent callers for the same directory share one
+   * in-flight scan.
+   */
+  private async dirEntries(dir: string): Promise<ReadonlyMap<string, DirFileMeta> | null> {
+    const pending = this.inFlightDirScans.get(dir);
+    if (pending !== undefined) return pending;
+
+    const at = this.now();
+    let dirMtimeMs: number;
+    try {
+      dirMtimeMs = (await this.statFs(dir)).mtimeMs;
+    } catch {
+      return null;
+    }
+
+    // Re-check after the async stat so callers that raced into statFs(dir) still coalesce.
+    const inFlight = this.inFlightDirScans.get(dir);
+    if (inFlight !== undefined) return inFlight;
+
+    const cached = this.dirScans.get(dir);
+    if (cached !== undefined && at - cached.scannedAt < DIR_SCAN_TTL_MS && dirMtimeMs === cached.dirMtimeMs) {
+      return cached.files;
+    }
+
+    const scan = (async (): Promise<ReadonlyMap<string, DirFileMeta> | null> => {
+      let names: readonly string[];
+      try {
+        names = await this.readdirFs(dir);
+      } catch {
+        return null;
+      }
+      const files = new Map<string, DirFileMeta>();
+      for (const name of names) {
+        if (!name.endsWith(".jsonl")) continue;
+        try {
+          const st = await this.statFs(join(dir, name));
+          files.set(name, { size: st.size, mtimeMs: st.mtimeMs });
+        } catch {
+          continue;
+        }
+      }
+      if (!this.dirScans.has(dir) && this.dirScans.size >= DIR_SCAN_MAX) {
+        const oldest = this.dirScans.keys().next().value;
+        if (oldest !== undefined) this.dirScans.delete(oldest);
+      }
+      this.dirScans.set(dir, { dirMtimeMs, scannedAt: this.now(), files });
+      return files;
+    })();
+
+    this.inFlightDirScans.set(dir, scan);
+    try {
+      return await scan;
+    } finally {
+      this.inFlightDirScans.delete(dir);
+    }
+  }
+
+  /**
    * Follow a rotated conversation to the log it actually continues in.
    *
    * The id Herdr reports can name a FROZEN PREFIX (see {@link conversationRoot}), so serving it
@@ -1309,8 +1633,9 @@ export class ClaudeTranscriptSource implements TranscriptSource {
    * Two guards keep this from making things worse:
    *  - a candidate must be at least as large as the log we already have, so following can never show
    *    LESS history than not following;
-   *  - only the first line of each sibling is read (plus a stat), so the scan is a few milliseconds
-   *    over a directory of ~40 logs. That matters, because `resolve` runs on the cache tracker's
+   *  - only the first line of each sibling is read, and the sibling sizes and times now come from the
+   *    shared snapshot of {@link dirEntries}, at most {@link DIR_SCAN_TTL_MS} old (the pane's own file is
+   *    still read fresh), so the scan is a few milliseconds over a directory of ~40 logs. That matters, because `resolve` runs on the cache tracker's
    *    floor tick as well as on a History tap.
    *
    * A sibling whose own end records a hand-over is never picked: {@link handedOverTo} is Claude
@@ -1322,29 +1647,25 @@ export class ClaudeTranscriptSource implements TranscriptSource {
    */
   private async followContinuation(path: string, root: string): Promise<string> {
     const dir = dirname(path);
+    const selfName = basename(path);
     let self: LogStamp;
     try {
-      const st = await stat(path);
+      const st = await this.statFs(path);
       self = { root: conversationRoot(await head(path)), size: st.size, mtimeMs: st.mtimeMs };
     } catch {
       return path;
     }
     if (self.root === null) return path;
 
+    const entries = await this.dirEntries(dir);
+    if (entries === null) return path;
+
     let best = { path, size: self.size, mtimeMs: self.mtimeMs };
-    let names: string[];
-    try {
-      names = await readdir(dir);
-    } catch {
-      return path;
-    }
-    for (const name of names) {
-      if (!name.endsWith(".jsonl")) continue;
+    for (const [name, st] of entries) {
+      if (name === selfName) continue;
+      if (st.mtimeMs <= best.mtimeMs || st.size < self.size) continue;
       const candidate = join(dir, name);
-      if (candidate === path) continue;
       try {
-        const st = await stat(candidate);
-        if (st.mtimeMs <= best.mtimeMs || st.size < self.size) continue;
         // Containment AGAIN, before a byte of the candidate is read. The directory got here from a
         // path `resolve` already validated, but a sibling INSIDE it can still be a symlink out of the
         // root — and anything that writes into the projects tree can plant one. Following it would
@@ -1386,7 +1707,7 @@ export class ClaudeTranscriptSource implements TranscriptSource {
  * `roots` is one projects directory or several (one per `CLAUDE_CONFIG_DIR` profile), searched in
  * order.
  */
-export function claudeJournal(roots: string | readonly string[]): JournalAdapter {
+export function claudeJournal(roots: RootSource): JournalAdapter {
   const source = new ClaudeTranscriptSource(roots);
   return {
     agent: "claude",
@@ -1395,14 +1716,20 @@ export function claudeJournal(roots: string | readonly string[]): JournalAdapter
     reducer: () => createClaudeReducer(),
     cacheProbe: (ref) => claudeCacheProbe(source, ref),
     choiceProbe: (ref) => claudeChoiceProbe(source, ref),
+    nameProbe: (ref) => claudeNameProbe(source, ref),
     // Proven 2026-10-07 on a throwaway pane under Herdr 0.9.3: with two messages queued behind a
     // running tool, `ctrl+Enter` through `POST /api/pane/:id/keys` made Claude Code write a `remove`
     // row for BOTH (`absorbed_mid_turn`) and the "ctrl+enter to send now" hint went away. NOT on tmux
     // 3.6b or zellij 0.44.2, which deliver it as a plain Enter (mux/keys.ts `EXTENDED_ONLY_CHORDS`);
     // the chat route drops this list there (server.ts `chatBodyForMux`).
     sendQueuedNow: ["ctrl+Enter"],
+    // "Press up to edit queued messages": Up with an empty box puts the whole queue back into it, and the
+    // log writes a `popAll` row (createQueueTracker). The take-back route presses it (bridge/surface/dequeue.ts).
+    dequeue: { keys: ["Up"], proof: "back" },
     // The `queue-operation` rows are the queue (createQueueTracker): the cards come from them (ADR 0122).
     recordsQueue: true,
+    // A picture's path is written `[Image #N]` in the queue row and the prompt (the paste grammar's own rule).
+    spellsSend: liftedSpelling,
   };
 }
 
@@ -1469,6 +1796,35 @@ async function claudeChoiceProbe(source: ClaudeTranscriptSource, ref: AgentSessi
   }
   if (effort !== undefined) choices.effort = effort;
   return choices;
+}
+
+/**
+ * What Claude Code's log calls the session (JournalAdapter.nameProbe), off the cache probe's 128 KB tail.
+ *
+ * Three bookkeeping rows carry a name, and Claude Code writes them again every few turns, so the tail
+ * holds the newest of each (measured 2026-11-13 on 2.1.3xx: one set per turn in a 1,050-row log).
+ * `custom-title` (`customTitle`) is the `/rename` name and `agent-name` (`agentName`) repeats it: both are
+ * the person's. `ai-title` (`aiTitle`) is the title Claude Code wrote itself. An empty string clears
+ * one. A tail with neither row says nothing, and the tracker keeps the last name it knew.
+ */
+async function claudeNameProbe(source: ClaudeTranscriptSource, ref: AgentSessionRef): Promise<NameReading | null> {
+  const tail = await probeTail(source, ref);
+  if (tail === null) return null;
+  return claudeNamesOf(tail.lines);
+}
+
+/** The names in a window of Claude Code rows, newest wins (see {@link claudeNameProbe}). Pure. */
+export function claudeNamesOf(lines: readonly string[]): NameReading {
+  const reading: NameReading = {};
+  const person = newestOf(lines, (row) => {
+    if (row.type === "custom-title") return stringField(row, "customTitle");
+    if (row.type === "agent-name") return stringField(row, "agentName");
+    return undefined;
+  });
+  if (person !== undefined) reading.person = person.trim() === "" ? null : person;
+  const agent = newestOf(lines, (row) => (row.type === "ai-title" ? stringField(row, "aiTitle") : undefined));
+  if (agent !== undefined) reading.agent = agent.trim() === "" ? null : agent;
+  return reading;
 }
 
 /**

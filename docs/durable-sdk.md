@@ -41,9 +41,27 @@ send, stop, action, rename, close, reopen and starter. Reads stay open.
 
 | runtime | the descendant check | what you set |
 | --- | --- | --- |
-| Bun on Linux | On by default. Bun reads the caller's process id off the socket | Nothing. `callerCheck: "off"` turns it off |
+| Bun on Linux | On by default. Bun reads the caller's process id off the socket | Nothing. `callerCheck: "off"` turns it off. A function adds your own rule |
 | Bun on macOS, or any other system but Linux | Cannot run. The start fails with an error that names `callerCheck` | `callerCheck: "off"` |
-| Node, any system | Cannot run: Node cannot read the caller of a socket. The durable agent writes one line at start that says so | Nothing. `callerCheck` is not read |
+| Node, any system | Cannot run: Node cannot read the caller of a socket. The durable agent writes one line at start that says so | Nothing. A function in `callerCheck` stops the start; any other value is not read |
+
+A durable agent can add its own rule with a function in `callerCheck`. Use it when the tools that may
+reach the socket are not started by the durable agent, so they are not its descendants. The function
+adds to the descendant check and never replaces it. An act from the durable agent, a descendant or a
+caller the SDK cannot place is still refused, and the function is not called. For every other caller,
+the function gets `{ pid, relation }` and returns `true` or `false`, or a promise of one. Only `true`
+lets the act through. `false`, a throw, a rejected promise or no answer within 2 seconds gives 403
+`caller-refused`. Reads never call it. A function needs Bun on Linux, like the descendant check.
+
+```js
+import { openCollie, systemdUnitOf } from "@colliepwa/durable-sdk";
+
+const collie = await openCollie({
+  hostName: "jobs",
+  // Accept acts only from the Collie service, found by its systemd unit.
+  callerCheck: ({ pid }) => pid !== undefined && systemdUnitOf(pid) === "collie.service",
+});
+```
 
 Without the check, any process of your user can answer a card, a tool the agent runs included. Run
 the agent's tools in a sandbox that cannot reach the socket. The socket needs a system with file
@@ -72,7 +90,7 @@ With no `socket` option, the path comes from `COLLIE_DURABLE_SOCKET`, the variab
 | `hostName` | The durable agent's own name in its hello, cut to 64 bytes. Required | None |
 | `tailLimit` | How many raw events each pane keeps for Collie's reads | 500, at most 1000 |
 | `caps` | What the durable agent says it can do ([Caps](#caps)) | Everything the SDK can do |
-| `callerCheck` | `descendant` or `off`. Read on Bun only | `descendant` |
+| `callerCheck` | `descendant`, `off`, or a function `(caller) => boolean`, your own rule on top of the descendant check. Read on Bun only. On Node a function stops the start | `descendant` |
 | `hooks` | One named place for each act the phone sends ([Hooks and history](#hooks-and-history)) | None |
 | `warn` | Where the SDK writes its one-line notes, for example about a Collie that speaks another wire version | `console.warn` |
 | `onRename` | Deprecated. The old name of `hooks.onRename`, kept for one release, without the request id | None |
@@ -88,10 +106,10 @@ Two more options exist on `createCore` only, not on `openCollie`: `receipts` and
 | `workspace(id, { title, cwd? })` | A workspace, made once per id. Its `tab(id, { title })` gives a tab, and the tab's `pane(id, options)` a pane |
 | `starters(list)` | What the phone can start from the New page, at most 50. Each is `{ id, label, run }`, and `run` resolves to `{ paneId }` of the pane it showed |
 | `history(provider)` | Serve the durable agent's own record of its conversations ([Hooks and history](#hooks-and-history)) |
-| `ready()` | Call once every pane is shown, and after a restart once every open ask is raised again. Until then every route but hello answers 503 `starting` |
+| `ready()` | Call once every pane is shown, and after a restart once every open question card is raised again. Until then every route but hello answers 503 `starting` |
 | `close()` | Stop the server. Replies already on their way still go out, for at most 2 s, then the socket file goes |
 
-`close()` leaves open asks open on purpose: a shutdown is not an answer, and the durable agent decides
+`close()` leaves open question cards open on purpose: a shutdown is not an answer, and the durable agent decides
 what happens to the work that waits on one.
 
 `tab.pane(id, { title, harness, cwd?, sessionId? })` returns the pane that has that id when there is
@@ -108,7 +126,7 @@ A pane is one conversation, and its methods set what the phone shows for it.
 
 | method | what the phone shows | limit |
 | --- | --- | --- |
-| `state(s)` | `working`, `waiting` or `idle`. A change to `working` starts a new turn | While any ask is open the pane reads `waiting` |
+| `state(s)` | `working`, `waiting` or `idle`. A change to `working` starts a new turn | While any question card is open the pane reads `waiting` |
 | `event(e)` | Chat's items: `item`, `remove`, `settled`, `reset` and `synced` events | See the item table below |
 | `subtitle(text)` | One line under the title. `null` clears it | 120 characters |
 | `badge(value)` | `{ count }` or `{ text }` next to the title. `null` clears it | A count from 0 to 9999, a text of 12 characters |
@@ -117,9 +135,9 @@ A pane is one conversation, and its methods set what the phone shows for it.
 | `onAction(fn)` | Runs a tap on one of those buttons. Return `false` to refuse it | The phone sends no tap for a `busy` or `disabled` button |
 | `onSend(fn)` | Takes the phone's text, as `fn(text, { steer, requestId })` | 32 KiB of text |
 | `onAbort(fn)` | Takes Stop, as `fn({ requestId })` | None |
-| `ask(input, { signal? })` | A question card ([Questions](#questions)) | 50 open asks per pane |
-| `updateAsk`, `decideAsk`, `outcomeOf` | Change, decide or read back an ask ([Questions](#questions)) | None |
-| `close()` | Takes the pane out of the layout. Its open asks close as stopped | None |
+| `ask(input, { signal? })` | A question card ([Questions](#questions)) | 50 open question cards per pane |
+| `updateAsk`, `decideAsk`, `outcomeOf` | Change, decide or read back a question card ([Questions](#questions)) | None |
+| `close()` | Takes the pane out of the layout. Its open question cards close as stopped | None |
 
 A pane also has four read-only fields: `id`, `sessionId`, `turnId` (the running turn, or the last one)
 and `openAsks`. The `icon` of an action is one of `play`, `pause`, `check`, `x`, `refresh`, `archive`,
@@ -202,22 +220,22 @@ id, and an answer the phone sent across the restart lands. Raising an id that is
 
 | on the pane | what it does |
 | --- | --- |
-| `updateAsk(askId, patch)` | Changes an open ask in place: `title`, `reason`, `tool`, `options`, `placeholder`, `maxLength` or `fields`. Its revision rises by one, so an answer to the old form gets 409 `stale` and the phone asks for a fresh tap. False when the ask is not open |
-| `decideAsk(askId, answer?)` | The durable agent decided the ask itself, somewhere other than the phone. With `answer`, the waiting `ask()` resolves with it. Without, it rejects with `AskClosed`. A later tap on the phone gets 409 `decided`, and the card says "Decided in the durable agent." False when the ask is not open |
-| `outcomeOf(askId)` | The first decision: `{ decidedBy, decidedAt, optionId?, effect? }`. The pane remembers its last 500. Undefined for an ask it never raised or forgot |
+| `updateAsk(askId, patch)` | Changes an open question card in place: `title`, `reason`, `tool`, `options`, `placeholder`, `maxLength` or `fields`. Its revision rises by one, so an answer to the old form gets 409 `stale` and the phone asks for a fresh tap. False when the question card is not open |
+| `decideAsk(askId, answer?)` | The durable agent decided the question card itself, somewhere other than the phone. With `answer`, the waiting `ask()` resolves with it. Without, it rejects with `AskClosed`. A later tap on the phone gets 409 `decided`, and the card says "Decided in the durable agent." False when the question card is not open |
+| `outcomeOf(askId)` | The first decision: `{ decidedBy, decidedAt, optionId?, effect? }`. The pane remembers its last 500. Undefined for a question card it never raised or forgot |
 
-`decidedBy` is `phone`, `program` or `timeout`. An ask passes its `expiresAt` and closes as decided
+`decidedBy` is `phone`, `program` or `timeout`. A question card passes its `expiresAt` and closes as decided
 by `timeout`: `ask()` rejects with `AskClosed`, whose `decidedBy` is `timeout`. The card shows the time
 left until then. A question that timed out or was decided in the durable agent leaves one line in Chat,
 such as "Timed out before an answer: refund wants to run".
 
-An aborted `signal`, `pane.close()` and a close from the phone close the ask as decided by `program`,
+An aborted `signal`, `pane.close()` and a close from the phone close the question card as decided by `program`,
 and `ask()` rejects with `AskClosed`.
 
 > **Caution.** An `allow-always` option lets every later call through after one answer. Over https the
 > token is the only gate, so a durable agent there offers Allow and Deny only. `createCore` with
 > `allowAlways: false` makes an `allow-always` option a `TypeError`. The phone offers no
-> `allow-always` on an ask whose words were cut or cleaned, or that names no tool.
+> `allow-always` on a question card whose words were cut or cleaned, or that names no tool.
 
 Every act from the phone carries a request id, and the core keeps its receipt: a repeat runs nothing
 and gets the first reply again with `replayed: true`. The default `MemoryReceiptStore` keeps the
@@ -248,7 +266,7 @@ request id may try again. The per-pane handlers win over a hook. A pane with nei
 `not-supported` to a send, a stop or a tap.
 
 The SDK applies an accepted act itself. A rename sets the title. A close removes the target and
-everything inside it, and closes their open asks as stopped. A reopen without a hook puts back a pane
+everything inside it, and closes their open question cards as stopped. A reopen without a hook puts back a pane
 this process closed; a conversation closed before a restart needs `onReopen`. The layout is made
 again on every start, so a durable agent that wants a title or a close to outlive the process stores it in
 its hook.
@@ -291,8 +309,11 @@ declared.
 | `history` | Serves its conversations, open and closed |
 | `reopen` | Shows a closed conversation again |
 
+A durable agent that does not declare `send` has no text box on the phone. If it also has no open question, no
+`actions`, no `abort` and no `starters`, the bar under the conversation is not drawn either.
+
 Left out, `caps` turns on everything the SDK can do, and `history` once `history()` has a provider.
-Given, it is the whole list: a cap it does not name is off, so `{ asks: true }` declares asks alone.
+Given, it is the whole list: a cap it does not name is off, so `{ asks: true }` declares the `asks` cap alone.
 To turn one off and keep the rest, spread `ALL_CAPS`: `{ ...ALL_CAPS, steer: false }`. A route whose
 cap is off answers 409 `not-supported`. `terminal` is always false.
 
@@ -307,13 +328,13 @@ The root import also exports the parts `openCollie` is made of, and the rules it
 | `wireListener(core)` | `core.handle` as a `node:http` request listener, with `drained()` for a clean close |
 | `hello`, `versionLine` | The hello reply, and the one line a durable agent writes for a version refusal |
 | `mintId()` | A new random id, 128 bits as 32 hex characters |
-| `askIdFor(paneId, toolCallId)` | The derived ask id |
+| `askIdFor(paneId, toolCallId)` | The derived `askId` |
 | `AskClosed` | The error `ask()` rejects with when no answer came. It carries `by` and `decidedBy` |
 | `idOk(id)`, `assertId(id, what)`, `safeId(raw)` | The id rule: a check, a check that throws, and a safe id made from any string, the same one every time |
 | `cursorOk(cursor)` | The history cursor rule |
 | `cut(text, max, multiline?)` | Clean a string and cut it to `max` bytes, with `…` at the end |
 | `hrefOf`, `langOf`, `badgeOf`, `progressOf` | A link target, a code language, a badge and a progress, checked as the pane checks them |
-| `subtitleOf`, `pushTextOf`, `renameTitleOf` | A subtitle, the push words of an ask and a rename title, cleaned and cut |
+| `subtitleOf`, `pushTextOf`, `renameTitleOf` | A subtitle, the push words of a question card and a rename title, cleaned and cut |
 | `CAPS`, `LIMITS` | Every cap per field in bytes, and every cap per list |
 | `ACTION_LABEL_MAX`, `BADGE_TEXT_MAX`, `BADGE_COUNT_MAX` | 16, 12 and 9999 |
 | `SUBTITLE_MAX`, `LINK_LABEL_MAX`, `RENAME_TITLE_MAX` | 120 characters each |
@@ -322,6 +343,8 @@ The root import also exports the parts `openCollie` is made of, and the rules it
 | `ANSWER_TEXT_MAX`, `ANSWER_TEXT_DEFAULT`, `ANSWER_TEXT_BYTES` | 2000 and 500 characters, and 8000 bytes |
 | `ALL_CAPS`, `PROTOCOL_RANGE`, `SOCKET_ENV` | Every cap on, the wire versions the SDK speaks, and the name `COLLIE_DURABLE_SOCKET` |
 | `MemoryReceiptStore`, `RECEIPTS_PER_GROUP` | The default receipt store, and its 1000 per group |
+| `systemdUnitOf(pid)` | The systemd user unit of a process, such as `collie.service`, read from the cgroup v2 line of `/proc/<pid>/cgroup`. The path must be `/user.slice/user-<uid>.slice/user@<uid>.service/`, then only slices, then one last `.service` or `.scope`, with `<uid>` the uid that runs the SDK. Anything else is undefined: a unit nested in a unit, a system unit, another user's unit, cgroup v1 only. It never throws. It checks where systemd placed the process; a process of your user can move itself into a unit's cgroup (its pid into `cgroup.procs`), so it is a convenience, not a wall, and the sandbox stays the gate |
+| `CallerInfo`, `CallerRule`, `Relation` | The caller a `callerCheck` function gets (`pid` and `relation`), the function's type, and the relation: `self`, `descendant`, `other` or `unknown` |
 
 Every type on the wire and every hook payload is exported too, from `src/core/types.ts`.
 
@@ -333,9 +356,9 @@ history.
 | export | what it does |
 | --- | --- |
 | `showConversation(loc, harness, conversation, o)` | Shows a conversation as a pane, history first, then live events. Send goes to Pi's `submit` with the request id, and Stop to its abort. Safe to call twice |
-| `PaneRegistry` | Which pane shows which conversation. After a restart, `reRaised(risky)` waits until each risky call without a result has asked again, so `ready()` comes after the asks |
+| `PaneRegistry` | Which pane shows which conversation. After a restart, `reRaised(risky)` waits until each risky call without a result has asked again, so `ready()` comes after the question cards |
 | `riskGuard({ panes, risky, words?, timeoutMs?, onTimeout? })` | A Pi extension whose `beforeTool` hook turns a call to a tool in `risky` into an Allow and Deny card. A denied call is blocked. With `timeoutMs`, the card expires, a call nobody answered is blocked, and `onTimeout(tool, title)` lets the durable agent log it |
-| `askTools({ panes, words, timeoutMs?, onTimeout? })` | The support desk's two asking tools: `ask_queue`, a choice, and `ask_customer`, a text ask. With `timeoutMs`, an unanswered ask expires and the tool returns "timed out" |
+| `askTools({ panes, words, timeoutMs?, onTimeout? })` | The support desk's two asking tools: `ask_queue`, a choice, and `ask_customer`, a text question. With `timeoutMs`, an unanswered question card expires and the tool returns "timed out" |
 | `spawnHelperTool(o)` | The tool `spawn_helper`: a child conversation shown as a new pane, which returns the helper's answer |
 | `piHistory({ harness, panes, describe })` | A `HistoryProvider` that reads every entry of every Pi conversation |
 | `firstMessageOf(conversation)` | The text of a conversation's first message, to name its pane |
@@ -372,7 +395,7 @@ An opener that does not read it makes `withCollie` throw, because no call would 
 | --- | --- | --- |
 | `registry` | Your registry. Required. What you install in it later reaches every open session | None |
 | `risky` | The tool names that need the phone's yes. Required | None |
-| `words` | The words of a call's question, as for `riskGuard` | "<tool> wants to run", Allow and Deny |
+| `words` | The words of a call's question, as for `riskGuard` | "`<tool>` wants to run", Allow and Deny |
 | `timeoutMs` | How long the phone has. Past it the question closes as timed out and the call is blocked | No limit |
 | `onTimeout` | Called with the tool name and the question's title when a question timed out | None |
 | `journal` | The journal to use. For a test | The session's own World |
@@ -405,7 +428,7 @@ The package has its own version, apart from Collie's, and names the wire version
 
 | | today | what it means |
 | --- | --- | --- |
-| `SDK_VERSION` | 0.2.0 | The package version. Until the package leaves the dist-tag experimental, a minor release may change the API |
+| `SDK_VERSION` | 0.3.1 | The package version. Until the package leaves the dist-tag experimental, a minor release may change the API |
 | `WIRE_VERSION` | 1 | The durable wire version the package speaks |
 
 Collie speaks one wire version and accepts the one before it for one minor release after a new one
@@ -416,4 +439,4 @@ on the durable agent's home, in Collie's own words. Update the older side.
 
 The package is published under the npm dist-tag experimental until the wire leaves its experimental status. The
 latest tag carries no promise. If the package is ever retired ([the exit](durable-agents.md#the-exit)), it is deprecated
-([ADR 0105](../.adr/0105-the-durable-sdk-is-an-npm-package.md)).
+([ADR 0146](../.adr/0146-a-durable-agent-is-a-session-with-no-screen-that-acts-by-id.md)).

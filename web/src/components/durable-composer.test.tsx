@@ -1,5 +1,5 @@
 import { createRef, useState } from "react";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
 import { createMemoryRouter, RouterProvider } from "react-router";
@@ -10,12 +10,13 @@ import type { ChatMessageListHandle } from "@/components/ui/chat/chat-message-li
 import type { ChatFeed } from "@/hooks/use-chat-window";
 import { EMPTY_CHAT_WINDOW } from "@/lib/chat-window";
 import { __resetPending } from "@/lib/durable-pending";
+import { __resetEnterSendsStore, setEnterSends } from "@/lib/enter-sends-store";
 import { paneScopeKey } from "@/lib/scope";
 import type { ChatEntry } from "@/lib/types";
 import { server } from "@/test/setup";
 import { loadDraft } from "@/lib/drafts";
 import { asJsonObject, type JsonObject } from "@/lib/json";
-import { __resetOperatorCommands } from "@/lib/operator-config";
+import { __resetOperatorCommands, loadOperatorCommands } from "@/lib/operator-config";
 import { useStatus } from "@/lib/status";
 import type { Ask, MuxCapability, PaneAction } from "@/lib/types";
 import { DurableComposer, type DurableComposerProps } from "./durable-composer";
@@ -25,17 +26,23 @@ import { DurableComposer, type DurableComposerProps } from "./durable-composer";
 
 type Sent = JsonObject;
 
-/** Serve the program's declared caps on `/api/config`, the way the bridge publishes them. */
-function declares(caps: Partial<Record<MuxCapability, boolean>>): void {
+/**
+ * Serve the program's declared caps on `/api/config`, the way the bridge publishes them, and read them in.
+ * `sendTurn` is on unless a test says otherwise. A cap nobody answered reads ABSENT for a program's controls,
+ * so the composer draws nothing until the read has landed: tests wait for it here, before they draw.
+ */
+async function declares(caps: Partial<Record<MuxCapability, boolean>>): Promise<void> {
+  __resetOperatorCommands();
   server.use(
     http.get("/api/config", () =>
       HttpResponse.json({
         push: false,
         vapidPublicKey: "",
-        mux: { name: "durable", capabilities: caps, unsupportedKeys: [], notes: {} },
+        mux: { name: "durable", capabilities: { sendTurn: true, ...caps }, unsupportedKeys: [], notes: {} },
       }),
     ),
   );
+  await loadOperatorCommands();
 }
 
 beforeAll(() => {
@@ -43,10 +50,10 @@ beforeAll(() => {
   if (!Element.prototype.scrollTo) Element.prototype.scrollTo = () => {};
 });
 
-beforeEach(() => {
+beforeEach(async () => {
+  __resetEnterSendsStore();
   __resetPending();
-  __resetOperatorCommands();
-  declares({ steerTurn: true, abortTurn: true });
+  await declares({ steerTurn: true, abortTurn: true });
 });
 
 const steerButton = () => screen.findByRole("button", { name: /Steer the running turn/ });
@@ -306,14 +313,14 @@ describe("the program's section of the belt", () => {
   });
 
   it("draws only the controls the program declared a cap for", async () => {
-    declares({ steerTurn: false, abortTurn: true });
+    await declares({ steerTurn: false, abortTurn: true });
     draw({ status: "working" });
     expect(await stopButton()).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /Steer the running turn/ })).toBeNull();
   });
 
   it("draws no section for a program that declares neither, and for a bridge that said nothing", async () => {
-    declares({});
+    await declares({});
     draw({ status: "working" });
     // The Display button is on the belt, so the config has been read once the section would have come.
     await screen.findByRole("button", { name: "Display settings" });
@@ -411,7 +418,7 @@ describe("the program's own actions", () => {
   const pause: PaneAction = { id: "pause", label: "Pause", icon: "pause", disabled: true };
   const button = (name: string) => screen.findByRole("button", { name });
 
-  beforeEach(() => declares({ steerTurn: true, abortTurn: true, programActions: true }));
+  beforeEach(async () => declares({ steerTurn: true, abortTurn: true, programActions: true }));
 
   it("draws the pane's actions after Steer and Stop when the program declared programActions", async () => {
     draw({ actions: [escalate, pause] });
@@ -422,7 +429,7 @@ describe("the program's own actions", () => {
   });
 
   it("draws none when the program did not declare the capability, whatever the snapshot carried", async () => {
-    declares({ steerTurn: true, abortTurn: true });
+    await declares({ steerTurn: true, abortTurn: true });
     draw({ actions: [escalate] });
     await stopButton();
     expect(screen.queryByRole("button", { name: "Escalate" })).toBeNull();
@@ -953,5 +960,136 @@ describe("the Send Protocol on this machine (M56 spec 14)", () => {
     await user.click(sendButton());
     await waitFor(() => expect(old).toHaveLength(1));
     expect(protocol).toHaveLength(0);
+  });
+});
+
+// M100 spec 02, item 2: a failed send puts the old words back only into an empty field.
+describe("a failed send keeps whatever was written since", () => {
+  it("restores the old words into an empty field, as before", async () => {
+    stub("send", () => HttpResponse.json({ ok: false, outcome: "refused", reason: "refused", detail: "Name a turn." }, { status: 409 }));
+    draw();
+    const user = await type("hello");
+    await user.click(sendButton());
+    await waitFor(() => expect(field()).toHaveValue("hello"));
+    expect(loadDraft(undefined, "c1")).toBe("hello");
+  });
+
+  it("joins the old words and the new ones with a newline, and saves both as the draft", async () => {
+    let answer: () => void = () => undefined;
+    const gateOpen = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    server.use(
+      http.post(/\/api\/pane\/[^/]+\/send$/, async () => {
+        await gateOpen;
+        return HttpResponse.json({ ok: false, outcome: "refused", reason: "refused", detail: "Name a turn." }, { status: 409 });
+      }),
+    );
+    draw();
+    const user = await type("old words");
+    await user.click(sendButton());
+    await waitFor(() => expect(screen.getByPlaceholderText("Sending…")).toBeDisabled());
+    // Words written into the field while the send is on its way (a dictation, a restored draft).
+    fireEvent.change(screen.getByPlaceholderText("Sending…"), { target: { value: "new words" } });
+    answer();
+    await waitFor(() => expect(screen.getByTestId("said")).toHaveTextContent("Name a turn."));
+    expect(field()).toHaveValue("old words\nnew words");
+    expect(loadDraft(undefined, "c1")).toBe("old words\nnew words");
+  });
+
+  it("the Send Protocol path joins them the same way when no answer came", async () => {
+    let answer: () => void = () => undefined;
+    const gateOpen = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    server.use(
+      http.post(/\/api\/send$/, async () => {
+        await gateOpen;
+        return new HttpResponse("down", { status: 502 });
+      }),
+    );
+    draw({ sendProtocol: true });
+    const user = await type("old words");
+    await user.click(sendButton());
+    await waitFor(() => expect(screen.getByPlaceholderText("Sending…")).toBeDisabled());
+    fireEvent.change(screen.getByPlaceholderText("Sending…"), { target: { value: "new words" } });
+    answer();
+    await waitFor(() => expect(field()).toHaveValue("old words\nnew words"));
+    expect(loadDraft(undefined, "c1")).toBe("old words\nnew words");
+  });
+});
+
+// The durable agent's reply box follows the same Enter rule as the main one (ADR 0157): a bare Enter is a new
+// line until the person turns "Enter sends" on, and then only a physical keyboard's Enter sends. It offers no
+// switch of its own; the offer lives in the main reply box.
+describe("Enter sends", () => {
+  const HARDWARE = { key: "Enter", code: "Enter", keyCode: 13 } as const;
+  const ok = () => stub("send", () => HttpResponse.json({ ok: true, outcome: "ok" }));
+
+  it("with the switch on, a hardware Enter sends once", async () => {
+    setEnterSends(true);
+    const seen = ok();
+    draw();
+    await type("go left");
+    expect(fireEvent.keyDown(field(), HARDWARE)).toBe(false);
+    await waitFor(() => expect(seen).toHaveLength(1));
+    expect(seen[0]).toMatchObject({ text: "go left" });
+    await waitFor(() => expect(field()).toHaveValue(""));
+    expect(seen).toHaveLength(1);
+  });
+
+  it("with the switch on, Shift+Enter and an Enter with an empty code are left to the field", async () => {
+    setEnterSends(true);
+    const seen = ok();
+    draw();
+    await type("keep");
+    expect(fireEvent.keyDown(field(), { ...HARDWARE, shiftKey: true })).toBe(true);
+    expect(fireEvent.keyDown(field(), { key: "Enter", code: "", keyCode: 13 })).toBe(true);
+    expect(fireEvent.keyDown(field(), { ...HARDWARE, isComposing: true })).toBe(true);
+    expect(seen).toHaveLength(0);
+    expect(field()).toHaveValue("keep");
+  });
+
+  it("with the switch on, a held Enter sends once and its repeats add no new line", async () => {
+    setEnterSends(true);
+    const seen = ok();
+    draw();
+    await type("once");
+    // The placeholder changes while the send runs, so the field is taken once.
+    const box = field();
+    expect(fireEvent.keyDown(box, HARDWARE)).toBe(false);
+    expect(fireEvent.keyDown(box, { ...HARDWARE, repeat: true })).toBe(false);
+    await waitFor(() => expect(seen).toHaveLength(1));
+  });
+
+  it("with nothing stored, a hardware Enter is a new line and offers nothing here", async () => {
+    const seen = ok();
+    draw();
+    await type("keep");
+    expect(fireEvent.keyDown(field(), HARDWARE)).toBe(true);
+    expect(seen).toHaveLength(0);
+    expect(screen.queryByText("Using a keyboard? Enter can send.")).toBeNull();
+  });
+
+  it("with the switch off, a hardware Enter is a new line", async () => {
+    setEnterSends(false);
+    const seen = ok();
+    draw();
+    await type("keep");
+    expect(fireEvent.keyDown(field(), HARDWARE)).toBe(true);
+    expect(seen).toHaveLength(0);
+  });
+
+  it.each([
+    ["nothing stored", null],
+    ["off", false],
+    ["on", true],
+  ] as const)("Ctrl+Enter sends with the choice %s", async (_name, choice) => {
+    if (choice !== null) setEnterSends(choice);
+    const seen = ok();
+    draw();
+    await type("go");
+    expect(fireEvent.keyDown(field(), { key: "Enter", ctrlKey: true })).toBe(false);
+    await waitFor(() => expect(seen).toHaveLength(1));
   });
 });

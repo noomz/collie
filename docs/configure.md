@@ -32,9 +32,9 @@ the machine's file for this one instance.
 
 The instance file wins key by key, never file by file: a key absent from it keeps the machine file's
 value. There is no `config.<instance>.toml`, because on a Herdr-managed install the config dir is
-already per instance, and on a binary install it is `~/.config/collie`. A second Collie on one host
+already per instance, and on a binary install it is `~/.config/collie`. A second instance on one host
 therefore puts its own settings in its own config dir, see
-[docs/deployment.md → Several Collies on one host](deployment.md#several-collies-on-one-host). A
+[docs/deployment.md → One instance per user on one host](deployment.md#one-instance-per-user-on-one-host). A
 `.collie/` inside a project directory is not read at all.
 
 Three verbs drive the file:
@@ -81,7 +81,7 @@ The [`.env.example`](../.env.example) file lists all options, and so does
 
 It includes `COLLIE_PORT`, `COLLIE_SERVE_MODE=http` (for Headscale or `.internal` domains), and
 `COLLIE_SERVE_PORT` (to expose HTTPS on a port other than `:443`; see
-[docs/deployment.md → Several Collies on one host](deployment.md#several-collies-on-one-host)). The
+[docs/deployment.md → One instance per user on one host](deployment.md#one-instance-per-user-on-one-host)). The
 CLI reads the serve parameters to configure `tailscale serve`, rather than passing them to the
 bridge.
 
@@ -94,17 +94,17 @@ The config file groups every setting under a `[section]`. The environment name o
 | --- | --- |
 | `bridge` | poll cadence, how many lines are read, where state lives, telemetry |
 | `network` | the port, the bind address, allowed hosts and origins |
-| `mux` | which multiplexer this collie mirrors, and where it lives |
+| `mux` | which multiplexer this instance mirrors, and where it lives |
 | `access` | the Tailscale identity gate, the device header, the audit trail, the secret mask |
 | `push` | the three Web Push (VAPID) values |
 | `uploads` | the attachment size cap and the extra text types accepted |
 | `journal` | where each harness keeps its own session log |
-| `crew` | the budgets a lead gives a member, and a peer's own browser |
+| `crew` | the budgets a lead gives a member, a peer's own browser, and whether the lead's tricks may read a member's files (`crew_trick_reads`) |
 | `standby` | the deputy's second door: port, bind address, arming |
 | `update` | where releases come from, how many versions stay, a GitHub token for the release check |
 | `serve` | whether Collie publishes the front door, on what, and under which path (`base_path`) |
 
-The durable agents one Collie runs beside its multiplexer are not in `config.toml`. Each is one entry in
+The durable agents one instance runs beside its multiplexer are not in `config.toml`. Each is one entry in
 `sources.json`, in the same folder as `.env` ([Durable agents](durable-agents.md#attach-a-durable-agent)).
 | `stt` | speech-to-text, absent until `collie stt setup` runs |
 
@@ -151,7 +151,7 @@ Without this setting, the UI will load as an empty page. See
 ## Your own slash commands
 
 Put machine-specific commands, such as a Herdr plugin `/fork-in-herdr` or a custom `/deploy`, in
-`commands.toml`. This is one of seven config files that share the same reader and load pattern:
+`commands.toml`. This is one of eight config files that share the same reader and load pattern:
 
 | file | scope | confirm/danger flag | live reload |
 | --- | --- | --- | --- |
@@ -162,6 +162,7 @@ Put machine-specific commands, such as a Herdr plugin `/fork-in-herdr` or a cust
 | `launchers.toml` | none, matched by exact command instead; `[phone]` switches the rows a phone adds | none | yes, but an already-open tab re-reads the rows only on its next load |
 | `cache-rules.toml` | none, matched by exact rule id instead | none | yes, no restart needed |
 | `spaces.toml` | none, matched by exact registry name instead | none | yes, within a few seconds |
+| `shortcuts.toml` | none, one table for the whole app | none | yes, reload the page |
 
 These files are unchanged by the config file. They share the instance `config.toml`'s
 directory, they keep their own formats and their own live reload, and nothing merges them into it.
@@ -244,9 +245,16 @@ not `true` or `false` drops that one row, the same way a bad `confirm` does.
 The row sends while the agent is busy, the same as the command palette. The checkmark appears only
 when the pane took the text.
 
-A Switch button sits at the belt's right end and opens the pane switcher. It draws the layers mark
-alone, behind a hairline, and carries no word. A drag up, anywhere on the belt, opens the same
-switcher. A sideways drag scrolls the belt instead.
+An Actions button sits at the belt's right end and opens [Actions](sessions.md#actions). It draws
+its mark alone, behind a hairline, and carries no word. It takes the blue of an open dock while Actions
+is open. A drag up, anywhere on the belt, opens the pane switcher, the Switch pane sheet. A sideways
+drag scrolls the belt instead.
+
+A mouse scrolls the belt three ways. Over its scrolling part, a wheel turn, a sideways swipe or Shift
+with the wheel moves the pills while there is room, and at the end the page scrolls as before. A drag
+with the mouse moves them too, and the drag never taps the pill under it. An arrow button over each
+fade edge that still hides pills scrolls the belt by most of its width. A phone's touch scrolling
+does not change, and no arrow shows there.
 
 The agents mark left of the Files button counts the pane's running subagents. For omp and Gentle
 Shell it counts their background jobs only while the pane's Chat is open on a phone; the Screen view
@@ -264,34 +272,41 @@ Gentle Shell's `bash_background` and `monitor` fill the jobs mark, only while th
 on a phone; the Screen view and the dashboard do not show it. The pane's working light stays as the
 multiplexer reports it.
 
+The pins mark, a pin, sits right of the jobs mark while the session has pinned messages. Its badge
+counts them, and it is hidden at zero. A tap opens the **Pinned messages** sheet, newest first, each
+row with its kind, the first lines of the text, how long ago, and an **Unpin** button. A tap on a row
+opens the whole text, which scrolls, with **Unpin** and **Show in Chat**. Show in Chat scrolls to the
+block when it is loaded. After the last Unpin the sheet closes and the mark goes. On a wide screen a tap
+on the mark of another column focuses that pane and opens the sheet.
+
 While the text box holds text or an attachment, an X sits at the belt's right end too, left of the
-Switch button. One tap empties the box and its saved draft, and sends nothing to the pane. The X then
+Actions button. One tap empties the box and its saved draft, and sends nothing to the pane. The X then
 becomes Undo, which puts the text and the attachments back. Undo stays until your next act: a
 keystroke, an attachment, a send, a tap on another belt button, or leaving the pane. Scrolling the
 belt keeps it.
 
-A Zoom button, a magnifier with a plus, sits just left of the Switch button. It opens the pane's
+A Zoom button, a magnifier with a plus, sits just left of the Actions button. It opens the pane's
 output alone, over the whole screen. The text keeps updating while the view is open.
 
 Pinch with two fingers to make the text bigger, up to six times. Drag with one finger to move around
 it. Double-tap a line to zoom in on it, and double-tap again to return to the normal size. The minus
 and plus buttons at the top do the same in steps, and the number between them resets the zoom.
 
-The zoomed output never wraps, whatever **Wrap** says. Each terminal line stays one line, so a pinch
+The zoomed output never wraps, whatever **Wrap lines** says. Each terminal line stays one line, so a pinch
 only makes the text bigger and never reflows it. Drag sideways to read past the edge of the screen.
-The pane view keeps your Wrap setting.
+The pane view keeps your **Wrap lines** setting.
 
 The X at the top, the Back button at the bottom on a phone, and the phone's own back gesture all
 close the zoomed output. Zooming changes nothing on the computer. The pane keeps its size in the
 terminal.
 
-Left-handed? Set **Settings → Appearance → Hand** to **Left**. The belt turns round: the Switch, Zoom
+Left-handed? Set **Settings → Keys and touch → Hand** to **Left**. The belt turns round: the Switch, Zoom
 and X buttons move to its left end, still above Send, and Keys becomes the rightmost button, with the rest
 scrolling off toward the left. Send and Attach move to the left of the reply box. The setting is per
 device and applies the next time you open a pane.
 
 To verify, open a pane running Claude Code, Codex, pi or omp; the tinted segment sits at the right
-of the row above the keyboard. Turn that segment off per device in **Settings → Appearance → Harness shortcuts**;
+of the row above the keyboard. Turn that segment off per device in **Settings → Keys and touch → Harness shortcuts**;
 Collie's own controls stay.
 
 ### Stop a turn
@@ -303,12 +318,15 @@ turn starts or ends. A tap on the dimmed button does nothing and sends nothing. 
 stop key has no button. Stop does not type anything and does not send a message. It presses the
 agent's own stop key, once, and tells you what happened.
 
-A Stop needs two taps. The first tap arms the button: the word changes to **Stop?** and the button
-keeps its size. Tap it again within four seconds to stop the turn. A second tap that lands at once,
-within 0.4 seconds, counts as the same touch and is ignored. If you wait, the arm lapses and nothing
-is pressed. The arm also lapses when you open another pane, and the button goes dim when the turn
-ends. While the second tap is in flight the button takes no more taps, so a quick third tap cannot
-press a second Stop.
+To stop a turn, hold the button for two seconds. While you hold, the button fills from one edge to
+the other, and the turn stops when the fill is complete. If you lift your finger earlier, nothing is
+pressed, and the button says **Hold** for a moment. A sideways scroll of the belt also ends the hold.
+The button keeps its size all the time. The hold ends when you open another pane, and the button goes
+dim when the turn ends. While the Stop is in flight the button takes no more presses, so a second hold
+cannot press a second Stop.
+
+With a keyboard or a screen reader, Stop takes two presses, because neither can hold. The first press
+changes the word to **Stop?**. Press again within four seconds to stop the turn.
 
 Which key stops a turn is the harness's own choice, and the harness profile holds it. Most agents
 stop on Escape, some on Ctrl+C, and some need Escape twice. The profile decides, not this page.
@@ -329,9 +347,11 @@ When Collie sees it there right after the key, the receipt says so, for example 
 message is back in the agent as a draft." In Chat the message moves to a **Back in the box** card.
 Messages that came back together share one card.
 
-The card has two buttons, and both read the box again first. **Send** sends the draft only when the
+The card has three buttons, and each reads the box again first. **Send** sends the draft only when the
 turn is idle and the box holds exactly that text. **Discard** empties the box only when it still
-holds that text; if you changed it, Discard removes the card and presses nothing. While the draft
+holds that text; if you changed it, Discard removes the card and presses nothing. **Edit** empties the
+agent's box the way Discard does, and only then puts the card's text into Collie's message box, above
+any text you had typed there, so you can change it before you send it. While the draft
 stands, a new message is refused, and the refusal points you to the card.
 
 Collie refuses before it presses when pressing could do harm:
@@ -348,7 +368,7 @@ Collie refuses before it presses when pressing could do harm:
 If no answer comes back from a crew machine in time, Collie says so. The Stop may have gone in, so
 check the pane before you tap Stop again.
 
-A Stop is always your tap. A walky talky message, a hook, the command line and a queued action never
+A Stop is always your tap. A WalkyTalky message, a hook, the command line and a queued action never
 press one. Over a crew, the machine that runs the pane presses the key, reads the screen and sends
 the receipt back through the lead.
 
@@ -451,6 +471,42 @@ fits a tmux running inside the pane. The Navigation preset has Home, End, PgUp a
 cannot send, so they are grey on a Herdr pane
 ([ADR 0092](../.adr/0092-the-keys-pad-is-a-board-you-arrange.md)).
 
+## Keyboard shortcuts
+
+On a desktop browser you can drive Collie from the keyboard, the way you drive Herdr: one prefix
+key, then one action key. You change the keys in `shortcuts.toml`, next to `keys.toml`:
+
+```bash
+cp shortcuts.toml.example ~/.config/collie/shortcuts.toml
+```
+
+```toml
+[keys]
+prefix = "ctrl+b"                    # the default
+new_tab = ["prefix+c", "ctrl+alt+c"] # several bindings for one action
+zen_mode = ""                        # unbind
+```
+
+The `[keys]` table is named like Herdr's, so you can copy a block from your Herdr file. Every
+value is a string or a list of strings. Your value replaces that action's default whole. `""` or `[]`
+unbinds the action. The example file lists every default as a commented line.
+
+- The prefix is `ctrl+b` by default. Press it twice to send `ctrl+b` to the pane.
+- A binding is `prefix+<key>`, or a direct chord such as `ctrl+alt+c`. A direct chord needs a
+  modifier.
+- The browser owns a few chords, such as `ctrl+w`, `ctrl+t`, `ctrl+n`, `ctrl+tab` and `ctrl+l`. A
+  direct binding on one of them is refused. The full list is in
+  [Keyboard shortcuts](keyboard-shortcuts.md#keys-the-browser-keeps).
+- A bad line is dropped and the rest of the file loads. The shortcut list names each dropped line and
+  the reason, in a note at its foot. `collie config check` and `collie doctor` name the dropped lines too.
+- A Herdr name that Collie spells differently, such as `new_workspace`, is dropped too. The list
+  says which Collie name to write.
+
+The bridge re-reads the file when it changes. Reload the page to pick it up. Open the
+[shortcut list](terminology.md#shortcut-list) with the prefix, then `?`, or from
+Settings, Keys and touch, Keyboard shortcuts. [Keyboard shortcuts](keyboard-shortcuts.md) has every action
+with its default keys, the key grammar and the Herdr names.
+
 ## Your own quick replies
 
 You can customize the Quick dock phrases in `quick-replies.toml`:
@@ -526,11 +582,16 @@ harness = "claude"
 no_prompts = true
 ```
 
-Your rows appear in three places:
+One more optional key, `token = true`, lets a program with a `control` token start the row
+([Start and stop a session](tokens.md#start-and-stop-a-session)). It is false when left out, and the
+phone's own launches ignore it. A marked row with a fixed `cwd` starts only there.
+
+Your rows appear in four places:
 
 - **On the New page** (tap **+ New** on the dashboard). The switch at the top reads **Agent** | **Shell**.
   A row with `harness` is in the **Agent** select. A row without `harness` is in the **Command** select,
   which is the select under **Shell**.
+- **In the New tab sheet** behind a workspace's **+** (below). Agents first, then commands.
 - **In a Launch section on the dashboard.** It folds like Spaces.
 - **In a Launch section in the switcher sheet** (swipe up from a pane).
 
@@ -558,8 +619,29 @@ them. An agent that is not on the machine's login `PATH` stays in the list, disa
 installed". For another terminal agent, declare a row for it as above: it shows in the **Command**
 select under **Shell**, starts in a pane like any command, and Collie shows no status for it.
 
+MiniMax Code (`mcode`) is in the list as an experiment: it works where the multiplexer names an `mcode` pane, today the Herdr core.
+
 To verify, reload the dashboard and look under the herd. If a row fails to load,
 `journalctl --user -u collie -n 20` prints the error.
+
+### A new tab from the plus
+
+The **+** at the end of a workspace's tab row, and the **+** on a workspace heading of the dashboard,
+open the **New tab** sheet for that workspace. Its title names the workspace, and the line under it
+shows the workspace's folder.
+
+The sheet lists that machine's agents, then its command rows, in the New page's order. An agent that
+is not installed there stays in the list, dimmed, with its reason. A row with a fixed `cwd` says where
+it always runs. On a crew, a lead's row on a member says **Lead**.
+
+A tap opens the row as a new tab in that workspace, in its folder, and the phone steps into the new
+pane. A row with `no_prompts` asks before its first start, as on the New page. **Just a shell** is last: it opens the
+plain shell the **+** opened before. **More options** opens the New page for that workspace, for
+another folder, a worktree or a one-off line.
+
+A machine with nothing to start beyond a shell (no agent installed, no row) shows no sheet: the **+**
+opens the shell at once. So does a dashboard heading that lists only a worktree's panes. On a large screen the tab row's **+** still opens a shell, and the space
+header's **New agent in this space** opens the New page.
 
 ### Launchers added from a phone
 
@@ -623,9 +705,169 @@ every add, rename and removal.
 > once before it first starts that row, and shows the command, the folder and the machine. Set
 > `adds = false` on the lead to turn off every phone-added row.
 
+### Profiles
+
+Keep a second login of one agent beside the first, and pick it when you start a session. Open
+**Settings**, then **Profiles**. With no profile added, nothing else changes.
+
+A profile is a named folder that holds one login at a time. Each agent has a **Default** profile: its
+normal folder, started with nothing set. Add a profile in one of two kinds:
+
+- **Shared** (Claude Code only): Collie makes a new folder, `~/.claude-<name>`, and links the default
+  folder's setup and history into it. Your sessions, `/resume`, skills, commands, plugins, hooks,
+  `settings.json`, `CLAUDE.md` and the prompt history stay one set. Only the login and the agent's
+  per-profile state are the profile's own.
+  The shared profile also reads the Default folder's `settings.json`. A key helper, an environment block
+  or a forced organisation in that file applies to the shared profile too. Use an own folder when the
+  two logins must not share settings or history.
+- **Own**: a folder you already use, taken as it is. Collie writes nothing into it. A folder that does
+  not exist yet is made empty.
+
+| Agent | What picks the folder | Kinds |
+| --- | --- | --- |
+| Claude Code | `CLAUDE_CONFIG_DIR` | Shared, Own |
+| Codex | `CODEX_HOME` | Own |
+| pi | `PI_CODING_AGENT_DIR` | Own |
+| Grok | `GROK_HOME` | Own |
+
+To sign in, start a session with the new profile. The agent shows its own sign-in in the pane:
+Claude Code asks for a theme and then the login method, Codex offers a browser sign-in or a device
+code, pi says to run `/login`, and Grok shows a code to approve in a browser. The first start of a new
+Claude Code profile asks for a text style before the sign-in. Open Keys and press Enter to keep the one
+it suggests. Some sign-ins need a browser on that machine. Claude Code and Grok also try to open that
+page in a browser on the machine that runs the bridge.
+
+A Claude Code profile shows who is signed in: the email under the profile's name in the list, and on
+its page the full address with the plan, for example "Max". The bridge asks Claude Code itself, with
+`claude auth status` run with the profile's folder, and reads only the sign-in flag, the email and the
+plan from its answer. It opens no login file for this. It asks only where Claude Code has run before,
+that is where its state file `.claude.json` exists. Any other profile reads "Not signed in" without
+asking, so the command creates no files in a profile Claude Code has never started in. The answer is
+kept in memory and shown on the phone only, and it is not written to disk or to the audit log. An
+answer older than a minute is shown at once and checked again in the background. **Sign in again** on a profile that is signed in starts
+`claude /login`, which opens the login menu. Codex, pi and Grok do not say which login they hold, so
+their profiles show no email.
+
+A sign-in session started from the Profiles page does not start in your home folder. It starts in an
+empty folder of Collie's own, `sign-in` in the instance's state folder (`~/.local/state/collie/sign-in`
+unless `COLLIE_STATE_DIR` moves it). The agent may still ask whether you trust that folder. Either
+answer is fine for a sign-in.
+
+The New page lets you pick the profile for an agent and for a row you built from its options. A row
+you wrote by hand starts as you wrote it. A Claude Code session started from a desktop terminal with
+the profile's line (shown on the profile's page) gets the profile's tag too, once its hooks report
+the folder.
+
+A shared Claude Code profile keeps three things per profile, because Claude Code keeps them in the
+profile's own `.claude.json`: project trust, MCP servers added with `claude mcp add`, and the theme.
+A link Collie could not make, because the profile folder already holds that name, is listed on the
+profile's page. Collie never replaces it.
+
+The history of an own folder is found with no restart and no `.env` line. An own Claude Code folder
+may have no Collie hooks yet; its page says so and shows the line that installs them.
+
+**Remove** forgets the profile's name only. The folder, its links and its login stay.
+
+#### Change the login of a profile
+
+When one login has run out of usage and another has some left, you can move a profile to the other
+login without a new session. Open the profile's page and tap **Change login**. In a session, tap the
+session's name and then **Change login**: it opens the same page for the profile that session runs
+under. The page shows who is signed in now and, for Claude Code, how many sessions of the profile run.
+
+**Change login** starts the agent's own sign-in for the profile's folder, in the same way as **Sign in
+again**. The phone shows the agent's sign-in screens as cards. Pick the login method, tap **Open
+sign-in page** to sign in with the other login in your browser, and paste the code into the
+**Sign-in code** field. The button opens only the agent's own sign-in address; any other address is
+shown as text to copy. Then go back to the Change login page and tap **Finish**. Collie closes the
+sign-in session, asks the agent who is signed in, and shows the result. When the list already shows a
+new email, the page finishes by itself.
+
+- **Claude Code**: running sessions of the profile continue on the new login from their next message.
+  Claude Code itself loads a changed login before each request, so no session needs a restart and each
+  keeps its conversation.
+- **Codex, pi and Grok**: the new login is used by sessions you start after the change. Start a new
+  session to use it.
+
+The old login stays until the new sign-in succeeds. If you cancel, enter a wrong code or leave the
+sign-in, the profile stays signed in as before, and the result says "Still signed in as" with the
+same email. The sign-in address and the code are not stored, logged or sent anywhere else. The
+agent writes the new login into the profile's folder; Collie does not open that file.
+
+On a crew member's session there is no **Change login** row, because profiles are per machine. Change
+the login on the member's own Collie.
+
+> **Note.** Profiles are per machine. A crew member's profiles are its own, and the New page reads
+> the profiles of the machine you start on. Windows offers no profiles yet.
+>
+> On tmux and zellij, the first start of a new Claude Code profile shows the terminal view, not the
+> sign-in card, until the agent has signed in. Type the code with the keys there. The phone treats that
+> text as an ordinary message.
+
+### Use several accounts of one agent
+
+Two Claude subscriptions, a work and a personal Codex, a second set of pi providers: give each
+account its own launcher row. Each row starts the agent with a different folder for its login and
+settings. Collie does not switch accounts. The agent keeps the login in the folder you name.
+
+```toml
+[[launchers]]
+command = "CLAUDE_CONFIG_DIR=~/.claude-work claude"
+label = "Claude Code, work"
+harness = "claude"
+
+[[launchers]]
+command = "CODEX_HOME=~/.codex-work codex"
+label = "Codex, work"
+harness = "codex"
+
+[[launchers]]
+command = "PI_CODING_AGENT_DIR=~/.pi-work pi"
+label = "pi, work"
+harness = "pi"
+
+[[launchers]]
+command = "omp --profile work"
+label = "omp, work"
+harness = "omp"
+```
+
+Collie types the `command` into a fresh shell, so a leading `VAR=value` sets the variable for that
+one program, as it does in bash, zsh and fish. The `harness` key lists the row under **Agent** with
+that agent's mark. Your plain **Claude Code** entry keeps the default account, so a personal login
+needs no row.
+
+| Agent | What separates the accounts | Sign in, once per folder |
+| --- | --- | --- |
+| Claude Code | `CLAUDE_CONFIG_DIR=<folder>`, the way Anthropic documents several accounts | `/login` in the pane |
+| Codex | `CODEX_HOME=<folder>` | `codex login` in a shell with `CODEX_HOME` set |
+| pi | `PI_CODING_AGENT_DIR=<folder>`, which moves settings, sessions and login | `/login` in the pane |
+| omp | `--profile <name>`, or `OMP_PROFILE=<name>` | `/login` in the pane, or `omp login` |
+
+To sign in, start the row once and run the sign-in in its pane. Each folder asks one time. After
+that, the row starts signed in. The sign-in is the agent's own flow, and some need a browser on that
+machine.
+
+A running session keeps its account. To use the other account, start a new session from the other
+row.
+
+Three more things need to know the folder, because the bridge reads its own environment and not a pane's:
+
+- **Chat history.** Collie finds a session's log under the default folder. For another folder, add
+  its logs to the bridge's `.env`, with absolute paths, then restart that Collie instance. For
+  Claude Code the setting is `COLLIE_TRANSCRIPT_ROOT=/home/you/.claude/projects,/home/you/.claude-work/projects`.
+  Codex takes `COLLIE_CODEX_ROOT` (`/home/you/.codex-work/sessions`). pi and omp take `COLLIE_PI_ROOT`
+  with the `sessions` folder of each home. Each setting replaces the default list, so name the
+  default folder too.
+- **Claude Code hooks.** Run `CLAUDE_CONFIG_DIR=/home/you/.claude-work collie hooks install claude`
+  once per folder ([Terminals](multiplexers.md#collie-writes-hooks-into-claudes-own-settings)).
+- **The 5-hour and 7-day windows** of a Claude Code pane are the ones its wrapped statusLine reports,
+  kept apart per folder once the hooks in that folder report it. Collie reads no login
+  ([Usage windows](#usage-windows)).
+
 ### Reaching a durable agent (experimental)
 
-Each durable agent a Collie runs beside its terminal is one entry in `sources.json`, written by
+Each durable agent an instance runs beside its terminal is one entry in `sources.json`, written by
 `collie durable attach` ([Durable agents](durable-agents.md#attach-a-durable-agent)). The first three
 variables below are the older form, for a durable-only instance (`COLLIE_MUX=durable`) that drives
 one durable agent, named `default`. Set the socket, or the URL with its token, never both.
@@ -695,8 +937,8 @@ typed.
 
 ## Your own typefaces
 
-The interface font is a per-device setting. Under **Settings → Appearance → Typeface**, you can choose between
-System, Space Grotesk, Aldrich, IBM Plex Sans, Geist and Atkinson Hyperlegible Next (the default). A
+The interface font is a per-device setting. Under **Settings → Look and feel → Typeface**, you can choose between
+System, Space Grotesk, Aldrich, IBM Plex Sans, Geist, Atkinson Hyperlegible Next (the default) and Nunito. A
 [theme](themes.md) that names a face writes it here once, when you pick the theme. You can add custom fonts in
 `theme.toml`, the fourth configuration file:
 
@@ -714,7 +956,7 @@ weight = "400 700"           # optional
 ```
 
 Custom fonts append to the built-in list rather than replacing it
-([ADR 0033](../.adr/0033-the-app-face-is-a-device-preference.md)), unlike the behavior in
+([ADR 0148](../.adr/0148-a-theme-names-words-never-drawings-and-the-device-choice-wins.md)), unlike the behavior in
 `commands.toml` and the other configuration files. Because fonts do not trigger actions, there is
 nothing to shadow.
 
@@ -731,6 +973,59 @@ Three behaviors to note:
   transcript, and rendered markdown retain their own typography.
 - **Live on next reload.** Changes do not require a restart, taking effect on the next page reload.
   Invalid configurations log errors visible via `journalctl --user -u collie -n 20`.
+
+## A project's own picture
+
+A repository can name its own picture in a `collie.toml` at its root, and the phone shows it in
+place of the agent's logo for every session that works in that repository.
+
+```toml
+# collie.toml, in the repository root
+[project]
+icon = "assets/logo.png"
+```
+
+The picture replaces the logo on the session's row, on the dashboard, in the sidebar, open or
+closed, and beside the session's name at the top of the session. A small agent logo sits in its
+corner, so you still see which agent runs there. The Collie mark is never replaced.
+
+A push about that session shows the picture as its icon, the small square beside the title. A
+session with no picture keeps the Collie icon. Chrome on Android and desktop Chrome and Firefox
+show it. Safari always shows the site's own icon, so there the push stays as it was.
+
+> **Note.** The file can change what Collie shows and nothing else. It never adds a command, a
+> launcher, a key or a hook, and a table with such a name is ignored
+> ([ADR 0160](../.adr/0160-a-repository-file-changes-what-collie-shows-and-nothing-else.md)).
+
+| Rule | Value |
+| --- | --- |
+| Which file | The nearest `collie.toml`, from the session's folder up to the repository root |
+| Outside a repository | Only a `collie.toml` in the session's own folder |
+| Linked worktree | Its own tree first, then the main checkout |
+| Workspace of repositories | A repository with no file takes the enclosing repository's, up to 4 levels |
+| File size | At most 16 KB, UTF-8 TOML, a regular file (no link) |
+| `icon` | A relative path with `/`, inside the repository, no `..`, not under `.git`, no link |
+| Picture type | PNG, JPEG or WebP, read from the first bytes; no SVG, GIF or animation |
+| Picture size | At most 256 KB, each side 64 to 1024 pixels |
+
+A table or key Collie does not know is ignored, never an error. Run `collie doctor` in the
+repository to see which file speaks for that folder, what it ignored, and whether the picture
+passed. A repository that holds other repositories as folders, such as a workspace, can name one
+picture for all of them: a member with no `collie.toml` of its own takes the workspace's, and
+`collie doctor` says so. A member that wants no picture puts its own `collie.toml` with no `icon`:
+the nearest file wins and names none. A changed picture shows within a few seconds and fades in.
+
+`icon` stays a text path for good. A later release that lets the file say more adds a new key,
+and never changes what `icon` takes.
+
+To turn the pictures off on one phone, open **Settings → Look and feel → Project pictures**. To turn
+every repository's file off on a machine, set this in the instance's `.env` and restart Collie:
+
+```bash
+COLLIE_PROJECT_FILES=0
+```
+
+The config file takes the same switch as `project_files = false` under `[access]`.
 
 ## Your own cache rules
 
@@ -861,6 +1156,13 @@ under the same number. **Cancel** closes the sheet and attaches nothing.
 goes up as a PNG. A photo the browser cannot show attaches as it is, with no error. A browser with no
 canvas skips the sheet and attaches the photo as it is, and its thumbnail has no tools.
 
+You can also type the full path of a picture on the agent's machine into a message to Claude Code,
+for example `/home/me/shots/bug.png`. Claude Code attaches such a file itself when it exists. Collie
+never opens or checks a path you typed. It sends the message when the input box shows every picture
+path as an image, or shows none of them as an image. A message with a path to a picture that exists
+and a path to one that does not stays unsent, and Discard and Replace are offered as for any message
+that did not go.
+
 | Setting | Default | What it does |
 | --- | --- | --- |
 | `COLLIE_MAX_UPLOAD_MB` | `10` | Largest file accepted, in whole megabytes. Out of range or not a whole number falls back to the default and logs a warning. |
@@ -907,8 +1209,13 @@ You may also type a path. `~/projects` and `/srv/www` mean what they say. A name
 line above Start shows the full path (`~/projects`) before you tap. A path with `..` in it is refused.
 The folder must already exist on the machine that runs the start, and it must be a directory. If it is
 not there, nothing starts and a notice above Start says "There is no folder … on this machine." Collie
-checks only when you tap Start, never while you type. On a crew, the machine you picked checks its own
-disk.
+checks the folder only when you tap Start. On a crew, the machine you picked checks its own disk.
+
+While you type, the folders on the chosen machine that match the text after the last `/` show under the
+field, the names that start with it first, and a tap puts one in the field with a `/` at the end, so the
+list then shows the folders inside it (Tab takes the first row on a desktop keyboard). Only folders under
+your home are listed, never Collie's own state and config folders, so a path outside home lists nothing,
+`/tmp` too, which for a bridge that runs as a systemd service is its own private `/tmp`, not the host's.
 
 A tap on a row fills the Folder field and starts nothing, so you can still change the choice above. The star
 beside a row moves it to **Favourites**, up to 12, in the order you starred them. A second tap on the
@@ -962,37 +1269,40 @@ reaches your phone unmasked only when the lead and that member both set `COLLIE_
 ## Report a problem
 
 When three sends in a row on one pane fail for a reason that points at Collie, a card above the
-reply box offers to report it. **Settings → System → Offer a report when sending fails** turns the
+reply box offers to report it. **Settings → Updates and about → Offer a report when sending fails** turns the
 card off for that device (stored in the browser, on by default). The pane menu's **Report a problem**
 and the **Report a problem** button on the same card in Settings still open the sheet.
 
 Nothing leaves the phone until you tap **Open on GitHub** or **Copy report**, and Collie holds no
-GitHub token. What the report holds, and how to read it before you send it, is in
+GitHub token. From a pane, the report holds the screen's shape by default, with every letter and long
+number blanked; turn off **The screen's shape** in the sheet to leave it out. What the report holds, and how to read it before you send it, is in
 [Troubleshooting](troubleshooting.md).
 
 ## Multi-session
 
-By default, one Collie instance serves every Herdr session it finds.
+By default, one Collie instance serves every Herdr session it finds. The phone calls each one a
+**group**, and the switcher in the header lists them as **Groups**. A group holds spaces.
 
 `COLLIE_MULTI_SESSION=on` (the default) discovers and serves every named Herdr session under your
 config root, switchable from the header. Setting `COLLIE_MULTI_SESSION=off` serves only the primary
 Herdr session. Every discovered Herdr session is accessible through the same URL, including private or sandbox
 sessions. [Security](security.md) lists this behavior as a sharp edge.
 
-### Your own space labels
+### Your own group labels
 
-Give a space a label of your own in `spaces.toml`, next to `keys.toml`:
+Give a group a label of your own in `spaces.toml`, next to `keys.toml`. The file name is older than
+the word: the phone called a group a space when the file first shipped. The file keeps its name, so
+no label is lost.
 
 ```bash
 cp spaces.toml.example ~/.config/collie/spaces.toml
 ```
 
-The phone calls a terminal grouping a space. Herdr calls the same thing a session, and its registry
-names one by the folder its socket lives in, so `<config root>/sessions/project-yt/` shows as
-`project-yt`. In Collie's own words a session is one agent conversation, which is why the file is
-called `spaces.toml`. A label replaces the registry name in the space
-switcher, on its trigger, on the space tag of a row in **All sessions**, and on a durable agent's
-row. The switcher keeps the registry name under the label.
+The phone calls a Herdr session a group. Herdr's registry names one by the folder its socket lives
+in, so `<config root>/sessions/project-yt/` shows as `project-yt`. In Collie's own words a session is
+one agent conversation, so the phone says "group" and not "session". A label replaces the registry name
+in the group switcher, on its trigger, on the group tag of a row in **All groups**, and on a durable
+agent's row. The switcher keeps the registry name under the label.
 
 ```toml
 [labels]
@@ -1000,7 +1310,7 @@ row. The switcher keeps the registry name under the label.
 default = "Home"
 ```
 
-The key is the Herdr session name the switcher shows today, and `default` is the primary space. Quote
+The key is the Herdr session name the switcher shows today, and `default` is the primary group. Quote
 a name that holds anything but letters, digits, `-` and `_`.
 
 > **Note.** A label is display-only. Links (`?s=`), notifications, the crew and the terminal keep
@@ -1010,17 +1320,17 @@ Collie applies a few rules to every row:
 
 | rule | what happens |
 | --- | --- |
-| a name no space has | the row is kept and never shown |
+| a name no group has | the row is kept and never shown |
 | a value that is not a string, or is blank | the row is dropped and logged |
 | a control or invisible format character, tab or line break | replaced by a space |
 | more than 48 characters | cut to 48 and logged |
 
 A dropped row never costs you the rest of the file. Edits show within a few seconds, with no
-restart. In a crew, each machine labels its own spaces in its own `spaces.toml`.
+restart. In a crew, each machine labels its own groups in its own `spaces.toml`.
 
-### A folder for each space
+### A folder for each group
 
-When each space is one project, a launch from the dashboard should start in that project, not in
+When each group is one project, a launch from the dashboard should start in that project, not in
 your home folder. Name the folder in the same file, under the same registry name:
 
 ```toml
@@ -1028,59 +1338,64 @@ your home folder. Name the folder in the same file, under the same registry name
 "project-yt" = "~/projects/yt"
 ```
 
-A launcher row with no `cwd`, or a new space with an empty Where field, opens in the space's
+A launcher row with no `cwd`, or a new space with an empty Where field, opens in the group's
 folder. A row's own `cwd`, a folder typed in Where, and a pane's own folder all still win. The folder
 is absolute or starts with `~/`; a row with a `..` segment or a control character is dropped and
 logged. A folder that is not on disk at launch time falls back to home.
 
 ## Usage windows
 
-The dots beside the model show your 5-hour and 7-day limits for Claude and Codex, with no setup.
+The figures beside the model show the limits the agent itself reports for Claude and Codex, usually the 5-hour and 7-day ones. A plan that reports one limit shows one. A weekly limit for one model shows as `7d` and the model name (`7d Opus 30%`), and a row with more than three limits shows the first three and a count (`+1`). They read as a percentage of what is used (`7d 83%`) unless you choose dots in Settings, Chat and terminal, Context and limits. Off in the same place hides the whole line, the model name and the cost too, so no figure and no gap is left. Only the status items of tricks stay, because they follow the trick's own switch.
 
 ```bash
-# turn every source off
+# stop reading Codex's session files for its limits
 COLLIE_ACCOUNT_WINDOWS=0
-# turn on opencode and grok too, or name the ones you want
-COLLIE_ACCOUNT_WINDOWS=all
-COLLIE_ACCOUNT_WINDOWS=claude,codex
 ```
 
-Collie reads your Claude login file on this machine and asks Anthropic's usage endpoint, the same
-call Claude Code's /usage makes; nothing of the login is stored or sent elsewhere. Collie asks only
-while a pane of that harness is open, and it skips a login file that others may read (anything
-looser than `0600`) and a login that has expired. Codex sends no token: it reads its own files.
-Collie asks a vendor at most once in five minutes per agent, and after an HTTP 429 it waits as long as the `Retry-After` header says, and at least 15 minutes. The wait doubles on each 429 in a row, up to an hour, and the log says the real wait.
+Collie reads no login and asks no vendor for these numbers. It never opens, reads, copies or sends
+the login file of Claude Code, Codex or any other agent. Each figure is one the agent states on this
+machine.
 
-| form | what it turns on |
+- **Claude, always.** Claude Code hands the limits to its statusLine command on every answer,
+  for a Pro, Max or Ultra account. The statusLine Collie wraps writes them down, and the phone shows
+  them. With no wrapped statusLine Claude shows no limits: run `collie hooks install claude` where
+  you already have a statusLine ([Terminals](multiplexers.md#collie-writes-hooks-into-claudes-own-settings)).
+  An API-key, Bedrock or Vertex session has no limits to show. `COLLIE_ACCOUNT_WINDOWS` does not
+  turn these off: they cost no read of any login and no network call.
+- **Codex, on by default.** On a ChatGPT login Codex writes the limits into its own session files
+  (`$CODEX_HOME/sessions`, or `~/.codex/sessions`). Collie reads the end of the newest files from the
+  last two hours, while a Codex pane is open, at most once in five minutes. A Codex on an API key has
+  no limits to show.
+
+`COLLIE_ACCOUNT_WINDOWS` governs only the Codex source.
+
+| form | what it does |
 | --- | --- |
-| unset, `1`, `on`, `true`, `yes` | the default set: `claude` and `codex` |
-| `0`, `off`, `false`, `no` | nothing: no login or session file is read and nothing is asked |
-| `all` | every source: `claude`, `codex`, `opencode` and `grok` |
-| `claude,codex` | the harnesses you name, in any case and with spaces |
+| unset, `1`, `on`, `true`, `yes`, `all` | Collie reads Codex's limits |
+| `0`, `off`, `false`, `no` | Collie reads no Codex session file |
+| a list such as `codex` or `claude,codex` | Codex is read when the list names it |
 
-An id Collie does not know is dropped with a warning, and only the ids it knows are on, so a typo
-never turns on a source you did not name. In the config file, `[bridge] account_windows` takes
-`true` or `false`, a string with the same forms, or an array such as `["claude", "codex"]`.
+`claude` in a list is accepted and changes nothing, because Claude's limits come from its statusLine.
+An id Collie does not know is dropped with a warning, so a typo never turns on a source you did not
+name. `opencode` and `grok` were removed, because they read another program's login: in a list they
+are ignored, with a warning that says so. In the config file, `[bridge] account_windows` takes `true`
+or `false`, a string with the same forms, or an array such as `["codex"]`.
 
-Each source reads a different thing.
+> **Note.** Up to 1.31.0 Collie read your Claude login file to ask Anthropic for the limits, and it
+> could read the OpenCode Go and Grok logins too. That road is gone. Claude's limits now need the
+> wrapped statusLine, and OpenCode Go and Grok show no limits. pi and OMP show none yet either.
 
-- **Claude, on by default.** Collie reads `~/.claude/.credentials.json`, or `$CLAUDE_CONFIG_DIR/.credentials.json`, and asks `api.anthropic.com`.
-- **Codex, on by default.** Collie reads no login and asks nobody. On a ChatGPT login Codex writes the windows into its own session files (`$CODEX_HOME/sessions`, or `~/.codex/sessions`), and Collie reads the end of the newest files from the last two hours. A Codex on an API key has no windows to show.
-- **OpenCode Go, off by default.** When you turn it on, Collie reads the `opencode-go` entry of OpenCode's login store (`~/.local/share/opencode/auth.json`, or under `$XDG_DATA_HOME`) and asks `opencode.ai`. With no Go entry it asks nothing.
-- **Grok, off by default.** When you turn it on, Collie reads the login `grok login` keeps (`~/.grok/auth.json`, or under `$GROK_HOME`) and asks `cli-chat-proxy.grok.com` for your credits.
+`collie doctor` shows both in its `account-windows` row: where Claude's limits come from, and whether
+Codex is read.
 
-> **Note.** OpenCode Go and Grok follow the shape other tools use for these endpoints, and no live account has checked them yet. That is why they are off until you name them. pi and OMP show no windows here yet.
-
-`collie doctor` shows every source in its `account-windows` row: on or off, the file it reads and the host it asks. [Terminals](multiplexers.md#collie-writes-hooks-into-claudes-own-settings) has the statusLine road.
-
-The context dot needs no setting. For pi, OMP, Codex and OpenCode, Collie reads the tokens of the last turn from the session log. It reads the model's window from Codex's log, or from the harness's own model list on disk (pi's `models-store.json`, OMP's `models.db`, OpenCode's `~/.cache/opencode/models.json`). A model that list does not name gets no context dot; the model name still shows. The tag also shows the session's cost in dollars after the dots when the harness reports one: Claude Code through the wrapped status line, pi, OMP and OpenCode from their logs. Codex has none, so its tag shows no cost.
+The context figure needs no setting. For pi, OMP, Codex and OpenCode, Collie reads the tokens of the last turn from the session log. It reads the model's window from Codex's log, or from the harness's own model list on disk (pi's `models-store.json`, OMP's `models.db`, OpenCode's `~/.cache/opencode/models.json`). A model that list does not name shows the token count (`ctx 222k`) and no percentage, and the Dots view draws nothing for it; the model name still shows. The tag also shows the session's cost in dollars after the figures when the harness reports one: Claude Code through the wrapped status line, pi, OMP and OpenCode from their logs. Codex has none, so its tag shows no cost.
 
 ## Dark mode / light mode
 
 > **Note.** Collie follows your phone's appearance by default.
 
-To pin it, open **Settings → Appearance**, find the **Appearance** card under the **Theme** card, and pick
-**System**, **Light** or **Dark**. The [Theme](themes.md) card picks the colours; this card picks the light or
+To pin it, open **Settings → Look and feel**, find **Light or dark** under **Theme**, and pick
+**System**, **Light** or **Dark**. The [Theme](themes.md) setting picks the colours; this one picks the light or
 the dark half of them. The setting is
 stored **per device** in the browser rather than on the bridge. Your phone can remain on Dark while
 a laptop tracks the OS. The preference persists across reloads and PWA reinstalls on the same
@@ -1108,11 +1423,56 @@ This implementation has two practical consequences:
 > the background. iOS does not allow web apps to update this value dynamically. Run Collie directly
 > in the browser instead of as an installed PWA to avoid this limitation.
 
+## The community theme list
+
+Refresh in **Browse community themes** fetches the list from colliepwa.dev, unless you name
+another address for a test against a staged copy of the site:
+
+```bash
+# in your .env
+COLLIE_THEME_REGISTRY_URL=http://myhost:8834/themes/registry.json
+```
+
+The address takes `https://` to any host. Plain `http://` works only for this machine, a tailnet
+address (`100.64.0.0/10` or a `.ts.net` name) or a name without a dot. Any other value prints one
+warning when the bridge starts, and colliepwa.dev is used. A list fetched from one address is not
+shown under another, so the next Refresh fetches again. Leave it unset for normal use.
+
+## Math
+
+Math is off by default. To draw LaTeX as equations, a write device downloads the math engines to
+the host once, then each device picks its engine.
+
+1. Open **Settings → Look and feel → Math**.
+2. Tap **Download the math engines (about 4 MB)**, or pick **KaTeX** or **MathJax** to download and choose in one tap.
+3. Wait for the progress bar to finish; the engine you picked becomes the choice.
+
+The download is one file that holds both engines. The host keeps it in the `math` folder of its
+state folder, `~/.local/state/collie/math/` unless `COLLIE_STATE_DIR` moves it, and serves it to
+every paired device. Each device then picks **Off**, **KaTeX** or **MathJax** for itself. Nothing
+downloads until someone taps, and a read-only device cannot start the download.
+
+| Card says | What it means |
+| --- | --- |
+| The download did not finish | The connection to GitHub broke. Nothing was kept; tap again. |
+| The host is short of disk space | The host needs about five times the pack's size free. |
+| The download did not match the release | The file's hash is not the one the release lists. Nothing was kept. |
+| This build has no math engines to download | A development build. A build from source serves `web/dist/math/` instead. |
+
+To remove the engines, tap **Remove the math engines** on the same card. That deletes them from
+the host and sets this device to Off. Another device that chose an engine then shows formulas as
+their source until the engines are downloaded again.
+
+> **Note.** An update does not bring the engines along. After an update the card offers the
+> download again, and until then equations show as their TeX source.
+
+What the engines draw, and how to write an equation, is in [Equations](changes.md#equations).
+
 ## Zen mode
 
 > **Note.** Zen mode is off by default.
 
-Enable it in **Settings → Device → Zen mode** (stored per device in the browser). This adds a **Zen mode**
+Enable it in **Settings → Keys and touch → Zen mode** (stored per device in the browser). This adds a **Zen mode**
 option to the pane menu, under the ⋮ beside Find and History. Tapping it hides all Collie UI
 elements: the header, tab and pane strips, agent statusline, and composer docks. Only the terminal
 mirror remains visible. A floating button in the top-right corner or the Escape key restores the
@@ -1125,30 +1485,83 @@ The terminal mirror continues polling in Zen mode, and interactive buffer elemen
 functional. Prompt buttons, "Load older", and "Show entire history" controls stay available because
 they are part of the content stream rather than chrome.
 
+## Enter sends
+
+> **Note.** Enter stays a new line until you turn **Enter sends** on. Nothing changes by itself.
+
+To make Enter send the message, open **Settings → Keys and touch → Enter sends** and turn it on. The
+choice is stored per device and never leaves it.
+
+With the switch on, a physical keyboard's Enter sends the message and **Shift+Enter** adds a new
+line. The on-screen keyboard's Enter always adds a new line, so a tap on a phone never sends by
+mistake. Use the Send button there. **Ctrl+Enter** and **Cmd+Enter** send with the switch on or
+off, and they always did.
+
+The reply box of a durable agent follows the same switch. The full-screen editor, which opens from
+**Expand** for long text, keeps Ctrl+Enter and Cmd+Enter only, so Enter there is always a new line.
+
+Collie reads each Enter press to tell the two keyboards apart. A press counts as a physical
+keyboard's only when it names the Enter or numpad Enter key, no input method is composing text, the
+key is not held down, and the on-screen keyboard is not up. Any doubt leaves the new line.
+
+The first time Collie sees an Enter press from a real keyboard and you have not chosen, that Enter
+still adds its new line, and one line above the reply box says "Using a keyboard? Enter can send."
+**Turn on** switches it on. The close button switches it off. Either way the line does not come back
+on this device, and **Enter sends** in Settings still changes the choice.
+
+## Scroll closes the keyboard
+
+Open **Settings → Keys and touch → Scroll closes the keyboard** and turn it off to keep the on-screen
+keyboard up while you scroll back through a pane.
+
+With the switch on, the default, a one-finger scroll towards older text puts the keyboard away. The
+reply box keeps its draft, and a tap on it brings the keyboard back. With the switch off, the reply
+box keeps its focus through the scroll, so you can read back and go on typing. The choice is stored
+per device.
+
 ## Large screens
 
-> **Note.** On a tablet or an open Fold the pane screen shows several panes side by side. A phone held upright and flat is not changed.
+> **Note.** On a tablet or an open Fold the pane screen shows several panes side by side, and from 900 pixels wide the dashboard shows its Spaces in columns. A phone held upright and flat is not changed.
 
 The layout turns on for the pane screen when the screen is at least 600 CSS pixels wide and at least
 480 pixels tall. A phone held sideways is under 480 pixels tall, so it keeps the phone layout.
-To switch it off, open **Settings → Appearance → Large-screen layout** and pick **Off**. **Auto**,
+To switch it off, open **Settings → Look and feel → Large-screen layout** and pick **Off**. **Auto**,
 the default, turns it on where the screen is big enough. The choice is stored per device.
+
+The dashboard follows the same switch, from 900 pixels wide. The Spaces stand side by side in
+columns 384 pixels wide, as many as fit (two at 900 pixels, three at 1280, four at 1920, six at most).
+The tab bar at the foot is gone. A header spans the window, at the height of a pane's top strip, and
+the views are a control in it: Crew when you have a crew, Dashboard, Files, and then your tricks'
+items. Asks is a button beside Actions, and **New** is the last button of the row with the counts
+and the filters, a row that stays in view while you scroll. A band at the top repeats every session that
+needs you or finished unseen, as a card with its question. A session in the band also keeps its row
+in its Space, so nothing moves out of place. The band closes when nothing waits, and the
+**needs you** switch hides it, because the columns then show only those sessions. Narrower than 900
+pixels, and with **Off**, the dashboard is the one narrow list, with its tab bar at the foot. When
+there is nothing to show yet, for example before pairing or before the first agent, the screen is
+one centred block.
 
 The layout has three parts.
 
 - **The sidebar.** It lists your panes, the same list the pane switcher shows. The button in its top
   row folds it to a narrow rail of icons, and the choice is kept on this device. The ColliePWA mark
-  in the top row goes home. **New space** and **Settings** sit at its foot.
+  in the top row goes home. Under it, one block stays at the top while the list scrolls: the filter
+  field, and a row with the count of what needs you and the three list views. While you filter, the
+  field shows how many rows match, such as `3 of 14`. **New space** and **Settings** sit at its foot.
 - **The row of panes.** Each space keeps its own row, and the row scrolls sideways. Tap a pane in
-  the sidebar to show it. Hold it (right-click with a mouse) for **Open here**, which replaces the
+  the sidebar to show it. Hold it and lift (right-click with a mouse) for **Open here**, which replaces the
   pane you are in, or **Open beside**, which adds it next to that pane. You can also drag a pane
-  into the row. **Remove from view** takes a pane out of the row. The agent keeps running.
-- **The space header.** It holds the space's name, its tabs and a **+** for a new tab. Hold a tab
+  into the row: hold it until it presses in, then move it (with a mouse, just drag it). **Remove from view** takes a pane out of the row. The agent keeps running.
+- **The space header.** It holds the space's name, its tabs and a **+** for a new tab. A long name
+  takes at most a third of the bar and ends in an ellipsis, and the tabs start a small gap after it;
+  point at it to read the whole name. Hold a tab
   (right-click with a mouse) to **Rename** it or **Close tab**, as on the phone. Closing the tab you
-  work in moves you to a pane of the tab beside it. Its two buttons, or a vertical swipe, move to the space
-  above or below.
+  work in moves you to a pane of the tab beside it. The Actions button opens [Actions](sessions.md#actions).
+  Two arrow buttons, or a vertical swipe, move to the space above or below.
+  The name is a button: it opens the dashboard at this space, with its column in view and the focus on its
+  first row, and `prefix+o` does the same.
 
-Each pane has a width: **1/2**, **4/5** or **Full** of the row. A pane is never narrower than 360
+Each pane has a width: **1/2**, **4/5** or **Full** of the row. A pane is never narrower than 440
 pixels, so a width that would make it narrower is not offered. When the row cannot hold two panes at
 that size, every pane is **Full** width and the control is hidden. The row snaps to the start of a
 pane when you stop scrolling, and a scroll to the side never goes back a page in the browser. The row
@@ -1157,11 +1570,50 @@ with **Open here** (the pane becomes the last one in the row). It also offers **
 space**, which opens the New page on that pane's machine and folder and adds the agent as a new tab
 of this space, next to the pane you are in, and **New agent in a new space**.
 
+A tap on **1/2**, **4/5** or **Full**, or on the Narrower pane and Wider pane shortcuts, grows or
+shrinks the pane on a spring that starts fast and settles in about a third of a second. The panes
+beside it and the row's scroll move with it in the same motion, and a second tap during the motion
+carries it on. The pane ends at the same width and in the same place as with no motion. A device set
+to reduce motion, and a foldable held as a book, change at once.
+
 Every pane has its own belt, except when you hold a foldable like a laptop (see below). The pane you
 work in has a frame and the reply box. A tap on another pane's belt acts on that pane and moves you
 there. Tap the pane to move without acting.
 
+The sidebar and the tab strip sit one step darker than the page. A pane without focus stays on the
+page, and the pane you work in is the lightest surface, with a soft frame, also when it is the only
+pane. A theme may set the two grounds, `surface-recess` and `surface-paper`, and gets them from its
+own colours when it does not ([Themes](themes.md)). The phone looks as before.
+
 The layout is kept on this device only, and Back and shared links work as before.
+
+**Sheets.** From 900 pixels wide, with the screen flat, a sheet opens as a panel in the middle of the
+window with four round corners, not as a strip at the bottom edge. That holds for a session's menu,
+the Attachment view, the Rename box and every other sheet. Close one with Escape, its close button or a
+click beside it. There is no handle to pull. A picture opens as wide as it is, up to most of the
+window. A menu that opens from its button, the three dots of a session, a tab or a space, opens
+beside that button and does not darken the page. A phone, a small tablet, a folded foldable and
+**Off** keep the sheet from the bottom.
+
+**Settings.** From 900 pixels wide the eleven pages of Settings stand in a list at the left edge of
+the window, like the sidebar beside your panes, with the search above them, and the page you chose
+opens beside it. The list stays in view while you change a setting, and the arrow keys walk it. One
+header spans the window: Back leaves Settings for the page you opened it from, and on a page one
+level down or more the header names the path, such as Tricks / CI. Every address keeps working, and
+the browser's Back returns to the page before. Settings itself opens Updates and about while a
+release waits, and Look and feel otherwise. A phone, a tablet and **Off** keep Settings as one page
+with the index of its pages.
+
+**Search Settings.** The field at the top of Settings, on the index and above the list, finds a
+setting by its name. A setting on a page opens that page at the setting and marks it. A setting
+that lives in a pane, in the Files and Changes views or on the New page is found too, and the
+result says where it is, for example "In a pane: the ⋮ menu, then Pane settings". A setting that
+shows only in some states, such as the Hands-free voice switch, says what it waits for. Enter opens
+the first result, and Escape clears the field. With a keyboard, `/` puts the cursor in the field while no
+text field has the focus.
+
+**Keyboard.** A desktop browser can drive all of this from the keyboard, the way Herdr is driven:
+`Ctrl+B`, then one key ([Keyboard shortcuts](keyboard-shortcuts.md)).
 
 **Foldables.** On a foldable held half open, Chrome and Samsung Internet split the screen at the fold.
 Held like a laptop, the conversation stays above the fold, and the belt and a taller reply box sit
@@ -1176,7 +1628,7 @@ open in one half and the pane fills the other. Other browsers show the flat layo
 A gesture moves you between panes and spaces, on a phone and in the large-screen layout. Left and
 right go to the previous and next pane of the space, in the switcher's order. Up and down go to the
 previous and next space. At the first or last pane or space, a move stays put. Choose the method in
-**Settings → Appearance → Pane navigation**. A change shows the next time a pane opens.
+**Settings → Keys and touch → Pane navigation**. A change shows the next time a pane opens.
 
 | Method          | How it works                                                                                                                                                                                                                                                                        |
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -1210,10 +1662,25 @@ menu and tap **Terminal view**. The choice is one setting for the whole device, 
 browser, and a device that already chose the terminal keeps it. **Chat view** in the same menu
 switches back.
 
+A progress line Claude Code prints to you in the middle of a turn, `● … · summary` in the
+terminal, shows in Chat as a quiet line in grey behind a small dot, not behind the Thinking fold.
+The recap Claude Code prints when you come back to an idle session, `※ recap: …` in the terminal,
+shows in Chat too, in grey under the label **Recap**. To stop the recaps, turn them off in Claude
+Code's `/config`.
+
 When you queue a message while Claude Code works, Chat shows it on a **Waiting to send** card, and
 the card's **Send now** button sends the whole queue to the running turn at once. Only Claude Code
 offers it, because the button presses Ctrl+Enter, the key that agent defines for this. The button is
 hidden on a read-only device and on a saved copy.
+
+On Claude Code the same card also has an **Edit** button, left of **Send now**. It takes all the
+waiting messages out of the agent's queue and puts them into Collie's message box, in the order they
+waited, above any text you had already typed there. Change them and send them as a new message.
+Collie presses Up, Claude Code's own key for this, once, and reads the session log to check that the
+queue came back. When a message went out in that moment, Collie says "It already went out." and
+types nothing. When it cannot tell, it says "The text may have reached the agent. Read the chat." A
+message with a picture or a pasted block cannot come back whole, so Edit refuses it and presses
+nothing. Edit is hidden where Send now is hidden, and needs no setting.
 
 Most other agents, OMP and pi among them, write nothing about a queued message into their log until
 the turn ends. For them Chat draws the messages Collie itself queued on the same **Waiting to send**
@@ -1224,7 +1691,30 @@ When Collie can no longer tell where a queued message went, the card says **Not 
 of disappearing. That happens when the agent sits idle with an empty box twice in a row, or after 30
 minutes without a running turn. Its **Discard** button removes the card and sends nothing.
 
-The display gear has a **Stretchtext replies** switch, off by default. With it on, Chat, the full reply card and History show a reply written with the cc-stretch plugin as its short form, and a tap on a phrase opens it. A `{{name}}` without a bar shows as `name`.
+The **Short form of long replies** switch, in the pane's Display sheet and in **Settings → Chat and terminal**, is off by default. With it on, Chat, the full reply card and History show a reply written with the cc-stretch plugin as its short form, and a tap on a phrase opens it. A `{{name}}` without a bar shows as `name`.
+
+**Suggested prompts.** When an agent has finished its turn and offers a next prompt, Chat shows up to three of them as chips above the message box, under the label **Suggested**. A tap puts the text into the box and puts the cursor there. It never sends: you read it, change it and send it yourself. Claude Code draws such a prompt in grey in its empty input box; a Herdr pane can also carry up to three as its `suggestion_1` to `suggestion_3` tokens. The chips wait while the agent works, while a question stands on the screen, and while the soft keyboard is open. To turn them off, open **Settings → Chat and terminal** and switch off **Suggested prompts**. The switch is on by default and belongs to the device.
+
+**Pinned messages.** Tap a message, a reply, a thinking block or a tool card in Chat, then its **⋯**,
+**Message actions**, which shows at the block's top right. The **⋯** opens a sheet with **Pin** (or
+**Unpin**), **Copy text** and **Select text**. The tap that shows the **⋯** does not open the keyboard. A
+hold on the block opens the same sheet at once. The **⋯** hides again after 4 seconds or on a tap elsewhere.
+
+On a phone a Chat block does not select text, so that the hold always opens the sheet. To select part of a
+block, choose **Select text** in its sheet. A second sheet opens with the block's text, where the system's own
+selection works. Its **Copy all** button copies the whole text. **Copy text** and every Copy button in Chat
+flash the text they copied for a moment. On a desktop the
+**⋯** shows while the pointer is over the block, and a right click opens the sheet at once. A pinned block
+carries a small pin mark. A pin is a
+copy: the machine that owns the pane keeps the text in a file under its state folder, one file for each
+session, so a pin outlives the pane, a restart of the bridge and the paging of Chat, and a reopened
+session shows its pins again. The machine copies the block from its own log and never stores what the
+phone sends. A session keeps at most 100 pins, and a tool card pins with its name, its input and its
+result as Chat shows them, capped as Chat caps them. A pin is a copy that outlives the log, and every
+paired device can read it, tool results included. Unpin it to delete the copy. A reply that is still
+being written, a picture, a shell pane, a read-only device, a saved copy and a machine on a build
+older than 1.28.0 offer no Pin. On a crew, a member keeps its own pins and the phone reaches them
+through the lead.
 
 One thing in Chat is known to be incomplete. Hermes can remove a turn from its log after Collie
 read it, for example when it compacts. Chat then keeps showing that turn until the session is read
@@ -1237,7 +1727,7 @@ cannot work this out.
 | Multiplexer | What reports the session | Chat works for |
 | --- | --- | --- |
 | Herdr | The matching Herdr integration for that agent, installed once with `herdr integration install <agent>` (for example `claude`, `codex`, `opencode`, `pi`, `omp`, `grok`, `hermes`), then restart the agent | Every agent that has an integration and a session log Collie reads |
-| tmux, zellij, Tern (experimental) | Collie's [beacon hooks](multiplexers.md#agent-beacons-optional-linux) | Claude Code only, after `collie hooks install claude` |
+| tmux, zellij, Tern, Rex (experimental) | Collie's [beacon hooks](multiplexers.md#agent-beacons-optional-linux) | Claude Code, after `collie hooks install claude`; Codex, after `collie hooks install codex --native` (on macOS, or for two Codex in one folder, started as `codex --no-daemon`) |
 | tuios | The tuios daemon | The agents the daemon reports |
 
 OpenClaw needs no Herdr integration for Chat. Herdr does not pass an OpenClaw session on, so Collie
@@ -1254,15 +1744,24 @@ session has no Chat or History. Set `kiro_root` when Kiro keeps its sessions som
 dsh-tui needs no Herdr integration for Chat. It reports its state to Herdr itself, but Herdr does
 not pass its session on, so Collie asks the kernel which session lock (`session.lock`, held with
 `flock`) the pane's foreground dsh process holds, and reads that session's log under
-`$DSH_HOME/sessions`, or `~/.dsh/sessions`, compressed or plain. This works on Linux only, where
-`/proc/locks` lists every lock and who holds it; elsewhere a dsh-tui pane keeps its terminal view.
-Set `dsh_root` when dsh keeps its sessions somewhere else.
+`$DSH_HOME/sessions`, or `~/.dsh/sessions`, compressed or plain. This works on Linux, where
+`/proc/locks` lists every lock and who holds it, and on macOS, where Collie asks `lsof` which files
+the process holds open, and those of the processes in its group. On Windows, or on a Mac without
+`lsof`, a dsh-tui pane keeps its terminal view. Set `dsh_root` when dsh keeps its sessions somewhere
+else.
+
+Grok needs no Herdr integration for Chat either. Collie reads the list of live sessions Grok keeps
+(`active_sessions.json`, in `$GROK_HOME` or `~/.grok`) and takes the one its process holds. When the
+list does not name the process, Collie asks `lsof` which `chat_history.jsonl` the process holds open.
+That works on Linux and macOS, not on Windows. When two Grok panes sit in one folder, a pane that
+the list does not name yet keeps its terminal view rather than show the other pane's chat.
 
 Antigravity CLI (`agy`, which Herdr may also call `antigravity`) needs no Herdr integration for Chat
-either. Collie asks `lsof` which `presence/<uuid>.lock` file the pane's foreground agy process holds,
-and reads that conversation from `conversations/<uuid>.db` under `~/.gemini/antigravity-cli`,
+either. Collie asks which `presence/<uuid>.lock` file the pane's foreground agy process holds, and
+reads that conversation from `conversations/<uuid>.db` under `~/.gemini/antigravity-cli`,
 read-only, or from its `transcript.jsonl` when the database is empty. It never guesses the newest
-conversation in a folder. This needs `lsof` on the machine, so it works on Linux and macOS, not on
+conversation in a folder. On Linux, Collie reads `/proc/locks` without needing `lsof` or extra privileges;
+on macOS, it asks `lsof` which files the process holds open. This works on Linux and macOS, not on
 Windows; without it an agy pane keeps its terminal view. Set `agy_root`, or `COLLIE_AGY_ROOT`, when
 Antigravity keeps its home somewhere else.
 
@@ -1329,7 +1828,7 @@ Right after you return to the app, the first poll that gets no answer does not c
 Tailscale link can need a moment to come back, so the phone asks again half a second later, and
 shows the bar only when that poll gets no answer too.
 
-**Keep chat on this phone**, in **Settings → Device**, sets how long the Chat turns stay on the phone:
+**Keep chat on this phone**, in **Settings → Privacy and data**, sets how long the Chat turns stay on the phone:
 
 | Value | What it does |
 | --- | --- |
@@ -1347,7 +1846,7 @@ terminal view, the only offline copy is that terminal text.
 ## Changes
 
 The [Files screen](changes.md) shows what an agent changed in its workspace's git repos, under its
-**Changes** segment. Two per-device settings decide how far it looks for repos, in **Settings → Device → Changes**:
+**Changes** segment. Two per-device settings decide how far it looks for repos, in **Settings → Dashboard and projects → Changes**:
 
 | Setting | Default | What it does |
 | --- | --- | --- |
@@ -1358,7 +1857,7 @@ See [Which folder, and which repos](changes.md#which-folder-and-which-repos) for
 
 ## Language
 
-Collie's interface is available in twelve languages. Configure this under **Settings → Appearance → Language**.
+Collie's interface is available in twelve languages. Configure this under **Settings → Look and feel → Language**.
 
 - English
 - Deutsch

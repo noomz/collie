@@ -45,8 +45,9 @@
 //
 // Pure: no DOM, no Bun API, no harness name. One log and one context always give one Surface.
 
-import { readCuesFor, runningSign, type CueRead } from "./cues";
-import { coveredFrame, findInputFrame, frameEdge, overlayInRows, rowText, type Frame, type FrameRow, type IdleProfile } from "./frame";
+import { signInShown } from "./secret-field";
+import { edgeListHolds, readCuesFor, runningSign, type CueRead } from "./cues";
+import { coveredFrame, dialogRowShown, findInputFrame, frameEdge, otherScreenUnder, overlayInRows, pastPrompt, rowText, type Frame, type FrameRow, type IdleProfile } from "./frame";
 import { LOST_STOP_READS, LOST_STOP_SPAN_MS, SETTLE_MS, type EdgeKind } from "./edges";
 import { isFree, type Ask, type Surface, type SurfaceComposer, type SurfaceModal, type SurfaceReason, type SurfaceTurn } from "./surface";
 
@@ -256,21 +257,51 @@ export function endsInsideFrame(rows: readonly FrameRow[], idle: IdleProfile): b
   return edge === "top" || edge === "bottom";
 }
 
+/**
+ * What the box holds, as the Surface claims it: `unknown` with no box or one a key cannot reach
+ * (`blocked`), `empty` for an empty box or its placeholder, else `draft`. A box at its scroll height
+ * may hide text above its view (`frame.scrolled`), so it is never empty, whatever its rows in view
+ * hold: a person's draft that ends in blank rows shows only blank rows there.
+ */
+function composerOf(frame: Frame | null, blocked: boolean): SurfaceComposer {
+  if (frame === null || blocked) return "unknown";
+  if (frame.scrolled === true) return "draft";
+  return frame.placeholder || frame.interior.text.length === 0 ? "empty" : "draft";
+}
+
+/**
+ * The input frame of a screen read ({@link findInputFrame}), with one more rule for a box scrolled past
+ * its prompt row ({@link pastPrompt}): it stands only where the screen read without it shows no dialog
+ * cue. Its anchors are an edge with a label and a plain rule, which a transcript row (an echo of such a
+ * box) and a rule may also draw over a dialog; there the screen reads as it does with no box at all, so
+ * a dialog under it is never read as "no dialog". A box with its prompt row in view is taken as before.
+ */
+export function inputFrameOf(rows: readonly FrameRow[], idle: IdleProfile): Frame | null {
+  const found = findInputFrame(rows, idle);
+  if (found === null || !pastPrompt(found)) return found;
+  return readCuesFor(rows, null, idle).strength === "none" ? found : null;
+}
+
 /** The Surface of one screen read, before time is applied. */
 export function surfaceOfScreen(input: ScreenInput, idle: IdleProfile | null): SurfaceRead {
   if (input.rows === null) {
     return { surface: { revision: input.revision, turn: "unknown", modal: "unknown", composer: "unreachable" }, frame: null, cues: null };
   }
   const rows = input.rows;
-  const found = idle === null ? null : findInputFrame(rows, idle);
+  const found = idle === null ? null : inputFrameOf(rows, idle);
   const cues = readCuesFor(rows, found, idle);
   // A dialog drawn in the box's place (`idle.dialogsInBox`) hides the box: the screen makes no claim about it.
   const frame = idle?.dialogsInBox === true && cues.strength === "strong" ? null : found;
 
-  const turn: SurfaceTurn = frame === null || idle === null ? "unknown" : runningSign(rows, frame, idle.runningRows) ? "running" : "idle";
+  const turn: SurfaceTurn = frame === null || idle === null ? "unknown" : runningSign(rows, frame, idle.runningRows, idle.volatile.below.commandList) ? "running" : "idle";
 
-  // A dialog the profile names drawn over the screen above a live box (`idle.overlayRows`).
-  const covered = frame !== null && idle !== null && coveredFrame(rows, frame, idle);
+  // A dialog the profile names drawn over the screen above a live box (`idle.overlayRows`), or a command
+  // list in the box's edge run that is not the box's own typeahead: Enter acts on it (`commandList.inEdgeRun`).
+  const covered = frame !== null && idle !== null && (coveredFrame(rows, frame, idle) || edgeListHolds(rows.map(rowText), frame, idle, rows));
+  const unreadDialog = frame === null && found === null && idle !== null && dialogRowShown(rows, idle);
+  // A row under the box the profile names as another screen's (`idle.volatile.below.otherScreens`): the keys
+  // do not reach the conversation's box, so the screen is never free (the protocol refuses there at S0).
+  const otherScreen = frame !== null && idle !== null && otherScreenUnder(rows, frame, idle);
   let modal: SurfaceModal;
   // A box that reads as a wrapped draft but for a row cut by an ellipsis (`cutWrap`, cues.ts `draftWrap`)
   // is unreadable: a draft or a menu cut to the box's width. No ask from it either, since a tap's Enter
@@ -280,32 +311,46 @@ export function surfaceOfScreen(input: ScreenInput, idle: IdleProfile | null): S
   else if (cues.strength === "strong") modal = "unreadable";
   // No frame, and a row the profile names (`idle.overlayRows`) in the cues' cluster: a full-screen picker.
   else if (frame === null && found === null && idle !== null && cues.strength !== "none" && overlayInRows(rows, cues.cluster, idle)) modal = "unreadable";
+  // No box, and a row the profile names as a dialog it does not read (`idle.dialogRows`): a screen that
+  // names no key, so no cue reads it (Claude Code's first-run theme step when no grammar read its list;
+  // the theme grammar's ask wins above).
+  else if (unreadDialog) modal = "unreadable";
   else if (cues.strength === "weak") modal = "unknown";
   else if (covered) modal = "unreadable";
+  else if (otherScreen) modal = "unreadable";
   else if (frame !== null) modal = "none";
   else modal = "unknown";
 
   // Under a panel that takes the keys the box is not what a key reaches, so the screen claims nothing
   // of it: a panel's dismiss hint over the box, or a dialog the profile names over it.
-  const composer: SurfaceComposer =
-    frame === null || cues.panelFoot === true || cues.cutWrap === true || covered ? "unknown" : frame.placeholder || frame.interior.text.length === 0 ? "empty" : "draft";
+  const composer = composerOf(frame, cues.panelFoot === true || cues.cutWrap === true || covered);
 
   let reason: SurfaceReason | undefined;
   // Torn is a read cut inside the box. A whole box the dialog rule hid above is not one: its strong cue
   // already keeps it from free, and the person may check the screen and confirm.
   if (found === null && idle !== null && endsInsideFrame(rows, idle)) reason = "torn";
-  else if (cues.cutWrap === true || (frame === null && input.ask === null && cues.strength === "none")) reason = "no-match";
+  else if (cues.cutWrap === true || (frame === null && input.ask === null && cues.strength === "none" && !unreadDialog)) reason = "no-match";
 
-  const surface: Surface = reason === undefined ? { revision: input.revision, turn, modal, composer } : { revision: input.revision, turn, modal, composer, reason };
+  const read: Surface = reason === undefined ? { revision: input.revision, turn, modal, composer } : { revision: input.revision, turn, modal, composer, reason };
+  // A sign-in field (`idle.frame.secret`) the screen can claim: the phone names it and keeps no draft of it.
+  // Where no layout read it (a box that is no ordinary one, or none at all), a row the profile names
+  // (`idle.signInRows`) still names it: the read stays as it is, so nothing is offered that was not,
+  // but a code typed for it keeps no draft and no line (fail closed).
+  const claimed = frame?.secret !== undefined && composer !== "unknown";
+  const named = !claimed && idle !== null && (frame === null || frame.secret !== undefined) && signInShown(rows.map(rowText), idle);
+  const surface: Surface = claimed || named ? { ...read, field: "secret" } : read;
   return { surface, frame, cues };
 }
 
 /** A stale Surface: every claim only the screen may make becomes unknown. An ask or `unreadable`
- *  stays, since neither is ever free. */
+ *  stays, since neither is ever free. So does a sign-in field (`field: "secret"`): a stale read never
+ *  downgrades it, so a code typed while the read is old keeps no draft and no line (fail closed). A
+ *  stale read never adds one either; the next fresh read decides it again. */
 function staled(surface: Surface): Surface {
   const modal: SurfaceModal = surface.modal === "none" ? "unknown" : surface.modal;
   const composer: SurfaceComposer = surface.composer === "unreachable" ? "unreachable" : "unknown";
-  return { revision: surface.revision, turn: "unknown", modal, composer, reason: "stale" };
+  const stale: Surface = { revision: surface.revision, turn: "unknown", modal, composer, reason: "stale" };
+  return surface.field === "secret" ? { ...stale, field: "secret" } : stale;
 }
 
 /**

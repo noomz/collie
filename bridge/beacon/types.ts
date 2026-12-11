@@ -215,4 +215,19 @@ export interface EdgeRecord {
    * older emitter, from every other edge, and from a start that named none (`claude -p` sends none).
    */
   readonly model?: string;
+  /**
+   * How the session began, as the harness's start hook names it (`startup`, `resume`, `clear`,
+   * `compact`, `fork`), on a start edge only. The router reads it to tell a new conversation from a
+   * resumed one (`bridge/surface/edges.ts` `promptStateAfter`). A short lower-case word; a value that is
+   * not one is dropped at the emitter and at the parser. Absent from an older emitter, from every other
+   * edge, and from a start that named none. Nothing else of the payload rides: no transcript path, no prompt.
+   */
+  readonly source?: string;
+  /**
+   * The agent session the hook's payload named (`session_id`), on every edge of the session's own (never a
+   * tool edge). The router keeps it per pane (`bridge/surface/edges.ts` `agentSessionOf`), so the reminder of
+   * open asks answers only that session (.adr/0178). Pattern-checked ({@link AGENT_SESSION_ID} in parse.ts);
+   * absent from an older emitter and from a payload that named none.
+   */
+  readonly session?: string;
 }

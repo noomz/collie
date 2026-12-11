@@ -23,6 +23,11 @@ export interface CommandListRead {
   readonly first: number;
   readonly last: number;
   readonly entries: readonly string[];
+  /**
+   * The other name the pointed entry carries (the pattern's `alias` group), with the lead in front:
+   * the list shows `/clear (new)` for a typed `/new`. Absent when the pointed entry names none.
+   */
+  readonly pointedAlias?: string;
 }
 
 interface CompiledCommandList {
@@ -35,6 +40,8 @@ interface CompiledCommandList {
   readonly above: boolean;
   readonly inside: boolean;
   readonly pointerBold: boolean;
+  readonly pointerFill: boolean;
+  readonly inEdgeRun: boolean;
   readonly footer: { readonly pattern: RegExp; readonly maxRows: number } | null;
   readonly notForText: RegExp | null;
 }
@@ -55,6 +62,8 @@ function listPatterns(list: CommandListRows): CompiledCommandList {
     above: sides.includes("above"),
     inside: sides.includes("inside"),
     pointerBold: list.pointerBold === true,
+    pointerFill: list.pointerFill === true,
+    inEdgeRun: list.inEdgeRun === true,
     footer: list.footer === undefined ? null : { pattern: new RegExp(list.footer.pattern, "u"), maxRows: list.footer.maxRows },
     notForText: list.notForText === undefined ? null : new RegExp(list.notForText, "u"),
   };
@@ -72,7 +81,7 @@ function isBlank(text: string): boolean {
 }
 
 /** One row of a command list: the pointed entry or another entry, each with its command, a row that is no entry, or none of them. */
-type ListRow = { readonly kind: "pointer" | "entry"; readonly command: string } | { readonly kind: "wrapped" } | null;
+type ListRow = { readonly kind: "pointer" | "entry"; readonly command: string; readonly alias: string | null } | { readonly kind: "wrapped" } | null;
 
 /**
  * Whether a styled row paints `command` bold: a `pointerBold` list's pointer (absent row = no
@@ -84,17 +93,58 @@ function paintsBold(row: FrameRow | undefined, command: string): boolean {
   if (row === undefined) return false;
   return row.segments.some((segment) => {
     if (segment.bold !== true) return false;
-    const text = segment.text.trim();
-    return text === command || text.startsWith(`${command} `);
+    return runOf(segment.text, command);
   });
 }
 
-function listRow(text: string, patterns: CompiledCommandList, row?: FrameRow): ListRow {
-  if (!patterns.pointerBold) {
+/** Whether a run's text is the command `command`, alone or followed by a space (its description). */
+function runOf(text: string, command: string): boolean {
+  const trimmed = text.trim();
+  return trimmed === command || trimmed.startsWith(`${command} `);
+}
+
+/** The background of the cell in column `column` (a UTF-16 index into the row's text), or undefined. */
+function backgroundAt(row: FrameRow, column: number): string | undefined {
+  let at = 0;
+  for (const segment of row.segments) {
+    if (column < at + segment.text.length) return segment.bg;
+    at += segment.text.length;
+  }
+  return undefined;
+}
+
+/**
+ * Whether a styled row paints `command` on a background other than the box's own fill: a
+ * `pointerFill` list's pointer (absent row = no pointer). The fill is what the box's top edge row
+ * `fill` paints in the column where the command starts, so the app's own background beside the box
+ * never stands for it. A command cell with no background, or no top edge row at hand, is no pointer.
+ */
+function paintsFill(row: FrameRow | undefined, text: string, command: string, fill: FrameRow | undefined): boolean {
+  if (row === undefined || fill === undefined) return false;
+  const column = text.indexOf(command);
+  if (column < 0) return false;
+  const background = backgroundAt(row, column);
+  return background !== undefined && background !== backgroundAt(fill, column);
+}
+
+/**
+ * The other name a list row's match carries (the `alias` group), spelled as the command is: the lead
+ * and the command's own leading marks (`/` of `/clear`) in front, as a list shows `/clear (new)` for
+ * `/new`. Null with none.
+ */
+function aliasOf(match: RegExpExecArray, lead: string): string | null {
+  const alias = match.groups?.["alias"];
+  if (alias === undefined || alias.length === 0) return null;
+  const marks = /^[^\p{L}\p{N}]*/u.exec(match.groups?.["command"] ?? "")?.[0] ?? "";
+  return lead + marks + alias;
+}
+
+function listRow(text: string, patterns: CompiledCommandList, row?: FrameRow, fill?: FrameRow): ListRow {
+  if (!patterns.pointerBold && !patterns.pointerFill) {
     const head = patterns.pointer.exec(text);
     if (head !== null) {
       const command = head.groups?.["command"];
-      return command === undefined ? null : { kind: "pointer", command: patterns.lead + command };
+      return command === undefined ? null : { kind: "pointer", command: patterns.lead + command, alias: aliasOf(head, patterns.lead) };
     }
   }
   const entry = patterns.entry.exec(text);
@@ -102,7 +152,8 @@ function listRow(text: string, patterns: CompiledCommandList, row?: FrameRow): L
     const command = entry.groups?.["command"];
     if (command === undefined) return null;
     const named = patterns.lead + command;
-    return { kind: patterns.pointerBold && paintsBold(row, named) ? "pointer" : "entry", command: named };
+    const pointed = patterns.pointerBold ? paintsBold(row, named) : patterns.pointerFill && paintsFill(row, text, command, fill);
+    return { kind: pointed ? "pointer" : "entry", command: named, alias: aliasOf(entry, patterns.lead) };
   }
   if (patterns.wrapped.test(text)) return { kind: "wrapped" };
   return null;
@@ -122,14 +173,20 @@ function footerFrom(texts: readonly string[], at: number, footer: CompiledComman
   return true;
 }
 
+/** A list read with the pointed entry's other name ({@link CommandListRead.pointedAlias}) when it carries one. */
+function withAlias(read: CommandListRead, alias: string | null): CommandListRead {
+  return alias === null ? read : { ...read, pointedAlias: alias };
+}
+
 /**
  * The list under the bottom edge `bottom`: the first row under it is an entry, every other non-blank
  * row is an entry or a row that is no entry, at most one carries the pointer, and the list runs to the
  * screen's last row, or to the profile's footer under it. Anything else there (a dialog, a status row
  * the profile does not name, a second pointer, a gap right under the edge) is no list.
  */
-function listUnder(texts: readonly string[], bottom: number, patterns: CompiledCommandList, rows?: readonly FrameRow[]): CommandListRead | null {
+function listUnder(texts: readonly string[], bottom: number, patterns: CompiledCommandList, rows?: readonly FrameRow[], fill?: FrameRow): CommandListRead | null {
   let pointed: string | null = null;
+  let alias: string | null = null;
   const entries: string[] = [];
   let last = bottom;
   for (let i = bottom + 1; i < texts.length; i++) {
@@ -138,7 +195,7 @@ function listUnder(texts: readonly string[], bottom: number, patterns: CompiledC
       if (entries.length === 0) return null;
       continue;
     }
-    const row = listRow(text, patterns, rows?.[i]);
+    const row = listRow(text, patterns, rows?.[i], fill);
     if (row === null) {
       if (entries.length > 0 && footerFrom(texts, i, patterns.footer)) break;
       return null;
@@ -149,12 +206,13 @@ function listUnder(texts: readonly string[], bottom: number, patterns: CompiledC
       if (row.kind === "pointer") {
         if (pointed !== null) return null;
         pointed = row.command;
+        alias = row.alias;
       }
       entries.push(row.command);
     }
     last = i;
   }
-  return entries.length === 0 ? null : { pointed, side: "under", first: bottom + 1, last, entries };
+  return entries.length === 0 ? null : withAlias({ pointed, side: "under", first: bottom + 1, last, entries }, alias);
 }
 
 /**
@@ -162,21 +220,21 @@ function listUnder(texts: readonly string[], bottom: number, patterns: CompiledC
  * up to the first blank row or a row that is no entry, pointer or wrapped row. It opens on an entry; a
  * wrapped row over its first entry belongs to the transcript. At most one entry carries the pointer.
  */
-function listAbove(texts: readonly string[], top: number, patterns: CompiledCommandList, styled?: readonly FrameRow[]): CommandListRead | null {
+function listAbove(texts: readonly string[], top: number, patterns: CompiledCommandList, styled?: readonly FrameRow[], fill?: FrameRow): CommandListRead | null {
   const rows: { at: number; row: Exclude<ListRow, null> }[] = [];
   for (let i = top - 1; i >= 0; i--) {
     const text = texts[i]!.trimEnd();
     if (isBlank(text)) break;
-    const row = listRow(text, patterns, styled?.[i]);
+    const row = listRow(text, patterns, styled?.[i], fill);
     if (row === null) break;
     rows.unshift({ at: i, row });
   }
   while (rows.length > 0 && rows[0]!.row.kind === "wrapped") rows.shift();
   if (rows.length === 0) return null;
-  const pointers = rows.flatMap(({ row }) => (row.kind === "pointer" ? [row.command] : []));
+  const pointers = rows.flatMap(({ row }) => (row.kind === "pointer" ? [row] : []));
   if (pointers.length > 1) return null;
   const entries = rows.flatMap(({ row }) => (row.kind === "wrapped" ? [] : [row.command]));
-  return { pointed: pointers[0] ?? null, side: "above", first: rows[0]!.at, last: top - 1, entries };
+  return withAlias({ pointed: pointers[0]?.command ?? null, side: "above", first: rows[0]!.at, last: top - 1, entries }, pointers[0]?.alias ?? null);
 }
 
 /**
@@ -186,11 +244,12 @@ function listAbove(texts: readonly string[], top: number, patterns: CompiledComm
  * dialog's rows, a second pointer — is no list: those rows stay the draft's, and every other read
  * of the box goes on as before.
  */
-function listInside(texts: readonly string[], prompt: number, bottom: number, patterns: CompiledCommandList, rows?: readonly FrameRow[]): CommandListRead | null {
+function listInside(texts: readonly string[], prompt: number, bottom: number, patterns: CompiledCommandList, rows?: readonly FrameRow[], fill?: FrameRow): CommandListRead | null {
   let pointed: string | null = null;
+  let alias: string | null = null;
   const entries: string[] = [];
   for (let i = prompt + 1; i < bottom; i++) {
-    const row = listRow(texts[i]!.trimEnd(), patterns, rows?.[i]);
+    const row = listRow(texts[i]!.trimEnd(), patterns, rows?.[i], fill);
     if (row === null) return null;
     if (row.kind === "wrapped") {
       if (entries.length === 0) return null;
@@ -198,11 +257,12 @@ function listInside(texts: readonly string[], prompt: number, bottom: number, pa
       if (row.kind === "pointer") {
         if (pointed !== null) return null;
         pointed = row.command;
+        alias = row.alias;
       }
       entries.push(row.command);
     }
   }
-  return entries.length === 0 ? null : { pointed, side: "inside", first: prompt + 1, last: bottom - 1, entries };
+  return entries.length === 0 ? null : withAlias({ pointed, side: "inside", first: prompt + 1, last: bottom - 1, entries }, alias);
 }
 
 /**
@@ -220,6 +280,19 @@ export function insideList(
   if (list === undefined) return null;
   const patterns = listPatterns(list);
   return patterns.inside ? listInside(texts, prompt, bottom, patterns, rows) : null;
+}
+
+/**
+ * Whether `text` is an entry row of a list drawn in the box's own edge run (`inEdgeRun`): the interior
+ * walk ends there, and the row under it is the box's top edge. A row that is no entry (a wrapped row
+ * alone) is not one. False on a profile whose list is not drawn in that run.
+ */
+export function edgeRunListRow(text: string, list: CommandListRows | undefined): boolean {
+  if (list === undefined) return false;
+  const patterns = listPatterns(list);
+  if (!patterns.inEdgeRun) return false;
+  const row = listRow(text.trimEnd(), patterns);
+  return row !== null && row.kind !== "wrapped";
 }
 
 /**
@@ -245,11 +318,13 @@ export function commandListNear(
   if (list === undefined) return null;
   const patterns = listPatterns(list);
   if (opensNoList(patterns, text)) return null;
-  const under = patterns.under ? listUnder(texts, bottom, patterns, rows) : null;
+  // A `pointerFill` list's pointer is read against the box's top edge row: what it paints is the box's fill.
+  const fill = patterns.pointerFill ? rows?.[top] : undefined;
+  const under = patterns.under ? listUnder(texts, bottom, patterns, rows, fill) : null;
   if (under !== null && under.pointed !== null) return under;
-  const inside = patterns.inside && prompt !== undefined ? listInside(texts, prompt, bottom, patterns, rows) : null;
+  const inside = patterns.inside && prompt !== undefined ? listInside(texts, prompt, bottom, patterns, rows, fill) : null;
   if (inside !== null && inside.pointed !== null) return inside;
-  return (patterns.above ? listAbove(texts, top, patterns, rows) : null) ?? inside ?? under;
+  return (patterns.above ? listAbove(texts, top, patterns, rows, fill) : null) ?? inside ?? under;
 }
 
 /**
@@ -258,12 +333,16 @@ export function commandListNear(
  * that name under one of the profile's namespaces (a harness that lists the skill `wrap-up` as
  * `skill:wrap-up` for a typed `/wrap-up`). The second form holds only while no entry on screen is
  * `typed` itself: a list that shows both spellings has two commands of that name, and Enter might run
- * the other one. False with no pointer.
+ * the other one. The pointed entry's other name (`pointedAlias`) stands for `typed` too, under the same
+ * condition. False with no pointer.
  */
 export function pointsAt(read: CommandListRead, typed: string, list: CommandListRows | undefined): boolean {
   const text = typed.trim();
   if (read.pointed === null) return false;
   if (read.pointed === text) return true;
+  // The pointed entry's other name (`/clear (new)` for a typed `/new`): Enter runs the one command both
+  // names stand for. Not while an entry on screen is the typed text itself: that is another command.
+  if (read.pointedAlias === text && !read.entries.includes(text)) return true;
   if (list === undefined) return false;
   if (pointsAtPathEnd(read, text, list)) return true;
   if (list.argumentList === true && pointsAtArgument(read, text, list.lead ?? "")) return true;

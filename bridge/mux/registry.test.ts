@@ -7,6 +7,7 @@ import {
   describeMux,
   factoryFor,
   muxNames,
+  readsForegroundLive,
   type MuxAdapterFactory,
   type MuxTarget,
 } from "./registry.ts";
@@ -31,6 +32,7 @@ function stubAdapter(mux: string, target: MuxTarget): MuxAdapter {
     closePane: () => Promise.resolve(muxUnsupported("closePane", "stub")),
     setFocus: () => Promise.resolve(muxUnsupported("setFocus", "stub")),
     createTab: () => Promise.resolve(muxUnsupported("createTab", "stub")),
+    splitPane: () => Promise.resolve(muxUnsupported("splitPane", "stub")),
     renameTab: () => Promise.resolve(muxUnsupported("renameTab", "stub")),
     closeTab: () => Promise.resolve(muxUnsupported("closeTab", "stub")),
     createSpace: () => Promise.resolve(muxUnsupported("createSpace", "stub")),
@@ -93,7 +95,7 @@ describe("buildMuxRegistry", () => {
 
   // Herdr landed behind the contract in spec 02; tmux appended one entry in 04, zellij will in 05.
   test("the shipped list builds", () => {
-    expect(muxNames(buildMuxRegistry())).toEqual(["durable", "herdr", "herdr-core", "tern", "tmux", "tuios", "zellij"]);
+    expect(muxNames(buildMuxRegistry())).toEqual(["durable", "herdr", "herdr-core", "rex", "tern", "tmux", "tuios", "zellij"]);
   });
 });
 
@@ -172,5 +174,25 @@ describe("describeMux", () => {
     expect(describeMux(stubs, "plain", "/tmp/probe.sock")).toBe("plain · /tmp/probe.sock");
     expect(describeMux(stubs, "plain", "")).toBe("plain · its default");
     expect(describeMux(stubs, "tmix", "somewhere")).toBe("tmix · somewhere");
+  });
+});
+
+// The blind road's Enter on a dead agent's box takes a shell foreground as proof only from a live read
+// (bridge/surface/protocol.ts, 2026-12-04): Herdr reads live, the Herdr core answers from a snapshot.
+describe("readsForegroundLive", () => {
+  const registry = buildMuxRegistry();
+  test("Herdr reads live; the Herdr core's snapshot may trail; an unknown name is not live", () => {
+    expect(readsForegroundLive(registry, "herdr")).toBe(true);
+    expect(readsForegroundLive(registry, "herdr-core")).toBe(false);
+    expect(readsForegroundLive(registry, "no-such-mux")).toBe(false);
+    expect(readsForegroundLive(registry, undefined)).toBe(false);
+  });
+
+  test("opt in, not opt out: a factory whose adapter has a foreground read and names neither field is not live", () => {
+    const quiet: MuxAdapterFactory = { ...stubFactory("quiet"), create: (where) => ({ ...stubFactory("quiet").create(where), foregroundProcesses: () => Promise.resolve(muxOk([])) }) };
+    expect(quiet.foregroundLagMs).toBeUndefined();
+    expect(quiet.foregroundLive).toBeUndefined();
+    expect(readsForegroundLive(buildMuxRegistry([quiet]), "quiet")).toBe(false);
+    expect(readsForegroundLive(buildMuxRegistry([{ ...quiet, foregroundLive: true }]), "quiet")).toBe(true);
   });
 });

@@ -44,7 +44,7 @@ Claude Code running. Run `herdr` again to reattach.
 
 Run `zellij -s claude`, start `claude`, detach with `Ctrl o` then `d`, and reattach with
 `zellij attach claude`. Collie mirrors only one zellij session. See
-[zellij notes](multiplexers.md#zellij-notes).
+[zellij notes](zellij.md#zellij-notes).
 
 ## Run several Claude Code sessions at once
 
@@ -79,9 +79,10 @@ a branch other than the default, and it opens on **This branch**. Changes you ha
 stay behind, because the new worktree starts from the last commit. Collie never fetches, so the
 default is the copy of the branch you already have.
 
-**Branch folder** says where the worktree goes. **Herdr's default** puts it where Herdr puts its
-own worktrees: `~/.herdr/worktrees/<repo>/<branch>`, unless Herdr's `config.toml` names another
-`[worktrees] directory`. Collie uses this folder on every multiplexer.
+**Branch folder** says where the worktree goes. **Default folder** puts it in the folder named in
+Settings, Dashboard and projects, Worktree folder, as `<folder>/<repo>/<branch>`. While that is not set, it puts it
+where Herdr puts its own worktrees: `~/.herdr/worktrees/<repo>/<branch>`, unless Herdr's `config.toml`
+names another `[worktrees] directory`. Collie uses this folder on every multiplexer.
 **Other folder** puts it in a folder you name, which must already exist under your home folder, and
 must not be hidden, a link, or inside the repo. The page shows the full path of the new folder
 before you tap Start, and Collie checks the rule again at the moment it creates it. Collie remembers
@@ -93,7 +94,7 @@ take up to a minute on a large repo. If the phone loses the reply, the page says
 it again. Look at the dashboard first. **Try again** sends the same request, so Collie answers with
 the worktree it already made and does not make a second one. Collie makes the worktree with git,
 on the machine you pick, and opens it as a new space. So the switch needs git on that machine and a
-multiplexer that opens a space: Herdr, the Herdr core, tmux, tuios or tern. On zellij, or on a
+multiplexer that opens a space: Herdr, the Herdr core, tmux, tuios, Tern or Rex. On zellij, or on a
 machine with no git, it stays on the page, off, and says why. When the checkout is made but the space
 does not open, the checkout stays, and the same request again only opens it. This holds in Herdr's
 folder and in a folder you picked. A retry opens a finished checkout only: a folder that holds
@@ -113,16 +114,19 @@ the machine does not know is left out. Every other space draws as before.
 
 Running multiple sessions creates multiple waiting prompts. Collie groups panes by workspace and
 marks the ones that need input: a red wash on the row, a dot on the workspace heading, and a count
-on the line at the top, which jumps to the first of them. Hold a row to pin that pane to the top. The
+on the line at the top, which jumps to the first of them. Hold a row and lift for its menu, where
+you can pin that pane to the top. Hold a row until it presses in, then drag it, to move it among the
+panes of its tab; a finger that moves at once scrolls the list instead. The
 clock and hourglass beside the count order the list by recent activity or by the cache that goes
-cold first. On tmux, zellij and tern, these marks require the beacon hooks from
+cold first. On tmux, zellij and Tern, these marks require the beacon hooks from
 [step 3](#3-run-claude-code-in-a-pane).
 
 A green dot, and the green count at the top, mean a pane that finished and that nobody has looked at
 yet. Open the pane in Collie, or send to it, and its dot becomes a ring and it leaves the green
 count. Work in the pane at your desk does not count as looking: only what you do in Collie stamps the
 mark. The mark is one for all your devices, so a pane you opened on the phone rests on the tablet too
-([ADR 0003](../.adr/0003-one-shared-seen.md)).
+([ADR 0003](../.adr/0003-one-shared-seen.md)). A row that shows the unseen square clears it with a tap
+on the square: the pane is marked seen and does not open.
 
 ## Drive it from your phone with Collie
 
@@ -143,8 +147,8 @@ changes.
 ## What you need
 
 - A Linux or macOS host with Claude Code installed.
-- A terminal multiplexer: Herdr, the Herdr core, tmux, zellij, tuios or tern. Herdr and tuios detect agents directly. On tmux, zellij
-  and tern, Collie uses beacon hooks, which require Linux.
+- A terminal multiplexer: Herdr, the Herdr core, tmux, zellij, tuios, Tern or Rex (experimental). Herdr, tuios and Rex detect
+  agents directly. On tmux, zellij and Tern, Collie uses beacon hooks, which require Linux.
 - Tailscale installed on the host and phone, with HTTPS enabled on your tailnet. For other setups,
   see [Deployment](deployment.md).
 - An iPhone or an Android phone.
@@ -225,9 +229,62 @@ collie push-keys     # writes the VAPID keys to your .env
 collie restart
 ```
 
-Turn notifications on in Collie's Settings on the phone. **Needs input** is enabled by default. On
+Turn notifications on in Collie's Settings on the phone. **Needs you** is enabled by default. On
 an iPhone, install Collie to your home screen first. Safari restricts Web Push to home-screen web
 apps. See [Web Push](voice-and-push.md#web-push-optional).
+
+## Send by data (optional, experimental)
+
+Send by data is an experiment. You turn it on yourself, for Claude Code only, and nothing in Collie
+asks you to. The normal road is the screen: Collie types each message into the pane and reads the box
+back to prove it arrived. That road works with no link, and it carries every message that the link
+does not.
+
+With Collie 1.29.0 or later you can link Claude Code. A plain message from the phone then goes into
+Claude Code as data, and no key is typed, when the plugin is connected, Collie knows the state of the
+turn and the message is plain text. Any other send keeps the screen road, so on a linked machine
+many sends can still go by the screen. `collie harness unlink claude` turns the link off.
+
+```bash
+collie harness link claude     # needs Claude Code on your PATH
+collie harness status          # which harnesses are linked
+collie harness unlink claude   # back to typing, for every session
+```
+
+What linking does:
+
+- It writes a small Claude Code plugin to `~/.config/collie/inside/claude` and adds it to Claude Code
+  for your user (`claude plugin`, user scope). It changes no settings file and restarts nothing.
+- A running Claude Code session takes the plugin after `/reload-plugins`. A new session takes it at
+  start. The bridge sees the link within 15 seconds.
+- A plain message and a WalkyTalky message go in as data. At the desk, Claude Code shows "Prompt from
+  the collie plugin" above such a prompt.
+- A WalkyTalky message still waits while you have a draft in the box, as when Collie types, and goes
+  in once the box is empty. The plugin tells Collie only whether a draft is there, never its text.
+- An Allow or Deny tap on a permission card answers the dialog through the plugin. A tap at the desk
+  still wins when it comes first.
+- Everything else keeps the screen path: slash commands, shell lines, attachments and steers. So do
+  questions and plans (`AskUserQuestion`, `ExitPlanMode`), a session that started before the link and
+  has not run `/reload-plugins`, and a session that runs as a background job.
+- The plugin never calls a model, never reads a key or a password, and writes no file.
+
+What it does not do:
+
+- Nothing goes by data until you run `collie harness link claude`. Only Claude Code can be linked;
+  the other agents keep the screen path.
+- It does not remove send failures. When Claude Code refuses a message and nothing entered, the same
+  send is typed once by the screen road. Any other failure still reads "may have arrived".
+- Windows keeps the screen path. `collie harness link` refuses there.
+- When an administrator sets `allowManagedHooksOnly`, Claude Code runs no plugin hooks. The plugin
+  then stays idle and Collie types as before. `collie doctor` says so on its `link-claude` line.
+- The link is for your user account, shared by every [instance](terminology.md#instance) on the machine. `collie uninstall`
+  removes it only with the last instance that is installed. `COLLIE_INSIDE=off` in an instance's `.env`
+  turns sending by data off for that instance alone.
+
+The `collie harness` verbs need Collie 1.29.0 or later. An older Collie does not know `collie
+harness` and prints its usage error. `collie link` and `collie unlink` with a word after them were
+never the way: they put `collie` on your PATH and take it off again, and they now refuse a word. See
+[Put `collie` on your PATH](commands.md#put-collie-on-your-path).
 
 ## Start an agent or a shell from the phone
 
@@ -266,9 +323,9 @@ machine ([Launchers added from a phone](configure.md#launchers-added-from-a-phon
 permission prompts carries a **No prompts** badge, and the phone asks you once before it first starts
 it.
 
-**Send waits for the agent's first screen.** After a start, Send reads Starting… and your draft stays
-editable. Collie sends nothing on its own, so a dialog such as workspace trust shows before any text
-reaches the agent. Send is ready once Collie reads the agent's first screen, the agent leaves the
+**Send waits for the agent's first screen.** After a start, the header reads Starting…, and the box is off with Starting… as its hint. A
+draft you typed before is kept and is editable again when the box comes back. Collie sends nothing on its own, so a dialog such as workspace trust shows before any text
+reaches the agent. The box and Send are ready once Collie reads the agent's first screen, the agent leaves the
 pane, or two minutes pass.
 
 A refused Start shows its reason in a notice above Start, in your language. A folder that does not

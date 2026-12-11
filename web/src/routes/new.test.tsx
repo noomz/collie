@@ -182,8 +182,8 @@ function serveLaunch(bodies: unknown[], fail: number[] = []): void {
 }
 
 const roster: ServerSummary[] = [
-  { id: "lead", name: "bluefin", isLead: true, reachable: true, protocol: "ok", lastSeenAt: 0 },
-  { id: "mini", name: "minibuch", isLead: false, reachable: true, protocol: "ok", lastSeenAt: 0 },
+  { id: "lead", name: "lodge", isLead: true, reachable: true, protocol: "ok", lastSeenAt: 0 },
+  { id: "mini", name: "workshop", isLead: false, reachable: true, protocol: "ok", lastSeenAt: 0 },
 ];
 
 /** A pane on the lead, in a repo, on `fix-old`. */
@@ -204,6 +204,13 @@ afterEach(() => {
   localStorage.clear();
   __resetOperatorCommands();
 });
+
+/** The Again row, once the launcher read made it tappable: the row is drawn from the device's own record before that. */
+async function againRow(name: RegExp): Promise<HTMLElement> {
+  const row = await screen.findByRole("button", { name });
+  await waitFor(() => expect(row).toBeEnabled());
+  return row;
+}
 
 describe("the New page: the route", () => {
   it("is a full page: the app header with a 44px back arrow, a New title, and Start in the bottom bar", async () => {
@@ -232,7 +239,7 @@ describe("the New page: the address", () => {
     mount({ entries: ["/new?machine=mini"], servers: roster });
     const select = await screen.findByRole("combobox", { name: "Host" });
     expect(select).toHaveValue("mini");
-    await waitFor(() => expect(summary()).toHaveTextContent("on minibuch"));
+    await waitFor(() => expect(summary()).toHaveTextContent("on workshop"));
   });
 
   it("no ?machine= opens on the machine the lead shows", async () => {
@@ -246,7 +253,7 @@ describe("the New page: the address", () => {
     servePlan();
     mount({ entries: [`/new?pane=${encodeURIComponent("w1:p1")}`], agents: [PANE] });
     expect(await screen.findByRole("switch", { name: /New worktree/ })).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByRole("textbox", { name: "Folder" })).toHaveValue("/home/op/src/app");
+    expect(screen.getByRole("combobox", { name: "Folder" })).toHaveValue("/home/op/src/app");
     expect(screen.getByRole("textbox", { name: "Branch name" })).toHaveDisplayValue(/^worktree\//);
     await screen.findByRole("radio", { name: "This branch" });
     expect(screen.getByRole("radio", { name: "This branch" })).toHaveAttribute("aria-checked", "true");
@@ -267,7 +274,7 @@ describe("the New page: the address", () => {
     serveLaunchers();
     mount({ entries: [`/new?pane=${encodeURIComponent("w9:p9")}`], agents: [PANE] });
     expect(await screen.findByRole("switch", { name: /New worktree/ })).toHaveAttribute("aria-checked", "false");
-    expect(screen.getByRole("textbox", { name: "Folder" })).toHaveValue("");
+    expect(screen.getByRole("combobox", { name: "Folder" })).toHaveValue("");
   });
 });
 
@@ -279,7 +286,7 @@ describe("the New page: ?beside= (an agent in this space)", () => {
     mount({ entries: [beside], agents: [PANE], servers: roster });
     expect(await screen.findByRole("heading", { name: "New in this space" })).toBeInTheDocument();
     await agentSelect();
-    expect(screen.getByRole("textbox", { name: "Folder" })).toHaveValue("/home/op/src/app");
+    expect(screen.getByRole("combobox", { name: "Folder" })).toHaveValue("/home/op/src/app");
     expect(screen.queryByRole("switch", { name: /New worktree/ })).toBeNull();
     expect(screen.queryByRole("combobox", { name: "Host" })).toBeNull();
   });
@@ -295,6 +302,24 @@ describe("the New page: ?beside= (an agent in this space)", () => {
     expect(bodies).toEqual([
       { harness: "claude", cwd: "/home/op/src/app", paneId: "w1:p1", requestId: expect.stringMatching(/^[0-9a-f-]{36}$/) },
     ]);
+  });
+
+  it("on a crew, finds the pane on the address's own machine, not the lead's pane with the same id", async () => {
+    serveLaunchers();
+    const onLead: AgentView = { ...PANE, host: "lead", cwd: "/home/op/lead-repo" };
+    const onMember: AgentView = { ...PANE, host: "mini", cwd: "/home/op/mini-repo" };
+    mount({ entries: [`/new?machine=mini&beside=${encodeURIComponent("w1:p1")}`], agents: [onLead, onMember], servers: roster });
+    expect(await screen.findByRole("heading", { name: "New in this space" })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Folder" })).toHaveValue("/home/op/mini-repo");
+  });
+
+  it("on a crew, the lead's own pane matches an address with no machine", async () => {
+    serveLaunchers();
+    const onLead: AgentView = { ...PANE, host: "lead", cwd: "/home/op/lead-repo" };
+    const onMember: AgentView = { ...PANE, host: "mini", cwd: "/home/op/mini-repo" };
+    mount({ entries: [beside], agents: [onMember, onLead], servers: roster });
+    expect(await screen.findByRole("heading", { name: "New in this space" })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Folder" })).toHaveValue("/home/op/lead-repo");
   });
 
   it("a pane that is gone leaves the plain page: a new space, no paneId", async () => {
@@ -346,7 +371,7 @@ describe("the New page: Agent and Command", () => {
     await waitFor(() => expect(within(select).getAllByRole("option")).toHaveLength(3));
     expect(within(select).getAllByRole("option").map((o) => o.textContent)).toEqual(["Just a shell", "htop", "watch"]);
     await userEvent.selectOptions(select, "htop");
-    expect(screen.queryByRole("textbox", { name: "Folder" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Folder" })).toBeNull();
     expect(screen.getByText("This command always runs in ~/ops.")).toBeInTheDocument();
     // A command cannot start in a worktree: the switch stays, off and disabled, with the reason.
     await waitFor(() => expect(screen.getByRole("switch", { name: /New worktree/ })).toBeDisabled());
@@ -384,8 +409,8 @@ describe("the New page: Agent and Command", () => {
       servers: [roster[0]!, { ...roster[1]!, reachable: false, lastSeenAt: 0 }],
     });
     const select = await screen.findByRole("combobox", { name: "Host" });
-    expect(within(select).getByRole("option", { name: "minibuch (unreachable)" })).toBeDisabled();
-    expect(within(select).getByRole("option", { name: "bluefin" })).toBeEnabled();
+    expect(within(select).getByRole("option", { name: "workshop (unreachable)" })).toBeDisabled();
+    expect(within(select).getByRole("option", { name: "lodge" })).toBeEnabled();
   });
 
   it("a machine that stops taking writes while chosen says why, in full, under the select, and Start waits", async () => {
@@ -396,10 +421,10 @@ describe("the New page: Agent and Command", () => {
     expect(screen.getByRole("button", { name: "Start" })).toBeEnabled();
     router.data.servers = [roster[0]!, { ...roster[1]!, reachable: false }];
     await router.revalidate();
-    expect(await screen.findByText(/minibuch is unreachable/)).toBeInTheDocument();
+    expect(await screen.findByText(/workshop is unreachable/)).toBeInTheDocument();
     // jest-dom skips a disabled option in `toHaveValue`; the browser shows it, so read the selection itself.
     if (!(select instanceof HTMLSelectElement)) throw new Error("the machine control is a select");
-    expect(select.selectedOptions[0]?.textContent).toBe("minibuch (unreachable)");
+    expect(select.selectedOptions[0]?.textContent).toBe("workshop (unreachable)");
     expect(screen.getByRole("button", { name: "Start" })).toBeDisabled();
   });
 
@@ -414,10 +439,10 @@ describe("the New page: Agent and Command", () => {
     // The same machine opens on Shell; another machine has no memory and opens on Agent.
     mount({ servers: roster });
     expect(await screen.findByRole("radio", { name: "Shell" })).toHaveAttribute("aria-checked", "true");
-    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Host" }), "minibuch");
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Host" }), "workshop");
     await waitFor(() => expect(screen.getByRole("radio", { name: "Agent" })).toHaveAttribute("aria-checked", "true"));
     await userEvent.click(screen.getByRole("radio", { name: "Shell" }));
-    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Host" }), "bluefin");
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: "Host" }), "lodge");
     // Back on the first machine, Shell is still what it chose.
     await waitFor(() => expect(screen.getByRole("radio", { name: "Shell" })).toHaveAttribute("aria-checked", "true"));
     expect(JSON.parse(localStorage.getItem(KIND_KEY) ?? "{}")).toEqual({ lead: "shell", mini: "shell" });
@@ -498,7 +523,7 @@ describe("the New page: Start", () => {
     const router = mount({ entries: ["/"] });
     await router.navigate("/new", { state: { from: "/" } });
     await userEvent.selectOptions(await agentSelect(), "Codex");
-    await userEvent.type(screen.getByRole("textbox", { name: "Folder" }), "~/src/app");
+    await userEvent.type(screen.getByRole("combobox", { name: "Folder" }), "~/src/app");
     expect(summary()).toHaveTextContent("Codex in ~/src/app");
     await userEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/pane/w9%3Ap1"));
@@ -532,7 +557,7 @@ describe("the New page: Start", () => {
     await userEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/pane/w9%3Ap1"));
     await router.navigate("/new");
-    await userEvent.click(await screen.findByRole("button", { name: /Again: Codex/ }));
+    await userEvent.click(await againRow(/Again: Codex/));
     await waitFor(() => expect(bodies).toHaveLength(2));
     expect(bodies[1]).toMatchObject({ harness: "codex" });
     await waitFor(() => expect(readAgentLaunch(router.state.location.state, "w9:p1")?.harness).toBe("codex"));
@@ -554,7 +579,8 @@ describe("the New page: Start", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: "Start" })).toBeEnabled());
     await userEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/pane/w9%3Ap1"));
-    expect(created).toEqual([{}]);
+    // The create it always was, plus the request id every create carries (M100 spec 04).
+    expect(created).toEqual([{ requestId: expect.any(String) }]);
   });
 });
 
@@ -629,7 +655,7 @@ describe("the New page: a refused Start", () => {
     const shown = await screen.findByTestId("new-page-refusal");
     // One cell holds both, so showing the refusal resizes nothing.
     expect(shown.closest("[data-active]")?.parentElement).toBe(summary().parentElement?.parentElement);
-    await userEvent.type(screen.getByRole("textbox", { name: "Folder" }), "x");
+    await userEvent.type(screen.getByRole("combobox", { name: "Folder" }), "x");
     await waitFor(() => expect(screen.queryByTestId("new-page-refusal")).toBeNull());
     expect(summary()).toBeVisible();
   });
@@ -640,7 +666,7 @@ describe("the New page: a refused Start", () => {
     serveLaunch(bodies);
     mount();
     await waitFor(async () => expect(await agentSelect()).toHaveValue("harness:claude"));
-    await userEvent.type(screen.getByRole("textbox", { name: "Folder" }), "projects");
+    await userEvent.type(screen.getByRole("combobox", { name: "Folder" }), "projects");
     expect(summary()).toHaveTextContent("Claude Code in ~/projects");
     await userEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(bodies).toHaveLength(1));
@@ -880,15 +906,15 @@ const liveBadges = () =>
   [...document.querySelectorAll('[data-slot="no-prompts-badge"]')].filter((el) => el.closest('[aria-hidden="true"]') === null);
 
 describe("the New page: the lists are the bridge's items", () => {
-  it("Agent holds the built-in agents and the agent rows; a No prompts row says so in its text", async () => {
+  it("Agent holds the agent rows first, then the built-in agents; a No prompts row says so in its text", async () => {
     serveItems();
     mount();
     const select = await agentSelect();
     await waitFor(() => expect(within(select).getAllByRole("option")).toHaveLength(4));
     expect(within(select).getAllByRole("option").map((o) => o.textContent)).toEqual([
-      "Claude Code",
       "Claude, opus",
       "Claude, no prompts (No prompts)",
+      "Claude Code",
       "Grok (not installed)",
     ]);
   });
@@ -1034,12 +1060,12 @@ describe("the New page: Start without prompts?", () => {
     serveLaunch(bodies);
     mount({ servers: roster });
     await pickNoPrompts();
-    await userEvent.type(screen.getByRole("textbox", { name: "Folder" }), "~/src/app");
+    await userEvent.type(screen.getByRole("combobox", { name: "Folder" }), "~/src/app");
     await userEvent.click(screen.getByRole("button", { name: "Start" }));
     const sheet = await screen.findByRole("dialog", { name: "Start without prompts?" });
     expect(within(sheet).getByTestId("no-prompts-command")).toHaveTextContent(NO_PROMPTS_LINE);
     expect(within(sheet).getByText("~/src/app")).toBeInTheDocument();
-    expect(within(sheet).getByText("bluefin")).toBeInTheDocument();
+    expect(within(sheet).getByText("lodge")).toBeInTheDocument();
     expect(within(sheet).getByText("This one will not ask before it acts.")).toBeInTheDocument();
     expect(bodies).toHaveLength(0);
   });
@@ -1090,7 +1116,7 @@ describe("the New page: Start without prompts?", () => {
     // Forget the confirm (another day, another phone): Again must ask like Start does.
     localStorage.removeItem(NO_PROMPTS_KEY);
     await router.navigate("/new");
-    await userEvent.click(await screen.findByRole("button", { name: /Again: Claude, no prompts/ }));
+    await userEvent.click(await againRow(/Again: Claude, no prompts/));
     const sheet = await screen.findByRole("dialog", { name: "Start without prompts?" });
     expect(bodies).toHaveLength(1);
     await userEvent.click(within(sheet).getByRole("button", { name: "Cancel" }));
@@ -1110,7 +1136,7 @@ describe("the New page: Start without prompts?", () => {
     await pickNoPrompts();
     await userEvent.click(screen.getByRole("button", { name: "Start" }));
     const sheet = await screen.findByRole("dialog", { name: "Start without prompts?" });
-    expect(within(sheet).getByText("minibuch")).toBeInTheDocument();
+    expect(within(sheet).getByText("workshop")).toBeInTheDocument();
     expect(bodies).toHaveLength(0);
   });
 
@@ -1302,8 +1328,8 @@ describe("the New page: Type a command", () => {
     await userEvent.selectOptions(await openShell(), "Type a command…");
     expect(screen.getByRole("button", { name: "Start" })).toBeDisabled();
     await userEvent.type(await commandField(), "htop");
-    await userEvent.type(screen.getByRole("textbox", { name: "Folder" }), "~/projects");
-    expect(summary()).toHaveTextContent("Runs `htop` in ~/projects on bluefin");
+    await userEvent.type(screen.getByRole("combobox", { name: "Folder" }), "~/projects");
+    expect(summary()).toHaveTextContent("Runs `htop` in ~/projects on lodge");
     expect(screen.getByRole("button", { name: "Start" })).toBeEnabled();
   });
 
@@ -1326,7 +1352,7 @@ describe("the New page: Type a command", () => {
     serveLaunch(bodies);
     const router = mount();
     await userEvent.selectOptions(await openShell(), "Type a command…");
-    await userEvent.type(screen.getByRole("textbox", { name: "Folder" }), "~/projects");
+    await userEvent.type(screen.getByRole("combobox", { name: "Folder" }), "~/projects");
     await userEvent.type(await commandField(), "  htop -d 5  {Enter}");
     await waitFor(() => expect(router.state.location.pathname).toBe("/pane/w9%3Ap1"));
     expect(bridge.checks).toEqual(["htop -d 5"]);
@@ -1460,7 +1486,7 @@ describe("the New page: Type a command", () => {
     expect(bodies[1]?.requestId).not.toBe(bodies[0]?.requestId);
     // The folder is part of the ask too.
     await screen.findByRole("button", { name: "Try again" });
-    await userEvent.type(screen.getByRole("textbox", { name: "Folder" }), "~/x");
+    await userEvent.type(screen.getByRole("combobox", { name: "Folder" }), "~/x");
     await userEvent.click(await screen.findByRole("button", { name: "Start" }));
     await waitFor(() => expect(bodies).toHaveLength(3));
     expect(bodies[2]?.requestId).not.toBe(bodies[1]?.requestId);
@@ -1475,7 +1501,7 @@ describe("the New page: a Recent entry", () => {
     const router = mount();
     const select = await openShell();
     await userEvent.selectOptions(select, "make deploy");
-    expect(screen.getByRole("textbox", { name: "Folder" })).toHaveValue("/home/op/app");
+    expect(screen.getByRole("combobox", { name: "Folder" })).toHaveValue("/home/op/app");
     expect(summary()).toHaveTextContent("Runs `make deploy` in ~/app");
     await userEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/pane/w9%3Ap1"));
@@ -1491,7 +1517,7 @@ describe("the New page: a Recent entry", () => {
     const select = await openShell();
     await userEvent.selectOptions(select, "make deploy");
     await userEvent.selectOptions(select, "uptime");
-    expect(screen.getByRole("textbox", { name: "Folder" })).toHaveValue("");
+    expect(screen.getByRole("combobox", { name: "Folder" })).toHaveValue("");
     await userEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(bodies).toHaveLength(1));
     expect(bodies[0]).not.toHaveProperty("cwd");
@@ -1501,9 +1527,9 @@ describe("the New page: a Recent entry", () => {
     serveRuns();
     mount();
     const select = await openShell();
-    await userEvent.type(screen.getByRole("textbox", { name: "Folder" }), "~/mine");
+    await userEvent.type(screen.getByRole("combobox", { name: "Folder" }), "~/mine");
     await userEvent.selectOptions(select, "make deploy");
-    expect(screen.getByRole("textbox", { name: "Folder" })).toHaveValue("~/mine");
+    expect(screen.getByRole("combobox", { name: "Folder" })).toHaveValue("~/mine");
   });
 
   it("its stored no-prompts answer goes through the guard, with no check", async () => {
@@ -1608,7 +1634,7 @@ describe("the New page: Again repeats a one-off run", () => {
     await userEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/pane/w9%3Ap1"));
     await router.navigate("/new");
-    await userEvent.click(await screen.findByRole("button", { name: /Again: make deploy/ }));
+    await userEvent.click(await againRow(/Again: make deploy/));
     await waitFor(() => expect(bodies).toHaveLength(2));
     expect(bodies[1]).toMatchObject({ run: "make deploy", cwd: "/home/op/app" });
     expect(bridge.checks).toEqual([]);
@@ -1624,7 +1650,7 @@ describe("the New page: Again repeats a one-off run", () => {
     await userEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(router.state.location.pathname).toBe("/pane/w9%3Ap1"));
     await router.navigate("/new");
-    await userEvent.click(await screen.findByRole("button", { name: /Again: htop/ }));
+    await userEvent.click(await againRow(/Again: htop/));
     await waitFor(() => expect(bodies).toHaveLength(2));
     expect(bridge.checks).toEqual(["htop", "htop"]);
     expect(bodies[1]).toMatchObject({ run: "htop" });
@@ -1642,7 +1668,7 @@ describe("the New page: Again repeats a one-off run", () => {
     // Another day, another phone: Again must ask.
     localStorage.removeItem(NO_PROMPTS_KEY);
     await router.navigate("/new");
-    await userEvent.click(await screen.findByRole("button", { name: /Again: codex --yolo/ }));
+    await userEvent.click(await againRow(/Again: codex --yolo/));
     const sheet = await noPromptsSheet();
     expect(bodies).toHaveLength(1);
     await userEvent.click(within(sheet).getByRole("button", { name: "Cancel" }));
@@ -1660,7 +1686,8 @@ describe("the New page: Again repeats a one-off run", () => {
     serveRuns({ run: false });
     mount();
     await openShell(false);
-    expect(screen.queryByRole("button", { name: /Again:/ })).toBeNull();
+    // The record paints the row on the first frame; the read that finds runs off closes it, through Collapse.
+    await waitFor(() => expect(screen.queryByRole("button", { name: /Again:/ })).toBeNull());
   });
 });
 
@@ -1737,7 +1764,7 @@ describe("the New page: a durable program's starters", () => {
     serveStarterItems([STARTER]);
     mount();
     await waitFor(() => expect(summary()).toHaveTextContent("Code review"));
-    expect(screen.queryByRole("textbox", { name: "Folder" })).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "Folder" })).toBeNull();
     expect(screen.queryByRole("switch", { name: /New worktree/ })).toBeNull();
     expect(summary()).not.toHaveTextContent(/ in /);
   });
@@ -1788,7 +1815,7 @@ describe("the New page: a durable program's starters", () => {
     mount();
     const select = await agentSelect();
     await waitFor(() => expect(within(select).getAllByRole("option").map((o) => o.textContent)).toContain("Claude Code"));
-    expect(screen.getByRole("textbox", { name: "Folder" })).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "Folder" })).toBeInTheDocument();
     expect(screen.getByRole("radio", { name: "Shell" })).toBeInTheDocument();
   });
 });

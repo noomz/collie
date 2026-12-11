@@ -11,15 +11,23 @@
 //     it, because it is the newest prompt there is.
 //  3. Neither: the turns on screen answer a prompt further back than anything held, and the pin can
 //     only offer to load older turns.
+//
+// A walky talky message from another AGENT (a turn opened by an agent envelope header) is no prompt in
+// any of the three: the pin shows the person's last words, never an agent's envelope. The operator's
+// own walky message, sent from the phone, is the person's words and pins like any prompt.
 
 import type { ChatItem } from "./chat-items";
 import type { ChatPrompt } from "./types";
+import { withoutWalkyCloser } from "./closing-marks";
+import { firstLine, parseEnvelopeHeader } from "./walky";
 
 /** One prompt as the stream holds it: where its first block sits, and its words. */
 export interface PromptRun {
   /** Index into the blocks of the prompt's first user block. */
   start: number;
   text: string;
+  /** When the prompt's first block was written (an ISO time), if the block says. The pin shows its clock time. */
+  ts?: string;
 }
 
 /** The prompts in a stream, and for each block the prompt it follows (`-1`: none held above it). */
@@ -30,15 +38,21 @@ export interface PromptMap {
 
 /** What the pin shows. `null` draws nothing. */
 export type Pin =
-  | { kind: "held"; text: string; start: number }
-  | { kind: "reported"; text: string; truncated: boolean }
+  | { kind: "held"; text: string; start: number; ts?: string }
+  | { kind: "reported"; text: string; truncated: boolean; ts?: string }
   | { kind: "earlier" }
   | null;
 
-/** The words of a block that is a prompt, or null. `groupRuns` never folds a user item into a run. */
-function promptText(group: readonly ChatItem[]): string | null {
+/**
+ * The words of a block that is a prompt, or null. `groupRuns` never folds a user item into a run.
+ * A walky talky turn from another agent is a message typed into the pane, not the person's question,
+ * so it is no prompt: it neither starts a run nor extends one, and it closes an open one like any
+ * other block that is not a prompt. An operator walky turn is the person's own words and stays one.
+ */
+function promptOf(group: readonly ChatItem[]): { text: string; ts?: string } | null {
   const item = group[0];
-  return group.length === 1 && item?.kind === "user" ? item.text : null;
+  if (group.length !== 1 || item?.kind !== "user") return null;
+  return item.walky?.kind === "agent" ? null : { text: item.text, ts: item.ts };
 }
 
 /**
@@ -52,10 +66,10 @@ export function promptMap(blocks: readonly (readonly ChatItem[])[]): PromptMap {
   const owner: number[] = [];
   let open = false;
   blocks.forEach((group, i) => {
-    const text = promptText(group);
-    if (text !== null) {
-      if (open) runs[runs.length - 1]!.text += `\n\n${text}`;
-      else runs.push({ start: i, text });
+    const prompt = promptOf(group);
+    if (prompt !== null) {
+      if (open) runs[runs.length - 1]!.text += `\n\n${prompt.text}`;
+      else runs.push({ start: i, text: prompt.text, ts: prompt.ts });
       open = true;
     } else {
       open = false;
@@ -86,15 +100,22 @@ export function pinAt(
   holdsLastPrompt: boolean,
   hasOlder: boolean,
 ): Pin {
+  // A reported prompt that is another agent's walky talky message, or a program's (M109 spec 04), is not the person's
+  // last words: read it as none.
+  const reported = lastPrompt === null ? null : parseEnvelopeHeader(firstLine(lastPrompt.text));
+  const reportedKind = reported?.kind;
+  const reportedPrompt = reportedKind === "agent" || reportedKind === "client" ? null : lastPrompt;
   const visible = Math.max(top, 0);
   if (visible >= map.owner.length) return null;
   const at = map.owner[visible]!;
   if (at >= 0) {
     const run = map.runs[at]!;
-    return run.start < visible ? { kind: "held", text: run.text, start: run.start } : null;
+    return run.start < visible ? { kind: "held", text: run.text, start: run.start, ts: run.ts } : null;
   }
-  if (lastPrompt !== null && !holdsLastPrompt) {
-    return { kind: "reported", text: lastPrompt.text, truncated: lastPrompt.truncated === true };
+  if (reportedPrompt !== null && !holdsLastPrompt) {
+    // An operator's typed message ends with its closing line (closing marks, step 2); the pin shows it without.
+    const text = reported === null ? reportedPrompt.text : withoutWalkyCloser(reportedPrompt.text, reported.id);
+    return { kind: "reported", text, truncated: reportedPrompt.truncated === true, ts: reportedPrompt.ts };
   }
   return hasOlder ? { kind: "earlier" } : null;
 }

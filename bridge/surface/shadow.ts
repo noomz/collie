@@ -22,13 +22,12 @@
 import type { MuxAdapter } from "../mux/types.ts";
 import { redactText } from "../redact.ts";
 import type { AgentView } from "../types.ts";
-import { parseAnsi } from "../../web/src/lib/ansi.ts";
-import { splitLines } from "../../web/src/lib/blocks.ts";
+import { readRows } from "../../web/src/lib/surface/split.ts";
 import { DEFAULT_EDGE_PROFILE, type EdgeKind } from "../../web/src/lib/surface/edges.ts";
 import { emptyFoldState, readFold, stepFold, type FoldContext, type FoldState, type SurfaceInput, type SurfaceRead } from "../../web/src/lib/surface/fold.ts";
-import { readIsUnstyled, rowText, type IdleProfile } from "../../web/src/lib/surface/frame.ts";
+import { boxInk, ghostSuggestion, readIsUnstyled, rowText, wholeDraft, type IdleProfile } from "../../web/src/lib/surface/frame.ts";
 import { legacyFree, liftAsk, liftDialog, readerBlocks } from "../../web/src/lib/surface/lift.ts";
-import { findProfile, loadProfiles, profileFor, type Profile } from "../../web/src/lib/surface/profile.ts";
+import { findProfile, loadProfiles, profileFor, type MentionProfile, type Profile } from "../../web/src/lib/surface/profile.ts";
 import { askOf, frameImageKey, isFree, modalWord, shortHash, type Ask, type Surface, type SurfaceTurn } from "../../web/src/lib/surface/surface.ts";
 import type { CounterKey } from "./counters.ts";
 import { ASK_LIFETIME_MS, type AskBook } from "./ask.ts";
@@ -73,8 +72,20 @@ export interface ShadowReport {
   readonly counters: Readonly<Record<string, ShadowCounters>>;
 }
 
-/** Reads a binary's version for a profile, or null. Injected so tests run no process. */
-export type VersionReader = (profile: Profile) => Promise<string | null>;
+/**
+ * Reads a binary's version for a profile, or null. Injected so tests run no process. `paneId` is the
+ * pane the read is for, so the reader can read the program that pane runs (bridge/pane-binary.ts
+ * `createPaneVersion`, as the send path does): the PATH binary alone misses a harness the login shell
+ * does not put on the PATH.
+ */
+export type VersionReader = (profile: Profile, paneId?: string) => Promise<string | null>;
+
+/**
+ * The reader a shadow built with no `version` uses: the PATH binary on the login shell's PATH
+ * ({@link spawnBinaryVersion}). It takes no pane: a pane id is not a program, and index.ts gives the
+ * shadow the pane-aware reader.
+ */
+export const pathVersionReader: VersionReader = (profile) => spawnBinaryVersion(profile);
 
 export interface ShadowOptions {
   readonly mux: Pick<MuxAdapter, "readGrid">;
@@ -106,6 +117,22 @@ export interface ShadowOptions {
    * Defaults to an unref'd timer. A test passes its own clock.
    */
   readonly schedule?: (run: () => void, ms: number) => () => void;
+  /**
+   * Called when a read changes a pane's ask: one appears, another takes its place, or it goes. The bridge
+   * pokes the engine with it (bridge/index.ts), so the pane's status follows the read at once.
+   * `liftScreenAsks` (state-engine.ts) reads the newest Surface when a poll runs, and the Surface reads
+   * after the poll, so without the poke the mark trails the screen by one poll. On a quiet herd that poll
+   * is the idle interval away: a dialog a program draws with no status change of its own (a subagent's
+   * approval over an idle box, whose multiplexer status stays `done`) read `blocked` one to two idle
+   * intervals late, and `blocked` stayed that long after the dialog went (2026-12-09, a live pane).
+   */
+  readonly onAskChange?: (paneId: string) => void;
+}
+
+/** The id of the ask a read shows, or null: no read, no ask, or a box proven stale (see {@link SurfaceShadow.askOnScreen}). */
+function askIdOf(read: SurfaceRead | null): string | null {
+  if (read === null || read.surface.staleFrame === true) return null;
+  return askOf(read.surface.modal)?.id ?? null;
 }
 
 /** The default scheduler: an unref'd timer, cancelled by clearing it. */
@@ -143,6 +170,8 @@ interface PaneState {
   logged: Map<string, number>;
   /** The box rows a request proved stale ({@link SurfaceShadow.markStale}), until a read shows other rows; null with none. */
   staleFrame: string | null;
+  /** The suggestion a request's probe proved in this pane's box ({@link SurfaceShadow.markSuggestion}), until a read shows another box; null with none. */
+  suggestion: { readonly text: string; readonly ink: string } | null;
 }
 
 function emptyCounters(): ShadowCounters {
@@ -169,7 +198,8 @@ export function freeOnOldAxis(surface: Surface): boolean {
 export class SurfaceShadow {
   private readonly panes = new Map<string, PaneState>();
   private readonly counters = new Map<string, ShadowCounters>();
-  private readonly versions = new Map<string, { version: string | null; at: number; pending: boolean }>();
+  /** Each pane's agent version, keyed by pane: two panes of one agent may run two installs. */
+  private readonly versions = new Map<string, { profileId: string; version: string | null; at: number; pending: boolean }>();
   private observing = false;
   /** The read in flight per pane: a poll and a fresh read an edge asked for never read one pane at once. */
   private readonly reading = new Map<string, Promise<void>>();
@@ -180,7 +210,7 @@ export class SurfaceShadow {
   constructor(private readonly options: ShadowOptions) {
     this.log = options.log ?? ((line) => console.log(line));
     this.now = options.now ?? (() => Date.now());
-    this.readVersion = options.version ?? spawnBinaryVersion;
+    this.readVersion = options.version ?? pathVersionReader;
   }
 
   /** The newest Surface of a pane, or undefined before its first read. */
@@ -199,7 +229,7 @@ export class SurfaceShadow {
    * The input box of the pane's newest screen read, when it was read and the turn the Surface claimed
    * (ADR 0122): the box's text, "" when
    * empty or showing the placeholder, null when that read found no box (a dialog over it, an unreadable
-   * screen). Null before the pane's first read. The Send Protocol reads it for queued sends that came
+   * screen) or a box that shows only the tail of its draft ({@link wholeDraft}, a box at its scroll height). Null before the pane's first read. The Send Protocol reads it for queued sends that came
    * back to the box; the box text never leaves the bridge from here.
    */
   boxOf(paneId: string): { readonly box: string | null; readonly at: number; readonly turn: SurfaceTurn; readonly plain: boolean } | null {
@@ -210,7 +240,26 @@ export class SurfaceShadow {
     const turn = state?.read?.surface.turn ?? "unknown";
     // A read with no styling at all (herdr-core): a draft there may be the placeholder (M78 spec 06).
     const plain = fold.screen.rows !== null && readIsUnstyled(fold.screen.rows);
-    return { box: frame === null ? null : frame.placeholder ? "" : frame.interior.text, at: fold.screen.at, turn, plain };
+    // A box at its scroll height has no whole draft (null) before any suggestion check (PR 857, issue 854).
+    const whole = frame === null ? null : wholeDraft(frame);
+    return { box: whole === null ? null : this.showsSuggestion(state!) ? "" : whole, at: fold.screen.at, turn, plain };
+  }
+
+  /**
+   * The harness's own prompt suggestion in the pane's empty input box, as the newest screen read showed
+   * it, or null (ADR 0200). The state engine puts it on the pane as a suggestion of source `ghost`; no
+   * read is made for it, because this poll's read of the pane already found the box. A box the Send
+   * Protocol proved to hold a suggestion in a colour no profile lists (`markSuggestion`, omp) is a
+   * suggestion too, whose text it knows. A box proven stale, or a screen with no box in it, shows none.
+   * Only text a harness's profile says may be a suggestion (`ghostSuggestion`, web/src/lib/surface/frame.ts)
+   * counts; the text leaves here uncleaned and the caller cleans it.
+   */
+  ghostOf(paneId: string): string | null {
+    const state = this.panes.get(paneId);
+    const frame = state?.fold.screenRead?.frame ?? null;
+    if (state === undefined || state.idle === null || frame === null || state.staleFrame !== null) return null;
+    if (this.showsSuggestion(state)) return frame.interior.text;
+    return ghostSuggestion(frame, state.idle);
   }
 
   /**
@@ -223,6 +272,17 @@ export class SurfaceShadow {
     if (state === undefined || state.read === null || state.status === "revoked" || state.rangeRevoked) return false;
     const profile = loadProfiles().get(state.profileId);
     return profile !== undefined && profile.keys.interrupt.length > 0;
+  }
+
+  /**
+   * How the pane's harness reads a file reference (ADR 0203): the matched profile's `mention` block, for a
+   * pane read under that profile and not revoked at the binary's version, as {@link canStopOf} asks. Null
+   * otherwise. The pane row carries the form (bridge/mention.ts); a client offers files only with it.
+   */
+  mentionOf(paneId: string): MentionProfile | null {
+    const state = this.panes.get(paneId);
+    if (state === undefined || state.read === null || state.status === "revoked" || state.rangeRevoked) return null;
+    return loadProfiles().get(state.profileId)?.mention ?? null;
   }
 
   /** Every pane's Surface and every counter, for the debug route. */
@@ -250,6 +310,19 @@ export class SurfaceShadow {
   counterKeyOf(paneId: string): CounterKey | undefined {
     const state = this.panes.get(paneId);
     return state === undefined ? undefined : { harness: state.harness, version: state.version, profileId: state.profileId, status: state.status ?? "-" };
+  }
+
+  /**
+   * The binary version this shadow last read for the agent on a pane, from its cache: no read is
+   * started. Null when the agent has no profile, the pane's binary was not read yet under that
+   * agent's profile, or the read found no version. Report a problem and the trouble signal name it
+   * (1.27.4).
+   */
+  cachedVersion(paneId: string, harness: string): string | null {
+    const profile = findProfile(loadProfiles(), harness);
+    if (profile === undefined) return null;
+    const known = this.versions.get(paneId);
+    return known?.profileId === profile.id ? known.version : null;
   }
 
   /** The counter key of a pane: `harness@version`. */
@@ -281,6 +354,7 @@ export class SurfaceShadow {
         if (live.has(id)) continue;
         state.reread?.();
         this.panes.delete(id);
+        this.versions.delete(id);
       }
       for (const agent of agents) {
         try {
@@ -295,25 +369,29 @@ export class SurfaceShadow {
   }
 
   /**
-   * A harness's profile and its binary's version. The first read of a profile waits for the version
-   * (the shadow runs beside the poll, never in it); later reads use the cached one and refresh it in
-   * the background once it is older than VERSION_TTL_MS.
+   * A harness's profile and the version of the binary the pane runs for it. The first read on a pane
+   * (or after the pane's agent changed) waits for the version (the shadow runs beside the poll, never
+   * in it); later reads use the pane's cached one and refresh it in the background once it is older
+   * than VERSION_TTL_MS. One entry per live pane: two panes of one agent from two installs each keep
+   * their own version, and the reader's cache (bridge/surface/binary-version.ts `VersionCache`) keys
+   * each read by the program file, so the version is a function of the file.
    */
-  private async profileOf(harness: string): Promise<{ profile: Profile | null; version: string }> {
+  private async profileOf(harness: string, paneId: string): Promise<{ profile: Profile | null; version: string }> {
     const profile = findProfile(loadProfiles(), harness) ?? null;
     if (profile === null) return { profile: null, version: "-" };
-    const known = this.versions.get(profile.id);
-    if (known === undefined) {
-      const version = await this.readVersion(profile);
-      this.versions.set(profile.id, { version, at: this.now(), pending: false });
+    const known = this.versions.get(paneId);
+    if (known?.profileId !== profile.id) {
+      const version = await this.readVersion(profile, paneId);
+      this.versions.set(paneId, { profileId: profile.id, version, at: this.now(), pending: false });
       return { profile, version: version ?? "unread" };
     }
     if (this.now() - known.at > VERSION_TTL_MS && !known.pending) {
       known.pending = true;
-      this.readVersion(profile).then(
-        (version) => this.versions.set(profile.id, { version, at: this.now(), pending: false }),
-        () => this.versions.set(profile.id, { ...known, at: this.now(), pending: false }),
-      );
+      // A pane that closed, or changed agent, while the read ran keeps no answer from it.
+      const settle = (version: string | null): void => {
+        if (this.versions.get(paneId) === known) this.versions.set(paneId, { profileId: profile.id, version, at: this.now(), pending: false });
+      };
+      this.readVersion(profile, paneId).then(settle, () => settle(known.version));
     }
     return { profile, version: known.version ?? "unread" };
   }
@@ -337,7 +415,7 @@ export class SurfaceShadow {
 
   private async observePane(agent: AgentView): Promise<void> {
     const harness = agent.agent;
-    const { profile, version } = await this.profileOf(harness);
+    const { profile, version } = await this.profileOf(harness, agent.paneId);
     // The status is looked up once the binary was read, so its once-per-version note in the journal
     // names a real version. The anchors are the profile's whatever the status: the status gates the
     // send path (spec 05), not the reading.
@@ -369,6 +447,7 @@ export class SurfaceShadow {
         idle,
         logged: new Map(),
         staleFrame: null,
+        suggestion: null,
       };
       this.panes.set(agent.paneId, state);
     }
@@ -397,17 +476,50 @@ export class SurfaceShadow {
     } else {
       readKey = `${String(grid.value.revision)}:${shortHash(grid.value.text)}`;
       state.lastRevision = grid.value.revision;
-      const rows = splitLines(parseAnsi(grid.value.text));
+      const rows = readRows(grid.value.text);
       const blocks = readerBlocks(rows, harness);
       this.push(state, { seq: ++state.seq, source: "screen", at, revision: grid.value.revision, rows, ask: this.askOf(agent.paneId, blocks, grid.value.revision, profile) });
       state.lastLegacy = this.options.compare === false ? false : legacyFree(rows, blocks, harness);
     }
 
+    const askBefore = askIdOf(state.read);
     const read = this.folded(state);
     state.read = read;
+    if (askIdOf(read) !== askBefore) this.askChanged(agent.paneId);
+    // A screen that moved since the last read while the turn reads idle: something draws there that no
+    // status reports (a subagent's elapsed time, a background task), and it can put a dialog over the
+    // box with no event at all. Read it again after one fast poll interval, so the dialog is seen on
+    // that read and not at the next idle poll. A still screen takes no extra read.
+    if (grid.ok && state.countedRead !== null && state.countedRead !== readKey && read.surface.turn === "idle") this.readAgainSoon(state);
     if (state.countedRead === readKey) return;
     state.countedRead = readKey;
     this.count(agent.paneId, state, read);
+  }
+
+  /** Tell the bridge a pane's ask changed ({@link ShadowOptions.onAskChange}). A failure is a warning. */
+  private askChanged(paneId: string): void {
+    try {
+      this.options.onAskChange?.(paneId);
+    } catch (err) {
+      console.warn(`[surface] ask change on ${paneId} failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
+   * One fresh read of a pane after the fast poll interval, unless one is already waiting (an edge's, or
+   * the last moving read's). It skips a pane whose read is in flight, as a poll does: that read is at
+   * least as fresh, and asks again itself if the screen still moves.
+   */
+  private readAgainSoon(state: PaneState): void {
+    if (state.reread !== null) return;
+    const paneId = state.agent.paneId;
+    state.reread = (this.options.schedule ?? timerSchedule)(() => {
+      state.reread = null;
+      if (this.panes.get(paneId) !== state) return;
+      this.readPane(state.agent, "poll").catch((err) => {
+        console.warn(`[surface] fresh read of ${paneId} failed: ${String(err)}`);
+      });
+    }, this.options.pollMs);
   }
 
   /**
@@ -423,9 +535,35 @@ export class SurfaceShadow {
     if (state.read !== null) state.read = this.folded(state);
   }
 
+  /**
+   * A request's probe proved the box a pane shows the harness's own suggestion (issue 854): its words
+   * and the one colour they wear. The pane's Surface reads `composer: empty` on every read whose box
+   * shows those words in that colour, and the mark goes at the first read that shows anything else (a
+   * new suggestion, the same words typed or accepted, which wear the typed colour). The phone then shows
+   * no draft for it and offers no Clear. A pane the shadow has not read takes no mark. Never throws.
+   */
+  markSuggestion(paneId: string, ghost: { readonly text: string; readonly ink: string }): void {
+    const state = this.panes.get(paneId);
+    if (state === undefined) return;
+    state.suggestion = ghost;
+    if (state.read !== null) state.read = this.folded(state);
+  }
+
+  /** Whether the pane's newest screen shows, in its box, the suggestion a request proved ({@link markSuggestion}); drops the mark when it does not. */
+  private showsSuggestion(state: PaneState): boolean {
+    const mark = state.suggestion;
+    if (mark === null) return false;
+    const rows = state.fold.screen?.rows ?? null;
+    const frame = state.fold.screenRead?.frame ?? null;
+    // A box at its scroll height is never the suggestion (PR 857): text stands above its view.
+    if (rows !== null && frame !== null && !frame.placeholder && frame.scrolled !== true && frame.interior.text === mark.text && !readIsUnstyled(rows) && boxInk(rows, frame) === mark.ink) return true;
+    state.suggestion = null;
+    return false;
+  }
+
   /** The fold's read of a pane, marked `staleFrame` while its newest screen shows the box rows a request proved stale. */
   private folded(state: PaneState): SurfaceRead {
-    const read = readFold(state.fold, this.contextOf(state));
+    const read = this.withoutSuggestion(state, readFold(state.fold, this.contextOf(state)));
     if (state.staleFrame === null) return read;
     const rows = state.fold.screen?.rows ?? null;
     const frame = state.fold.screenRead?.frame ?? null;
@@ -434,6 +572,12 @@ export class SurfaceShadow {
       return read;
     }
     return { ...read, surface: { ...read.surface, staleFrame: true } };
+  }
+
+  /** A read whose box shows the proven suggestion ({@link markSuggestion}), as the empty box. */
+  private withoutSuggestion(state: PaneState, read: SurfaceRead): SurfaceRead {
+    if (read.surface.composer !== "draft" || !this.showsSuggestion(state)) return read;
+    return { ...read, surface: { ...read.surface, composer: "empty" } };
   }
 
   /** The ask a read lifted: through the session's book when it has one, else named by its content. */
