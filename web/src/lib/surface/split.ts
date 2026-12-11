@@ -56,11 +56,16 @@ export function splitColumn(lines: readonly StyledLine[]): number | null {
   while (end > 0 && texts[end - 1] === "") end--;
   if (end < MIN_ROWS) return null;
   const rows = texts.slice(0, end);
-  const candidates = [...separatorColumns(rows[0] ?? "")].filter((column) => column > 0);
-  const columns = rows.map(separatorColumns);
+  // The top row names every candidate, so most screens (no separator there) end here, before any other
+  // row is measured. The rest are measured lazily: a row's columns are read only while a candidate runs.
+  const first = separatorColumns(rows[0] ?? "");
+  const candidates = [...first].filter((column) => column > 0).toSorted((a, b) => a - b);
+  if (candidates.length === 0) return null;
+  const measured: Set<number>[] = [first];
+  const columnsAt = (index: number): Set<number> => (measured[index] ??= separatorColumns(rows[index] ?? ""));
   for (const column of candidates) {
-    const firstMissing = columns.findIndex((row) => !row.has(column));
-    const splitEnd = firstMissing === -1 ? rows.length : firstMissing;
+    let splitEnd = 1;
+    while (splitEnd < rows.length && columnsAt(splitEnd).has(column)) splitEnd++;
     if (splitEnd < MIN_ROWS) continue;
     const top = rows.slice(0, splitEnd);
     if (top.every((text) => BOX_AT_COLUMN_0.test(text)) || top.every((text) => cropText(text, column).trim() === "")) return null;
