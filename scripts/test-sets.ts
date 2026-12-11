@@ -47,6 +47,7 @@ export const FROZEN_BUN_IGNORE = [
   "bridge/inside/**",
   "cli/harness-link.test.ts",
   "cli/inside-embed.test.ts",
+  "inside/**",
   "scripts/harness-canary/**",
   "scripts/browser-leg-*.test.ts",
 ];

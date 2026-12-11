@@ -21,7 +21,7 @@
 //  - No unit, no bridge and no session is restarted, and no settings file is touched.
 
 import { HOST } from "../bridge/host.ts";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 
 import { hookTargetFileName, hookTargetsDir, parseHookTarget } from "../bridge/beacon/hook-targets.ts";
 import { linkRecordPath, parseLinkRecord, partsRoot, configHome } from "../bridge/inside/links.ts";
@@ -31,6 +31,7 @@ import type { CliContext } from "./context.ts";
 import { collieVersionBare } from "./context.ts";
 import { managedSettingsPath } from "./hold-entry.ts";
 import { CLAUDE_MOD_FILES, CLAUDE_MOD_NAME, claudeModVersion } from "./inside-embed.ts";
+import { FILE_PART_TEXTS } from "./inside-embed-files.js";
 import { ok, skipped, warn, type Finding } from "./finding.ts";
 import { EXIT, type Io } from "./io.ts";
 import type { Exec, Files } from "./sys.ts";
@@ -83,10 +84,26 @@ const CLAUDE_CALL_MS = 30_000;
 export const PART_MARKER = "// collie-inside part";
 const markerLine = (harness: string, version: string): string => `${PART_MARKER} ${harness} ${version}`;
 
+/** When a running session of each harness takes a part that was just written. */
+const TAKES_IT = {
+  claude: "A running Claude Code session takes it after /reload-plugins; a new session takes it at start.",
+  pi: "A running pi takes it after /reload; a new pi takes it at start.",
+  omp: "A running omp takes it after /reload; a new omp takes it at start.",
+  opencode: "A running opencode TUI takes it when it starts again.",
+} as const satisfies Record<LinkHarness, string>;
+
+/** How long a running session of each harness keeps a part that was just removed. */
+const KEEPS_IT = {
+  claude: "A running Claude Code session keeps its copy until /reload-plugins or its end.",
+  pi: "A running pi keeps its copy until /reload or its end.",
+  omp: "A running omp keeps its copy until /reload or its end.",
+  opencode: "A running opencode TUI keeps its copy until it ends.",
+} as const satisfies Record<LinkHarness, string>;
+
 /** The part text this build carries for a file harness, or null: no part for it in this build. */
 export type PartTexts = Readonly<Record<"pi" | "omp" | "opencode", string | null>>;
-/** No file part ships yet (M99 specs 06 and 08 add them). */
-export const BUILT_PARTS = { pi: null, omp: null, opencode: null } satisfies PartTexts;
+/** The file parts this build carries (inside/pi, inside/opencode); omp has none yet. */
+export const BUILT_PARTS = { pi: FILE_PART_TEXTS.pi, omp: FILE_PART_TEXTS.omp, opencode: FILE_PART_TEXTS.opencode } satisfies PartTexts;
 
 export interface HarnessLinkDeps {
   readonly ctx: CliContext;
@@ -109,11 +126,22 @@ const TEMP_SUFFIX = ".collie-tmp";
 /** The name the old part folder carries for the moment between the two renames. */
 const OLD_SUFFIX = ".collie-old";
 
-/** Where a file part goes. */
+/** An absolute folder an environment variable names, or null when it names none. */
+function declaredDir(env: CliContext["env"], name: string): string | null {
+  const declared = env[name]?.trim() ?? "";
+  return declared !== "" && isAbsolute(declared) ? declared : null;
+}
+
+/**
+ * Where a file part goes. pi reads its extensions from `<agent dir>/extensions`, the agent dir moved by
+ * `PI_CODING_AGENT_DIR`. opencode 2.x loads a TUI plugin only as a folder under `<config>/plugins/` whose
+ * entry is `tui.*`, the config folder moved by `OPENCODE_CONFIG_DIR`; a single file there never loads.
+ */
 export function filePartPath(ctx: Pick<CliContext, "env" | "home">, harness: "pi" | "omp" | "opencode"): string {
-  if (harness === "pi") return join(ctx.home, ".pi", "agent", "extensions", "collie-inside.ts");
+  if (harness === "pi") return join(declaredDir(ctx.env, "PI_CODING_AGENT_DIR") ?? join(ctx.home, ".pi", "agent"), "extensions", "collie-inside.ts");
   if (harness === "omp") return join(ctx.home, ".omp", "agent", "extensions", "collie-inside.ts");
-  return join(configHome(ctx.env, ctx.home), "opencode", "plugin", "collie-inside.js");
+  const config = declaredDir(ctx.env, "OPENCODE_CONFIG_DIR") ?? join(configHome(ctx.env, ctx.home), "opencode");
+  return join(config, "plugins", "collie-inside", "tui.ts");
 }
 
 /** The Claude mod's folder. */
@@ -276,8 +304,8 @@ export function cmdHarnessLink(deps: HarnessLinkDeps, harness: LinkHarness): num
   const version = wrote.version ?? ourVersion(deps);
   writeRecord(deps, harness, version);
   io.out(`linked ${harness}: ${INSTALL_WORD[harness]} ${version}.`);
-  if (harness === "claude") io.out("  A running Claude Code session takes it after /reload-plugins; a new session takes it at start.");
-  io.out(`  This is an experiment, for Claude Code only. The screen path stays the normal road. \`collie harness unlink ${harness}\` turns it off.`);
+  io.out(`  ${TAKES_IT[harness]}`);
+  io.out(`  This is an experiment. The screen path stays the normal road. \`collie harness unlink ${harness}\` turns it off.`);
   if (blockedByPolicy(deps, harness)) io.out(`  note: a managed setting (allowManagedHooksOnly) stops the hooks of user plugins here, so the ${INSTALL_WORD[harness]} stays idle.`);
   return EXIT.OK;
 }
@@ -328,7 +356,7 @@ export function cmdHarnessUnlink(deps: HarnessLinkDeps, harness: LinkHarness): n
   }
   deps.io.out(`unlinked ${harness}.`);
   if (done.note !== null) deps.io.err(`  warning: ${done.note}`);
-  if (harness === "claude") deps.io.out("  A running Claude Code session keeps its copy until /reload-plugins or its end.");
+  deps.io.out(`  ${KEEPS_IT[harness]}`);
   return done.note === null ? EXIT.OK : EXIT.FAIL;
 }
 

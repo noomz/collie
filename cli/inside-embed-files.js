@@ -14,6 +14,9 @@ import registerTs from "../inside/claude/hooks/register.ts" with { type: "text" 
 import coreTs from "../inside/claude/hooks/core.ts" with { type: "text" };
 // oxlint-disable-next-line import/default
 import typesDts from "../inside/claude/types/index.d.ts" with { type: "text" };
+// The file parts (one file each, M99 specs 06 and 08): pi's extension and opencode's TUI plugin, also as text.
+import piPart from "../inside/pi/collie-inside.ts" with { type: "text" };
+import opencodePart from "../inside/opencode/tui.ts" with { type: "text" };
 
 export const CLAUDE_MOD_FILES = [
   { path: ".claude-plugin/plugin.json", text: pluginJson },
@@ -22,3 +25,6 @@ export const CLAUDE_MOD_FILES = [
   { path: "hooks/core.ts", text: coreTs },
   { path: "types/index.d.ts", text: typesDts },
 ];
+
+/** The file parts this build carries, by harness; null where none ships. `cli/harness-link.ts` writes them. */
+export const FILE_PART_TEXTS = { pi: piPart, omp: null, opencode: opencodePart };

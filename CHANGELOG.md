@@ -26,6 +26,7 @@ Running a crew? Update the lead first; members follow on their own. Details:
 ### Added
 
 - **`collie agent prompt` sends a program's message to one agent session from a terminal.** It is a shorter spelling of `collie api message send`: it takes the session id and the words, or reads the text from stdin, and needs the same `send` token. The agent sees that a program wrote it, never you.
+- **pi and opencode can take a phone message as data, like Claude Code.** `collie harness link pi` and `collie harness link opencode` install a small plugin inside the agent, and a plain message then goes into the live session with no key typed, so a draft you left in the box stays where it is. It is an experiment and off until you link it; everything else keeps typing as before.
 
 ### Fixed
 

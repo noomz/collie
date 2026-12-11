@@ -235,7 +235,7 @@ apps. See [Web Push](voice-and-push.md#web-push-optional).
 
 ## Send by data (optional, experimental)
 
-Send by data is an experiment. You turn it on yourself, for Claude Code only, and nothing in Collie
+Send by data is an experiment. You turn it on yourself, for Claude Code, pi or opencode, and nothing in Collie
 asks you to. The normal road is the screen: Collie types each message into the pane and reads the box
 back to prove it arrived. That road works with no link, and it carries every message that the link
 does not.
@@ -247,6 +247,8 @@ many sends can still go by the screen. `collie harness unlink claude` turns the 
 
 ```bash
 collie harness link claude     # needs Claude Code on your PATH
+collie harness link pi         # pi's extensions folder; a running pi takes it after /reload
+collie harness link opencode   # opencode 2.x TUI plugin; a running TUI takes it at its next start
 collie harness status          # which harnesses are linked
 collie harness unlink claude   # back to typing, for every session
 ```
@@ -268,10 +270,20 @@ What linking does:
   has not run `/reload-plugins`, and a session that runs as a background job.
 - The plugin never calls a model, never reads a key or a password, and writes no file.
 
+For pi and opencode the link writes one file and runs no command:
+
+| Harness | File | Goes by data | Keeps the screen path |
+| --- | --- | --- | --- |
+| pi | `~/.pi/agent/extensions/collie-inside.ts` (moved by `PI_CODING_AGENT_DIR`) | a plain message, a steer, a WalkyTalky message | everything else; pi asks no permission |
+| opencode | `~/.config/opencode/plugins/collie-inside/tui.ts` (moved by `OPENCODE_CONFIG_DIR`) | a plain message and a WalkyTalky message, each queued as its own turn | permissions, questions, steers |
+
+The opencode plugin runs in the TUI, not in opencode's server, because one server can serve several
+TUIs and only the TUI is the program in your pane.
+
 What it does not do:
 
-- Nothing goes by data until you run `collie harness link claude`. Only Claude Code can be linked;
-  the other agents keep the screen path.
+- Nothing goes by data until you run `collie harness link <harness>`. Claude Code, pi and opencode
+  can be linked; the other agents keep the screen path.
 - It does not remove send failures. When Claude Code refuses a message and nothing entered, the same
   send is typed once by the screen road. Any other failure still reads "may have arrived".
 - Windows keeps the screen path. `collie harness link` refuses there.

@@ -249,10 +249,21 @@ describe("harness verbs for the data path (M99 spec 09)", () => {
   test("marker: opencode's part goes to its plugin folder; a harness with no part in this build is refused", () => {
     const r = lab({ parts: PARTS });
     expect(cmdHarnessLink(r.deps, "opencode")).toBe(EXIT.OK);
-    expect(filePartPath(r.deps.ctx, "opencode")).toBe(join(r.home, ".config", "opencode", "plugin", "collie-inside.js"));
+    // opencode 2.x loads a TUI plugin only as a folder under `plugins/` with a `tui.*` entry.
+    expect(filePartPath(r.deps.ctx, "opencode")).toBe(join(r.home, ".config", "opencode", "plugins", "collie-inside", "tui.ts"));
     const none = lab();
-    expect(cmdHarnessLink(none.deps, "pi")).toBe(EXIT.FAIL);
-    expect(none.io.stderr.join("\n")).toContain("no plugin for pi");
+    // This build ships pi and opencode parts; omp has none yet.
+    expect(cmdHarnessLink(none.deps, "omp")).toBe(EXIT.FAIL);
+    expect(none.io.stderr.join("\n")).toContain("no plugin for omp");
+  });
+
+  test("marker: pi and opencode follow the folder their own variable moves, absolute only", () => {
+    const ctx = { home: "/h", env: { PI_CODING_AGENT_DIR: "/x/pi", OPENCODE_CONFIG_DIR: "/y/oc" } };
+    expect(filePartPath(ctx, "pi")).toBe(join("/x/pi", "extensions", "collie-inside.ts"));
+    expect(filePartPath(ctx, "opencode")).toBe(join("/y/oc", "plugins", "collie-inside", "tui.ts"));
+    const relative = { home: "/h", env: { PI_CODING_AGENT_DIR: "pi", OPENCODE_CONFIG_DIR: "oc" } };
+    expect(filePartPath(relative, "pi")).toBe(join("/h", ".pi", "agent", "extensions", "collie-inside.ts"));
+    expect(filePartPath(relative, "opencode")).toBe(join("/h", ".config", "opencode", "plugins", "collie-inside", "tui.ts"));
   });
 
   claudeTest("update: harness sync rewrites an older linked part with this build's", () => {

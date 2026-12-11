@@ -104,9 +104,11 @@ local:
                                     shell
   ✓        link-claude              not linked: an optional experiment; Collie
                                     uses the screen path
-  ✓        link-pi                  not linked: no plugin for it in this build
+  ✓        link-pi                  not linked: an optional experiment; Collie
+                                    uses the screen path
   ✓        link-omp                 not linked: no plugin for it in this build
-  ✓        link-opencode            not linked: no plugin for it in this build
+  ✓        link-opencode            not linked: an optional experiment; Collie
+                                    uses the screen path
   ✓        sends-agy                no sends in the last 7 days
   ✓        sends-claude             no sends in the last 7 days
   ✓        sends-codex              no sends in the last 7 days
@@ -241,9 +243,11 @@ local:
                                     shell
   ✓        link-claude              not linked: an optional experiment; Collie
                                     uses the screen path
-  ✓        link-pi                  not linked: no plugin for it in this build
+  ✓        link-pi                  not linked: an optional experiment; Collie
+                                    uses the screen path
   ✓        link-omp                 not linked: no plugin for it in this build
-  ✓        link-opencode            not linked: no plugin for it in this build
+  ✓        link-opencode            not linked: an optional experiment; Collie
+                                    uses the screen path
   ✓        sends-agy                no sends in the last 7 days
   ✓        sends-claude             no sends in the last 7 days
   ✓        sends-codex              no sends in the last 7 days
