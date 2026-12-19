@@ -427,6 +427,22 @@ unnumbered pi dialog at all.
 | `pi--v0871-permission-gate-narrow-moved.txt` | The same dialog at 80 columns, ` → No` | walk |
 | `pi--v0871-permission-gate-narrow.txt` | The 80-column dialog after `herdr pane send-keys <pane> Up`, ` → Yes` | walk (the pair in `walk-pairs.ts`) |
 
+## pi-permission-system's dialog on pi 1.10.0 (captured 2026-12-12, Herdr 0.9.x)
+
+Pi 1.10.0 with `@gotgenes/pi-permission-system` 51.0.0. A real model turn ran
+`ssh -o BatchMode=yes -o ConnectTimeout=3 127.0.0.1 true`, which the policy's `ssh *` rule sends to the
+dialog. Read with `herdr pane read <pane> --source visible --ansi`. The file keeps the tool row and the
+dialog as read, from the tool block down to the hint row; the transcript above was replaced by one
+neutral prompt row and the footer by pi's stock two rows, so no user, host, home path or model name
+is in it. With the extension's `doublePressToConfirm` off, one `n` denied at once and a second `n`
+landed in the editor, so pi/permission.ts walks the pointer and confirms with Enter. Collie 1.32.2
+read this screen as no dialog at all.
+
+| Fixture | State | Reads as |
+| --- | --- | --- |
+| `pi--v1100-permission-dialog.txt` | `▶ (y) Yes` pointed, four options | walk: Yes, Yes for the session, No, No with a reason |
+| `pi--v1100-permission-dialog-moved.txt` | The same dialog after `herdr pane send-keys <pane> Down`, `▶ (s)`; the countdown left the hint row on the first key | walk (the pair in `walk-pairs.ts`) |
+
 ## pi quoted-dialog negatives (built 2026-10-12 from the captures above)
 
 Agent prose can quote a whole question dialog. These four files are BUILT, not captured: a real
@@ -4541,3 +4557,21 @@ was changed: no user, host or path name is on either screen.
 |---|---|
 | `claude--v2-1-339-select-one--w120.txt` | Herdr: the ask form as it opens, `❯` on `1. Apple`, each option with a description equal to its label, `Enter to select` footer |
 | `claude--v2-1-339-core-select-one--w200.txt` | herdr-core: the same question on the core's 200-column screen, plain text, the prompt on one row |
+
+## Claude Code 2.1.348 light-theme empty-box hint (issue 937, 2026-12-16, Herdr ANSI, 100 columns)
+
+On Claude Code 2.1.348 with `"theme": "light"` (or `"auto"` resolving to light), `herdr pane read --format ansi` shows the empty-box hint with no faint attribute (`ESC[2m`), only foreground colour `ESC[38;2;95;95;95m` (`❯ ESC[0m ESC[38;2;95;95;95m Try "refactor <filepath>" ESC[0m`), where dark mode draws `ESC[2m`. Both files live in `web/src/fixtures/surface/`, built from the reported Herdr ANSI prompt row and Claude Code's light-theme rule (`rgb(138,138,138)`) and footer (`rgb(102,102,102)`) colours with neutral banner text (`~/project`). Pinned by `web/src/lib/surface/claude-light-placeholder.test.ts` and `bridge/surface/protocol.claude-light-hint.test.ts`.
+
+| Fixture | State | What it shows |
+|---|---|---|
+| `claude--v2-1-348-light-idle--w100.txt` | `idle` | Empty box showing `Try "refactor <filepath>"` in `rgb(95,95,95)` with no faint attribute: reads empty via `idle.placeholders.fg` |
+| `claude--v2-1-348-light-draft--w100.txt` | `draft` | The same light-theme screen holding a typed draft `fix the failing tests` in default ink: reads as a draft |
+
+## Claude Code 2.1.350 `CLAUDE_CONFIG_DIR` warning over slash-command list (2026-12-16, Herdr ANSI, 120 columns)
+
+When `CLAUDE_CONFIG_DIR` is set (as with Collie Accounts), Claude Code 2.1.350 draws a wrapped yellow `⚠ ~/.claude/CLAUDE.md and ~/.claude/rules no longer load here because CLAUDE_CONFIG_DIR is set · …` warning directly under the box's bottom rule, above both the idle mode row and the slash-command completion list. Both files live in `web/src/fixtures/surface/`, captured live from Herdr in the browser leg with the config path replaced by `~/.config/collie/accounts/work/CLAUDE.md`. Pinned by `web/src/lib/surface/command-list.test.ts` and `bridge/surface/protocol.claude-21350.test.ts`.
+
+| Fixture | State | What it shows |
+|---|---|---|
+| `claude--v2-1-350-config-dir-idle--w120.txt` | `idle` | Empty box over the two-row `⚠` `CLAUDE_CONFIG_DIR` warning and `⏸ manual mode on · ? for shortcuts`: reads idle, free |
+| `claude--v2-1-350-config-dir-slash-model--w120.txt` | `draft` | Box holding `/model` over the two-row `⚠` warning and the eight-row slash list pointed at `❯ /model`: reads own command list via `commandList.header`, `modal: "none"` |

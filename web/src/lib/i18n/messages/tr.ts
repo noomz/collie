@@ -173,6 +173,9 @@ export const tr: Dictionary = {
   "settings.enterSends.title": "Enter gönderir",
   "settings.enterSends.hint":
     "Fiziksel klavyede Enter mesajı gönderir, Shift+Enter yeni satır ekler. Ekran klavyesinde Enter her zaman yeni satır ekler.",
+  "settings.tabNameFirst.title": "Önce sekme adı",
+  "settings.tabNameFirst.hint":
+    "Bu cihazda tek bölmeli bir sekme, Collie'de verilen ad veya ajandaki oturum adı yerine sekmenin adını kullanır. Anlık bildirimler varsayılan sırayı korur.",
   "settings.projectPictures.title": "Proje resimleri",
   "settings.projectPictures.hint":
     "Bir deponun collie.toml dosyasında belirttiği resmi, köşede logo ile birlikte ajan logosunun yerine gösterir ve anlık bildirimlerin simgesi olarak da kullanır.",
@@ -1108,6 +1111,7 @@ export const tr: Dictionary = {
   "paneActions.hostBlockSuffix": "{hostBlock}; yanıt verene kadar yeniden adlandırma ve kapatma kullanılamaz.",
   "paneActions.rename.label": "Yeniden adlandır",
   "paneActions.rename.placeholder": "bu bölmeyi adlandırın",
+  "paneActions.rename.tabNameFirstHint": "Önce sekme adı açık, bu yüzden bu cihaz sekmenin adını gösterir. Sekmeyi yeniden adlandırın veya bu ayarı kapatın.",
   "paneActions.close.label": "Bölmeyi kapat",
   "paneActions.close.conversation": "Konuşmayı kapat",
   "paneActions.close.confirm": "Kapatmak için tekrar dokunun",

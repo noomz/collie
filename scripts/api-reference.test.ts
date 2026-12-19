@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { API_MARKER, API_MARKER_HEADER, HTTP_ROUTES } from "../bridge/api/http-routes.ts";
-import { ANSWER_TYPES, bodyOf, clientRows, displayPath, ownerIdRule, ownerRows, REFERENCE_COMMAND, REFERENCE_PAGE, renderReference } from "./api-reference.ts";
+import { ANSWER_TYPES, answerTypeList, bodyOf, clientRows, displayPath, ownerIdRule, ownerRows, REFERENCE_COMMAND, REFERENCE_PAGE, renderReference } from "./api-reference.ts";
 
 const ROOT = join(import.meta.dir, "..");
 
@@ -44,11 +44,16 @@ describe("the API reference page", () => {
   test("every client row names the type of its answer, or says none, and every named type is declared in its file", () => {
     const shown = new Set(clientRows().map((row) => displayPath(row.path)));
     expect([...ANSWER_TYPES.keys()].toSorted()).toEqual([...shown].toSorted());
-    for (const named of ANSWER_TYPES.values()) {
-      if (named === null) continue;
-      const source = read(named.file);
-      expect({ type: named.name, declared: new RegExp(`(?:interface|type)\\s+${named.name}\\b`, "u").test(source) }).toEqual({ type: named.name, declared: true });
+    for (const spec of ANSWER_TYPES.values()) {
+      for (const named of answerTypeList(spec)) {
+        const source = read(named.file);
+        expect({ type: named.name, declared: new RegExp(`(?:interface|type)\\s+${named.name}\\b`, "u").test(source) }).toEqual({ type: named.name, declared: true });
+      }
     }
+    expect(PAGE).toContain("`PaneChatResponse` (`/chat`), `PaneHistoryResponse` (`/history`), `PinRow` (`/pins` items)");
+    expect(PAGE).toContain("`SendReceiptsAnswer`");
+    expect(PAGE).toContain("`inbox.bad_query`");
+    expect(PAGE).toContain("`inbox.too_many_waits`");
   });
 
   test("the page says experimental, names the marker and the token's source, and never shows a token", () => {
@@ -64,7 +69,7 @@ describe("the API reference page", () => {
     const owner = PAGE.slice(PAGE.indexOf("## The owner's client"), PAGE.indexOf("## What this page does not say"));
     const lines = owner.split("\n").filter((l) => /^\| (?:GET|POST|DELETE) /u.test(l));
     const rows = ownerRows().flatMap((row) => (row.methods === "*" ? [] : row.methods.map((method) => ({ row, method }))));
-    expect(rows.length).toBe(21);
+    expect(rows.length).toBe(25);
     expect(lines.length).toBe(rows.length);
     for (const { row, method } of rows) {
       const line = lines.find((l) => l.startsWith(`| ${method} | \`${displayPath(row.path)}\` |`));
@@ -82,6 +87,18 @@ describe("the API reference page", () => {
     expect(rule("POST", "/api/pane/<id>/keys")).toContain("`id`, required");
     expect(rule("POST", "/api/pane/<id>/reply")).toContain("`id`, required");
     expect(rule("GET", "/api/pane/<id>/files")).toBe("none: it changes nothing");
+    expect(rule("GET", "/api/pane/<id>/changes")).toBe("none: it changes nothing");
+    expect(rule("GET", "/api/workspace/<id>/changes")).toBe("none: it changes nothing");
+    expect(rule("POST", "/api/pane/<id>/upload")).toBe("none: multipart form data; saves a temporary upload file swept after 48 hours");
+    expect(rule("GET", "/api/pane/<id>/claude-commands")).toBe("none: it changes nothing");
+    // Guard: no non-GET owner route (other than read-only `files/exist`) may silently fall into the no-op wording.
+    const readOnlyOwnerPosts = new Set(["POST /api/pane/<id>/files/exist"]);
+    for (const { row, method } of rows) {
+      if (method === "GET") continue;
+      const key = `${method} ${displayPath(row.path)}`;
+      if (readOnlyOwnerPosts.has(key)) continue;
+      expect({ key, rule: ownerIdRule(row, method) }).not.toEqual({ key, rule: "none: it changes nothing" });
+    }
     expect(owner).toContain("owner.member_too_old");
     expect(owner).toContain("owner.not_from_token");
   });

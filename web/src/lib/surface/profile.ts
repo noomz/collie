@@ -230,6 +230,13 @@ export interface CommandListRows {
    */
   readonly sides?: readonly CommandListSide[];
   /**
+   * The harness's own rows that may stand between the box's bottom edge and a list drawn under the box
+   * (a wrapped `⚠ …` warning banner): the first row matches `pattern`, no row in the header is blank,
+   * and the header is at most `maxRows` tall. The rows are left in place for modal cues, so a dialog
+   * cue there still stops a send. Optional: with none, the list opens on the row straight under the edge.
+   */
+  readonly header?: CommandListHeader;
+  /**
    * The harness's own rows that stay on screen under a list drawn under the box (a folder row and a
    * stats row): the first row after the list matches `pattern`, and from it to the screen's last row
    * the rows are one run with no blank row, at most `maxRows` tall. Optional: with none, the list runs
@@ -353,6 +360,14 @@ export interface PopupRows {
 
 /** A side of the box a command list stands on. */
 export type CommandListSide = "under" | "above" | "inside";
+
+/** The rows that may stand over a command list drawn under the box ({@link CommandListRows.header}). */
+export interface CommandListHeader {
+  /** A regular expression source for the header's first row, matched with its trailing space cut. */
+  readonly pattern: string;
+  /** The header's most rows, wrapped lines included. */
+  readonly maxRows: number;
+}
 
 /** The rows that stay under a command list drawn under the box ({@link CommandListRows.footer}). */
 export interface CommandListFooter {
@@ -609,6 +624,15 @@ export interface FrameScroll {
    * view, whatever the rows in view hold. Absent: a box with no prompt row is no box.
    */
   readonly marker?: string;
+  /**
+   * The prompt-row text that marks a box as scrolled while its prompt row stays in view (agy 1.5.30's
+   * `> ↑ N more lines`): when the prompt row's draft hole matches this pattern and at least one draft
+   * row stands below it, the prompt row holds the scroll indicator rather than draft text, the rows
+   * under it are the visible tail of a longer draft, and the frame reads `scrolled: true`. The marker
+   * row is left out of `interior.text` so a tail compare checks only the visible draft rows. Absent:
+   * a prompt row always holds draft text.
+   */
+  readonly promptMarker?: string;
 }
 
 /** The ghost text after the cursor ({@link Profile.idle.inlineHint}). */
@@ -1507,7 +1531,8 @@ function commandList(value: JsonValue | undefined): CommandListRows {
   const base: CommandListRows = { pointer: one("pointer"), entry: one("entry"), wrapped: one("wrapped") };
   const withLead = node.lead === undefined ? base : { ...base, lead: commandListLead(node.lead, `${path}.lead`) };
   const withSides = node.sides === undefined ? withLead : { ...withLead, sides: commandListSides(node.sides, `${path}.sides`) };
-  const withFooter = node.footer === undefined ? withSides : { ...withSides, footer: commandListFooter(node.footer, `${path}.footer`) };
+  const withHeader = node.header === undefined ? withSides : { ...withSides, header: commandListBand(node.header, `${path}.header`) };
+  const withFooter = node.footer === undefined ? withHeader : { ...withHeader, footer: commandListBand(node.footer, `${path}.footer`) };
   const withNamespaces = node.namespaces === undefined ? withFooter : { ...withFooter, namespaces: commandListNamespaces(node.namespaces, `${path}.namespaces`) };
   if (node.pointerBold !== undefined && node.pointerBold !== true && node.pointerBold !== false) fail(`${path}.pointerBold`, "must be true or false");
   if (node.argumentHint !== undefined && node.argumentHint !== true && node.argumentHint !== false) fail(`${path}.argumentHint`, "must be true or false");
@@ -1558,7 +1583,7 @@ function commandListSides(value: JsonValue, path: string): CommandListSide[] {
   return sides.filter((side): side is CommandListSide => side === "under" || side === "above" || side === "inside");
 }
 
-function commandListFooter(value: JsonValue, path: string): CommandListFooter {
+function commandListBand(value: JsonValue, path: string): CommandListHeader {
   const node = object(value, path);
   const compiled = pattern(field(node, "pattern", path), `${path}.pattern`);
   if (compiled.test("")) fail(`${path}.pattern`, "must not match a blank row");
@@ -1756,8 +1781,10 @@ function parseScroll(value: JsonValue, maxDraftRows: number): FrameScroll {
   const keeps = oneOf(field(node, "keeps", "idle.frame.scroll"), "idle.frame.scroll.keeps", SCROLL_KEEPS);
   const rows = whole(field(node, "rows", "idle.frame.scroll"), "idle.frame.scroll.rows", 1);
   if (rows > maxDraftRows) fail("idle.frame.scroll.rows", "must not pass maxDraftRows: the walk would never read a box that tall");
-  if (node.marker === undefined) return { keeps, rows };
-  return { keeps, rows, marker: pattern(node.marker, "idle.frame.scroll.marker").source };
+  let scroll: FrameScroll = { keeps, rows };
+  if (node.marker !== undefined) scroll = { ...scroll, marker: pattern(node.marker, "idle.frame.scroll.marker").source };
+  if (node.promptMarker !== undefined) scroll = { ...scroll, promptMarker: pattern(node.promptMarker, "idle.frame.scroll.promptMarker").source };
+  return scroll;
 }
 
 /** The most rows `idle.frame.bottomWraps` may name: each one is a row of the bottom edge's shape the walk passes. */

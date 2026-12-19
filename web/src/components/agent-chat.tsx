@@ -26,6 +26,7 @@ import type { AgentLaunch } from "@/lib/agent-startup";
 import { useChatReady } from "@/hooks/use-chat-ready";
 import { startStatusOf, usePaneStart } from "@/hooks/use-pane-start";
 import { useHandover, useHeldBody } from "@/hooks/use-handover";
+import { isScrollbarPress } from "@/hooks/use-long-press";
 import { useLatestReply } from "@/hooks/use-latest-reply";
 import { useComposerOffscreenWatch } from "@/hooks/use-composer-offscreen";
 import { finishedTurnKey, useMirrorImages } from "@/hooks/use-mirror-images";
@@ -147,6 +148,7 @@ import type { MenuBlockAction } from "@/components/menu-block";
 import { locateReply } from "@/lib/latest-reply";
 import { askOlderRows, canGrowRequestedLines, getRequestedLines, growRequestedLines } from "@/lib/loaders";
 import { paneName, panePlaceParts } from "@/lib/pane-name";
+import { useTabNameFirst } from "@/lib/tab-name-first";
 import { paneHeaderLine, paneProgress, paneSubtitle } from "@/lib/pane-marks";
 import { PaneSignalBar } from "@/components/pane-signal-bar";
 import { PaneSignalsStrip } from "@/components/pane-signals-strip";
@@ -357,6 +359,7 @@ export function AgentChat({
   );
   const nav = useNav();
   const { revision: localeRevision } = useLocale();
+  useTabNameFirst();
   // Poll-truth "is the data on screen not live". The one header shell derives the same boolean from
   // the same two root-snapshot fields to drive the Collie mark; here we use it to dim the header's
   // status dot AND its status word, so the pane stops presenting the last snapshot's status as
@@ -2563,6 +2566,9 @@ export function AgentChat({
   //    collapsing the selection and popping the keyboard.
   function focusFromMirror(e: ReactMouseEvent<HTMLDivElement>) {
     if (!prefs.tapToFocus) return;
+    // Clicking or releasing on a native scrollbar (wide table, code block, terminal mirror) drives
+    // scrolling and must never steal focus to the composer (#935).
+    if (isScrollbarPress(e)) return;
     // SAFETY: a React mouse event's `target` is the DOM node the tap landed on — an Element by
     // construction for a click inside this div. React types it as the generic `EventTarget`, which
     // has no `closest`; the optional call below still covers a target that somehow isn't one.

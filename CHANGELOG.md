@@ -33,6 +33,60 @@ Running a crew? Update the lead first; members follow on their own. Details:
 - **A trick update that only changes line endings shows its lines on a Mac too.** On a machine whose git turns line endings into LF by itself, the approval card showed such a file as changed with nothing to read. Collie now asks git for the exact bytes.
 - **A side panel that stops above the input box no longer hides the box.** A panel drawn down the right of the pane, such as a session sidebar that ends a few rows above the prompt, made Collie miss the input box, so sends from the phone were refused. Collie now sets such a panel aside when it reads the screen, as it already did for a panel that runs the full height. The pane on your phone still shows the whole screen.
 
+## [1.33.1] - 2026-12-17
+
+### Fixed
+
+- **Two pi sessions in one folder on Windows now open in Chat on herdr-core.** On Windows, npm launches `pi` through `node.exe` and `dist\cli.js`, or `herdr-core` omits foreground `argv`. Collie previously ignored the pane's `pi.session_file` terminal label and kept both panes on the shared-folder card. Collie now falls back to the pane's reported harness identity when foreground arguments do not name another harness. It also handles Windows paths cleanly in herdr-core layouts and pi session folders. Nothing to turn on. Thanks @xaltmiles (#942). ([109772a](https://github.com/AltanS/collie/commit/109772a))
+- **Widened crew views keep each session's workspaces and tab order separate.** When viewing all sessions on a machine in a crew, workspaces from different sessions no longer interleave. One session's tab order no longer spills onto another session on the bridge or in the web UI. Holding the dashboard list under a finger also keeps session order and server topology fixed until you lift. Nothing to turn on. Thanks @GGGODLIN (#946). ([b4d94dd](https://github.com/AltanS/collie/commit/b4d94dd), [141f3c5](https://github.com/AltanS/collie/commit/141f3c5))
+- **Port links handle dual-stack IPv4-mapped and zoned IPv6 binds accurately.** Listening port chips now recognise IPv4-mapped IPv6 and zoned IPv6 binds. They leave loopback and link-local IPv6 addresses unlinked. They also match the proven link host's IPv4 and IPv6 DNS families, so an IPv4-only server never links to an IPv6-only hostname, or the reverse. Nothing to turn on. Thanks @GGGODLIN (#945). ([277dab8](https://github.com/AltanS/collie/commit/277dab8), [141f3c5](https://github.com/AltanS/collie/commit/141f3c5))
+- **`collie walky reply --reply-to` keeps the first word of the reply.** Passing `--reply-to <id>` instead of a positional message id no longer drops the first word of the reply text or strips `--plain` from the body. Passing both a positional/`--to` id and `--reply-to` now causes a usage error. Nothing to turn on. Thanks @GGGODLIN (#944). ([6fb50c1](https://github.com/AltanS/collie/commit/6fb50c1))
+- **`collie walky cancel --because` routes ask and message ids properly.** Placing `--because <reason>` before an ask id no longer routes the command to message cancellation. A reason that resembles an ask id also no longer hijacks a message cancel. Nothing to turn on. Thanks @GGGODLIN (#943). ([4d1592e](https://github.com/AltanS/collie/commit/4d1592e))
+
+## [1.33.0] - 2026-12-16
+
+### Added
+
+- **Owner tokens now reach Changes, uploads, and composer commands.** Clients authenticated with `collie token mint <name> --owner` can now inspect the Changes view of a pane or a space, upload attachments to a pane (with the same size limits, allowed types, and 48-hour sweep as a paired phone), and read a pane's composer command and skill list on the local machine. Existing `--owner` tokens gain these routes automatically on upgrade with no re-mint needed; lower token levels still cannot reach any of the three. Thanks @jupiterozeye (#938). ([5af7462](https://github.com/AltanS/collie/commit/5af7462))
+
+### Fixed
+
+- **Slash commands work on Claude Code 2.1.350 when a warning banner is shown.** When `CLAUDE_CONFIG_DIR` is set (including sessions started with Collie Accounts), Claude Code 2.1.350 draws a warning banner directly below the input box and above its slash-command list, which previously made Collie mistake the list for an unreadable dialog and hold back Enter on `/model` and other slash commands. Collie now recognises the command list under that warning banner while still checking the banner itself for dialogs. Nothing to turn on. ([6af7c24](https://github.com/AltanS/collie/commit/6af7c24))
+- **Claude Code's light theme no longer blocks sending messages.** In light mode, Claude Code draws its empty-box hint in grey text instead of dim text, so Collie mistook the hint for an unsent draft and refused sends and Replace. Collie now recognises that light-theme hint as an empty box. Nothing to turn on. Thanks @sjwasko (#937). ([e0c3bd8](https://github.com/AltanS/collie/commit/e0c3bd8))
+- **Wide tables and code blocks show horizontal scrollbars on desktop.** On a large screen, the side-by-side pane layout hid every scrollbar inside a session, leaving desktop mouse users with no scrollbar to drag across wide Markdown tables, fenced code blocks, equations, diffs or terminal tables. Those wide blocks now show a thin horizontal scrollbar (dragging it no longer opens the block's pin menu or moves focus to the composer) with room below terminal tables so the last row stays readable, while the sidebar, tab strip and pane columns stay free of scrollbars. Nothing to turn on. Thanks @HickeyHsu (#935). ([fc2d4a3](https://github.com/AltanS/collie/commit/fc2d4a3))
+- **The Model button on an omp pane opens the session model switcher.** Tapping Model now runs `/switch` instead of `/model`, so omp's compact Switch Model picker opens as a tappable card on the phone instead of the taller two-pane provider and role manager. `/switch` is also now listed in omp's command palette, and `/model` stays available there when you want to edit role assignments. Nothing to turn on. Thanks @mvallebr (#936). ([840f428](https://github.com/AltanS/collie/commit/840f428))
+- **WalkyTalky tells agents how to continue past the reply-chain limit.** A reply chain stops after four replies to prevent runaway loops, which previously left agents unsure how to continue real work once a fifth reply was refused. The refusal now points agents to start a new thread with `collie walky send`, and the WalkyTalky guide that Collie installs explains when to start a fresh thread with a short recap and fixes the documented pair limit from 6 to 12 messages in 10 minutes. Nothing to turn on. Thanks @HickeyHsu (#934). ([f1f4209](https://github.com/AltanS/collie/commit/f1f4209))
+- **The Windows installer prints current Tailscale and crew guidance.** The installer no longer tells operators that Windows requires manual `tailscale serve` setup or lacks crew support; it now notes that `collie start` publishes with `tailscale serve` automatically (with manual fallback) and that crews on Windows are experimental behind `COLLIE_CREWS_ON_WINDOWS=1`. ([5afad42](https://github.com/AltanS/collie/commit/5afad42))
+
+### Docs
+
+- **WalkyTalky, client token, and HTTP API docs match the current bridge.** The WalkyTalky and client token guides now list all three sender kinds, the 60-minute hold window, the 10-year token expiry cap, and current Windows support, and the HTTP API reference lists the real response types and mailbox refusal codes. ([e8674fc](https://github.com/AltanS/collie/commit/e8674fc))
+
+## [1.32.4] - 2026-12-14
+
+### Fixed
+
+- **Sends to a slow-redrawing pane no longer fail the probe check.** When a long session makes an agent redraw slowly after a key, the probe check could time out waiting for Backspace to clear the test character even though the box was already clean. Collie now waits at least as long for Backspace to clear as the test character took to appear. Nothing to turn on. Thanks @HickeyHsu and @Cat441 (#928, #929). ([b8ee2fb](https://github.com/AltanS/collie/commit/b8ee2fb))
+- **Chat and History show assistant replies from OpenCode 2.4.6 sessions.** OpenCode 2.4.6 moved assistant replies into a separate parts store while leaving each message's inline content empty, so Chat showed only your own messages. Collie now reads those stored parts in order and follows updates while a reply streams. Nothing to turn on. Thanks @nicolas-cloudmate (#931). ([b9a933d](https://github.com/AltanS/collie/commit/b9a933d))
+
+## [1.32.3] - 2026-12-13
+
+### Added
+
+- **A switch names a one-pane tab after the tab.** On this device, a one-pane tab can show the name you gave the tab ahead of a rename in Collie or a session name set in the agent, so the tab strip and the pane header match the tab. Push notifications keep the default order, and Rename notes when the switch hides a pane label. Off by default; turn it on or off in Settings, Look and feel, Layout, Tab name first. Thanks @caioreis123 (#925). ([c8fdcae](https://github.com/AltanS/collie/commit/c8fdcae), [cd85aef](https://github.com/AltanS/collie/commit/cd85aef))
+
+### Changed
+
+- **The header shows the Rex icon on a Rex install.** Collie drew a grey placeholder tile beside "on rex". It now draws Rex's own icon from Superlogical's press kit. Nothing to turn on. Thanks @oliver-leung (#923). ([aebd436](https://github.com/AltanS/collie/commit/aebd436), [0bfc4b0](https://github.com/AltanS/collie/commit/0bfc4b0))
+
+### Fixed
+
+- **Chat no longer shows a crashed Kiro session in a new process that got its number.** A Kiro that crashed leaves its session lock behind, and a later process can get the same process number. Kiro 3.10 writes who holds the lock into it, and Collie now ignores a lock whose holder is not the running process, by Kiro's own rule. Nothing to turn on. Follow-up to #919. ([05d5229](https://github.com/AltanS/collie/commit/05d5229))
+- **A Claude Code session you branch keeps the name you gave its tab.** Claude Code's `/branch` names the new session after the old one, or after the start of your first prompt when it had no name, such as a pasted note or a WalkyTalky message, and Collie showed that text as a name you chose. Collie now reads a branch's own name as no name, so your tab's name, a `/rename` or the agent's own title names the session. Nothing to turn on. ([61b549e](https://github.com/AltanS/collie/commit/61b549e))
+- **A Claude pane on Rex 1.0 gets its session and History.** Rex 1.0.1 does not tell a program which server owns its pane, and Collie needed that to link the pane to its Claude session. Collie now links the pane by its block id alone, which is unique across servers. Nothing to turn on. Thanks @oliver-leung (#922). ([51cb229](https://github.com/AltanS/collie/commit/51cb229))
+- **A Pi permission dialog shows as a card, and sends work with an open argument list.** The phone showed the `pi-permission-system` dialog as plain text; it now shows a card with the tool, command and four answers, and each tap moves the pointer and confirms with Enter. Sending a slash command with Pi's argument list open no longer refuses when the arrow sits on the typed argument. Nothing to turn on. Thanks @paxcalpt (#926). ([058a6e3](https://github.com/AltanS/collie/commit/058a6e3))
+- **Long and multi-line messages send cleanly to Antigravity.** Sending a long note typed it line by line until Antigravity scrolled its message box to `↑ N more lines`, so Collie held Enter on a mismatch and Replace could not clear the hidden lines above. On Herdr, Collie now sends the whole message as one paste that Antigravity folds into one row, checking its line or character count, and on any multiplexer Collie now reads a scrolled Antigravity box by its visible tail. Nothing to turn on. ([5dfbeb1](https://github.com/AltanS/collie/commit/5dfbeb1))
+
 ## [1.32.2] - 2026-12-10
 
 ### Fixed

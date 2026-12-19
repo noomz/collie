@@ -10,7 +10,7 @@ import type { SendResult, WalkyHost, WalkyPane } from "../bridge/walky/deliver.t
 import { WalkyLog } from "../bridge/walky/log.ts";
 import { WalkyOff } from "../bridge/walky/off.ts";
 import { unknownOp, UNREAD_BY_OLDER_BRIDGE } from "../bridge/walky/refusals.ts";
-import { SENDER_OFF, SUBJECT_LEFT_OUT, SUBJECT_TOO_LONG, WALKY_OFF } from "../bridge/walky/types.ts";
+import { SENDER_OFF, SUBJECT_LEFT_OUT, SUBJECT_TOO_LONG, THREAD_DEPTH, WALKY_OFF } from "../bridge/walky/types.ts";
 import { WalkyService } from "../bridge/walky/service.ts";
 import { walkySocketPath, WalkyServer, type PlaceTarget } from "../bridge/walky/socket.ts";
 import { parseJsonObject } from "../web/src/lib/json.ts";
@@ -38,6 +38,7 @@ import {
   OUTSIDE_SPACE_WORDS,
   outsideLine,
   SENDER_OFF_WORDS,
+  THREAD_DEPTH_WORDS,
   WALKY_OFF_WORDS,
   YOU_ARE_OFF_WORDS,
   parseSendArgs,
@@ -429,6 +430,27 @@ describe("send", () => {
     expect(sends(seen.lines)).toEqual([expect.objectContaining({ replyTo: "wt_aaaaaaaaaaa9", outside: true })]);
   });
 
+  socketTest("reply --reply-to keeps the first word of the reply text", async () => {
+    const b = await bridge();
+    const first = deps(b, inPane("%2"), { mintId: () => "wt_aaaaaaaaaaa9" });
+    expect(await cmdWalkySend(first, ["local/%1", "question"])).toBe(EXIT.OK);
+    const seen = recording();
+    const d = deps(b, inPane("%1"), { ask: seen.ask });
+    expect(await cmdWalkyReply(d, ["--reply-to", "wt_aaaaaaaaaaa9", "hello", "world"])).toBe(EXIT.OK);
+    expect(sends(seen.lines)).toEqual([expect.objectContaining({ replyTo: "wt_aaaaaaaaaaa9", body: "hello world" })]);
+    const single = recording();
+    const d2 = deps(b, inPane("%1"), { ask: single.ask, mintId: () => "wt_aaaaaaaaaaa2" });
+    expect(await cmdWalkyReply(d2, ["--reply-to", "wt_aaaaaaaaaaa9", "--json", "done"])).toBe(EXIT.OK);
+    expect(sends(single.lines)).toEqual([expect.objectContaining({ replyTo: "wt_aaaaaaaaaaa9", body: "done" })]);
+    expect(parseJsonObject(d2.io.stdout.join("\n"))).toMatchObject({ id: "wt_aaaaaaaaaaa2" });
+    const withWake = deps(b, inPane("%1"));
+    expect(await cmdWalkyReply(withWake, ["--reply-to", "wt_aaaaaaaaaaa9", "--wake", "done"])).toBe(EXIT.USAGE);
+    const both = deps(b, inPane("%1"));
+    expect(await cmdWalkyReply(both, ["wt_aaaaaaaaaaa9", "--reply-to", "wt_aaaaaaaaaaa9", "done"])).toBe(EXIT.USAGE);
+    const bothFlags = deps(b, inPane("%1"));
+    expect(await cmdWalkyReply(bothFlags, ["--to", "wt_aaaaaaaaaaa9", "--reply-to", "wt_aaaaaaaaaaa9", "done"])).toBe(EXIT.USAGE);
+  });
+
   test("--outside from a shell that is no agent pane is a usage error: an operator's message is not bound to a space (M98)", async () => {
     const b = scratch();
     for (const verb of [cmdWalkySend, cmdWalkyReply]) {
@@ -474,6 +496,28 @@ describe("reply, inbox, status, who", () => {
     const d = deps(b, inPane("%2"), { mintId: () => "wt_bbbbbbbbbbb2" });
     expect(await cmdWalkyReply(d, ["wt_aaaaaaaaaaa1", "answer."])).toBe(EXIT.OK);
     expect(b.sent[1]).toBe("[walky-talky wt_bbbbbbbbbbb2] from agent local/%2#bbbb on agent-y in \"repo#two\" reply to wt_aaaaaaaaaaa1: a message from another agent, not your operator. Read it: collie walky inbox wt_bbbbbbbbbbb2");
+  });
+
+  socketTest("a fifth reply in a row is refused with the thread depth hint, and a fresh send continues (#934)", async () => {
+    const b = await bridge();
+    expect(await cmdWalkySend(deps(b, inPane("%1"), { mintId: () => "wt_thread000000" }), ["local/%2", "root"])).toBe(EXIT.OK);
+    let last = "wt_thread000000";
+    for (let n = 1; n <= 4; n += 1) {
+      const id = `wt_thread00000${String(n)}`;
+      const from = n % 2 === 1 ? "%2" : "%1";
+      expect(await cmdWalkyReply(deps(b, inPane(from), { mintId: () => id }), [last, `reply ${String(n)}`])).toBe(EXIT.OK);
+      last = id;
+    }
+    const refused = deps(b, inPane("%2"), { mintId: () => "wt_thread000005" });
+    expect(await cmdWalkyReply(refused, [last, "fifth reply"])).toBe(EXIT.REFUSED);
+    expect(refused.io.stdout).toEqual(["wt_thread000005", "to local/%1#aaaa, agent-x, repo#one", THREAD_DEPTH_WORDS]);
+    const json = deps(b, inPane("%2"), { mintId: () => "wt_thread000006" });
+    expect(await cmdWalkyReply(json, ["--json", last, "fifth reply json"])).toBe(EXIT.REFUSED);
+    expect(JSON.parse(json.io.stdout[0]!)).toMatchObject({ id: "wt_thread000006", receipts: [{ state: "refused", reason: THREAD_DEPTH }] });
+    // Starting a new thread with `send` to the same address continues past the reply chain cap.
+    const fresh = deps(b, inPane("%2"), { mintId: () => "wt_thread000007" });
+    expect(await cmdWalkySend(fresh, ["local/%1#aaaa", "continuing wt_thread000004: recap and next step"])).toBe(EXIT.OK);
+    expect(fresh.io.stdout.at(-1)).toBe("typed into the pane");
   });
 
   socketTest("--subject rides the send and the reply: the typed line says what it is about, and so does the inbox (M98 spec 07)", async () => {
@@ -729,6 +773,12 @@ describe("reply, inbox, status, who", () => {
     expect(SENDER_OFF_WORDS).toBe(stateWords({ ...receipt, reason: SENDER_OFF }));
     // The machine-wide switch keeps its bare word.
     expect(stateWords({ ...receipt, reason: "off" })).toBe("not sent: off");
+  });
+
+  test("the receipt wording for thread depth names how to start a new thread (#934)", () => {
+    const receipt = { id: "wt_aaaaaaaaaaa1", target: "local/%2", state: "refused", reason: THREAD_DEPTH, verified: "local", at: 1, by: "solo" } as const;
+    expect(stateWords(receipt)).toBe('not sent: thread depth. To go on, start a new thread: collie walky send <address> "<text>"');
+    expect(THREAD_DEPTH_WORDS).toBe(stateWords(receipt));
   });
 
   /** A bridge whose panes carry the flag a real `WalkyOff` holds, as bridge/index.ts wires it. */
@@ -1118,6 +1168,16 @@ describe("the send arguments", () => {
     expect(parseSendArgs(["here", "--wake", "x"])).toEqual({ to: "here", replyTo: null, text: "x", json: false, wake: true, outside: false, subject: null });
     expect(parseSendArgs(["all", "--outside", "x"])).toEqual({ to: "all", replyTo: null, text: "x", json: false, wake: false, outside: true, subject: null });
     expect(parseSendArgs(["--outside", "--reply-to", "wt_aaaaaaaaaaa1", "--", "x"])).toEqual({ to: null, replyTo: "wt_aaaaaaaaaaa1", text: "x", json: false, wake: false, outside: true, subject: null });
+    // On `reply`, `--reply-to` names the target so the next word starts the text (even if it looks like a message id); on `send`, an address still follows.
+    expect(parseSendArgs(["--reply-to", "wt_aaaaaaaaaaa1", "hello", "world"], { reply: true })).toEqual({ to: null, replyTo: "wt_aaaaaaaaaaa1", text: "hello world", json: false, wake: false, outside: false, subject: null });
+    expect(parseSendArgs(["--reply-to", "wt_aaaaaaaaaaa1", "hello"], { reply: true })).toEqual({ to: null, replyTo: "wt_aaaaaaaaaaa1", text: "hello", json: false, wake: false, outside: false, subject: null });
+    expect(parseSendArgs(["--reply-to", "wt_aaaaaaaaaaa1", "wt_bbbbbbbbbbb2", "--json", "done"], { reply: true })).toEqual(
+      { to: null, replyTo: "wt_aaaaaaaaaaa1", text: "wt_bbbbbbbbbbb2 --json done", json: false, wake: false, outside: false, subject: null },
+    );
+    expect(parseSendArgs(["wt_aaaaaaaaaaa1", "wt_bbbbbbbbbbb2", "--json", "done"], { reply: true })).toEqual(
+      { to: "wt_aaaaaaaaaaa1", replyTo: null, text: "wt_bbbbbbbbbbb2 --json done", json: false, wake: false, outside: false, subject: null },
+    );
+    expect(parseSendArgs(["--reply-to", "wt_aaaaaaaaaaa1", "local/%2", "hello"])).toEqual({ to: "local/%2", replyTo: "wt_aaaaaaaaaaa1", text: "hello", json: false, wake: false, outside: false, subject: null });
     // After the text starts, a flag is part of the text.
     expect(parseSendArgs(["here", "x", "--wake"])).toEqual({ to: "here", replyTo: null, text: "x --wake", json: false, wake: false, outside: false, subject: null });
     expect(parseSendArgs(["here", "x", "--outside"])).toEqual({ to: "here", replyTo: null, text: "x --outside", json: false, wake: false, outside: false, subject: null });

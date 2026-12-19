@@ -13,7 +13,7 @@ import { BARE_BAD_REQUEST, UNREAD_BY_OLDER_BRIDGE } from "../bridge/walky/refusa
 import type { WalkyTotals } from "../bridge/walky/service.ts";
 import { walkySocketPath } from "../bridge/walky/socket.ts";
 import { groupOfSpace, sameSpace, type WalkySpace } from "../bridge/walky/space.ts";
-import { formatInbox, mintWalkyId, OUTCOME_ON_LEAD, readSubject, replyLine, SUBJECT_LEFT_OUT, RESTING, SENDER_OFF, unansweredLine, WALKY_ID, WALKY_OFF, type WalkyMessage, type WalkyReceipt, type WalkyRecipient, type WalkyUnanswered } from "../bridge/walky/types.ts";
+import { formatInbox, mintWalkyId, OUTCOME_ON_LEAD, readSubject, replyLine, SUBJECT_LEFT_OUT, RESTING, SENDER_OFF, THREAD_DEPTH, unansweredLine, WALKY_ID, WALKY_OFF, type WalkyMessage, type WalkyReceipt, type WalkyRecipient, type WalkyUnanswered } from "../bridge/walky/types.ts";
 
 // `collie walky`: walky talky from a terminal (M62 spec 02). It talks to the
 // running bridge over its local socket, `<stateDir>/walky/sock`, one JSON request per connection.
@@ -213,6 +213,9 @@ export const OUTSIDE_SPACE_WORDS = `not sent: ${OUTSIDE_YOUR_SPACE}. Use here, r
 /** What a refusal reads when the sender's own session is off (M89): the fix is one command. */
 export const SENDER_OFF_WORDS = `not sent: ${SENDER_OFF}. Turn it on: collie walky on`;
 
+/** What a refusal at the reply chain depth limit reads (#934): continuing real work starts a new thread with `send`. */
+export const THREAD_DEPTH_WORDS = `not sent: ${THREAD_DEPTH}. To go on, start a new thread: collie walky send <address> "<text>"`;
+
 /** What `collie walky off` prints. */
 export const OFF_WORDS = "walky talky off for this session. Other agents cannot message it; your operator still can. Turn it on: collie walky on";
 
@@ -258,6 +261,7 @@ export function stateWords(receipt: WalkyReceipt, elsewhere = false): string {
       if (receipt.reason === WALKY_OFF) return WALKY_OFF_WORDS;
       if (receipt.reason === SENDER_OFF) return SENDER_OFF_WORDS;
       if (receipt.reason === OUTSIDE_YOUR_SPACE) return OUTSIDE_SPACE_WORDS;
+      if (receipt.reason === THREAD_DEPTH) return THREAD_DEPTH_WORDS;
       return reason === undefined ? "not sent" : `not sent: ${reason}`;
     case "expired":
       return "expired";
@@ -531,7 +535,8 @@ interface SendArgs {
 }
 
 /** `send <address> [text...]`, `--to` and `--reply-to` as aliases, `--wake`, `--outside`, `--subject <words>`, `--` before a text that starts with a dash. */
-export function parseSendArgs(args: readonly string[]): SendArgs | { readonly error: string } {
+export function parseSendArgs(args: readonly string[], options?: { readonly reply?: boolean }): SendArgs | { readonly error: string } {
+  const reply = options?.reply === true;
   let to: string | null = null;
   let replyTo: string | null = null;
   let json = false;
@@ -546,8 +551,9 @@ export function parseSendArgs(args: readonly string[]): SendArgs | { readonly er
       i += 1;
       break;
     }
-    // Once the address (or the id) is named, the first word that is not a flag starts the text.
-    if (to !== null && !arg.startsWith("--")) break;
+    // Once the address (or the id on `reply`) is named, the first word that is not a flag starts the text.
+    const hasTarget = to !== null || (reply && replyTo !== null);
+    if (hasTarget && !arg.startsWith("--")) break;
     if (arg === "--to" || arg === "--reply-to" || arg === "--subject") {
       const value = args[i + 1];
       if (value === undefined) return { error: `\`${arg}\` needs a value` };
@@ -727,10 +733,13 @@ async function holderOf(deps: WalkyDeps, id: string): Promise<{ readonly ok: tru
 /** `walky reply <id> [text...]`: send to the pane the message came from, as a reply to it. */
 export async function cmdWalkyReply(deps: WalkyDeps, args: readonly string[]): Promise<number> {
   if (windows(deps)) return EXIT.STATE;
-  const parsed = parseSendArgs(args);
+  const parsed = parseSendArgs(args, { reply: true });
   if ("error" in parsed) return usage(deps, "reply", parsed.error);
   if (parsed.wake) return usage(deps, "reply", "a reply goes to one pane: `--wake` is for a scope or `all`");
   if (parsed.outside && !inAgentPane(deps)) return usage(deps, "reply", OUTSIDE_NEEDS_A_PANE);
+  if (parsed.replyTo !== null && parsed.to !== null) {
+    return usage(deps, "reply", "name only one message id: use `<id>` or `--reply-to`, not both");
+  }
   const id = parsed.replyTo ?? parsed.to;
   if (id === null || !WALKY_ID.test(id)) return usage(deps, "reply", "name the message id to reply to (wt_ and 12 characters)");
   // The bridge that holds the message answers the reply: an older one asked first may know this pane
